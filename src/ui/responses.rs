@@ -457,6 +457,7 @@ impl App {
                     }
                     let rated = Some(video_id.as_str());
                     if self.rating_settings.skip_disliked
+                        && self.rating_settings.auto_skip_active
                         && skip_generation == Some(self.generation)
                         && (self.current_id() == rated || self.playing_id() == rated)
                     {

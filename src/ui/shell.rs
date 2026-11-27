@@ -1185,6 +1185,65 @@ fn sleep_timer_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Co
     });
 }
 
+fn auto_skip_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color32, dot_floor: f32) {
+    let running = app.rating_settings.auto_skip_running();
+    let mode = match (app.rating_settings.skip_liked, app.rating_settings.skip_disliked) {
+        (true, true) => "Liked & Disliked",
+        (true, false) => "Liked",
+        (false, true) => "Disliked",
+        (false, false) => "None selected",
+    };
+    let tip = if running {
+        format!("Auto-skipper: ON ({mode}) · Click to pause · Right-click for options")
+    } else {
+        format!("Auto-skipper: OFF ({mode}) · Click to enable · Right-click for options")
+    };
+    let resp = named(ui.interact(r, ui.scope_id().with("auto-skip-btn"), Sense::click()), "Auto-skipper")
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, 8.0, theme::glass(0.10 * h));
+    }
+    let color = if running { accent } else { theme::with_alpha(theme::lerp_color(theme::text_dim(), theme::text(), h), rest) };
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "Skip", theme::semibold(12.0), color);
+    if running {
+        ui.painter().circle_filled(pos2(r.center().x, (r.center().y + 13.0).min(dot_floor)), 2.0, accent);
+    }
+    widgets::focus_ring(ui, &resp, r, 8.0);
+    if resp.clicked() {
+        if !running {
+            if !app.rating_settings.skip_liked && !app.rating_settings.skip_disliked {
+                app.rating_settings.skip_disliked = true;
+            }
+            app.rating_settings.auto_skip_active = true;
+        } else {
+            app.rating_settings.auto_skip_active = false;
+        }
+        app.auto_skip_streak = 0;
+        app.auto_skip_gen = 0;
+        app.toast(if app.rating_settings.auto_skip_running() { "Auto-skipper ON" } else { "Auto-skipper OFF" });
+    }
+    widgets::context_popup(&resp).show(|ui| {
+        widgets::menu_body(ui, 190.0);
+        if super::pages::option_row(ui, "Auto-skipper enabled", app.rating_settings.auto_skip_active).clicked() {
+            app.rating_settings.auto_skip_active = !app.rating_settings.auto_skip_active;
+            app.auto_skip_streak = 0;
+            app.auto_skip_gen = 0;
+        }
+        if super::pages::option_row(ui, "Skip liked songs", app.rating_settings.skip_liked).clicked() {
+            app.rating_settings.skip_liked = !app.rating_settings.skip_liked;
+            app.auto_skip_streak = 0;
+            app.auto_skip_gen = 0;
+        }
+        if super::pages::option_row(ui, "Skip disliked songs", app.rating_settings.skip_disliked).clicked() {
+            app.rating_settings.skip_disliked = !app.rating_settings.skip_disliked;
+            app.auto_skip_streak = 0;
+            app.auto_skip_gen = 0;
+        }
+    });
+}
+
 fn ab_loop_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color32, dot_floor: f32) {
     let (a, b) = app.ab_loop;
     let active = a.is_some();
@@ -2110,6 +2169,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     }
     if app.addon_sleep_timer {
         sleep_timer_button(app, ui, Rect::from_center_size(pos2(rx - 20.0, cy), vec2(40.0, 18.0 * bar_scale + 16.0)), bar_rest, accent, dot_floor);
+        rx -= 44.0;
+    }
+    if app.rating_settings.show_auto_skip_button {
+        auto_skip_button(app, ui, Rect::from_center_size(pos2(rx - 20.0, cy), vec2(40.0, 18.0 * bar_scale + 16.0)), bar_rest, accent, dot_floor);
         rx -= 44.0;
     }
     if app.addon_ab_loop {

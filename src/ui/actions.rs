@@ -249,6 +249,9 @@ impl App {
                     self.rating(|id| id == t.id);
                 }
                 // Optimistic: update the like state and the cached Liked songs list now.
+                if self.current_id() == Some(t.id.as_str()) || self.playing_id() == Some(t.id.as_str()) {
+                    self.auto_skip_gen = self.generation;
+                }
                 self.set_liked(std::slice::from_ref(&t), true);
                 self.backend.request(Req::Like { video_id: t.id, like: true });
             }
@@ -257,6 +260,10 @@ impl App {
             Action::LikeHeard { like, video_id, generation } => {
                 if generation != self.generation || self.playing_id() != Some(video_id.as_str()) {
                     return;
+                }
+                if like {
+                    // Don't auto-skip a song the user just liked.
+                    self.auto_skip_gen = self.generation;
                 }
                 let Some(heard) = self.playing_track().cloned() else { return };
                 let video = self.playing_as().and(self.current()).cloned();
@@ -471,7 +478,7 @@ impl App {
 
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
         // Space or the arrows are being picked as a shortcut, not pressed.
-        if self.hotkeys.capturing() {
+        if self.hotkeys.capturing() || self.shortcut_capture.is_some() {
             return;
         }
         palette::shortcut(self, ctx);
@@ -549,9 +556,36 @@ impl App {
                 !editing && i.modifiers.command && i.key_pressed(egui::Key::Q),
                 // The toast's Undo. With Shift it would be redo, which there isn't.
                 !editing && i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                !editing && combo_pressed(i, &self.shortcut_dislike_skip),
+                !editing && combo_pressed(i, &self.shortcut_quick_like),
             )
         });
-        let (space, back, fwd, next, prev, lyr, full, esc, vol_up, vol_down, mini, refresh, quit, undo) = i;
+        let (space, back, fwd, next, prev, lyr, full, esc, vol_up, vol_down, mini, refresh, quit, undo, dislike_skip, quick_like) = i;
+        if dislike_skip
+            && let Some(heard) = self.playing_track().cloned()
+        {
+            if self.logged_in && self.ratings.get(&heard.id) != Some(crate::ytm::SongRating::Dislike) {
+                self.actions.push(Action::Dislike(super::ratings::rated_track(&heard)));
+            }
+            self.auto_skip_streak = 0;
+            self.skip_disliked();
+        }
+        if quick_like
+            && let Some(heard) = self.playing_track().cloned()
+        {
+            if !self.logged_in {
+                self.toast("Sign in to like songs");
+            } else {
+                let was_liked = self.heard_liked();
+                if !was_liked {
+                    self.auto_skip_gen = self.generation;
+                }
+                self.actions.push(Action::LikeHeard { like: !was_liked, video_id: heard.id, generation: self.generation });
+                if !was_liked {
+                    self.toast("Liked song");
+                }
+            }
+        }
         if undo && self.undo.is_some() {
             self.actions.push(Action::Undo);
         }
@@ -738,6 +772,80 @@ impl Subscriptions {
             _ => says,
         }
     }
+}
+
+
+/// Parse a saved in-app shortcut string like `"Ctrl+H"` or `"Ctrl+Shift+L"` into `(ctrl, alt, shift, Key)`.
+pub(super) fn parse_combo(combo: &str) -> Option<(bool, bool, bool, egui::Key)> {
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let trimmed = combo.trim();
+    let (head, plus_key) = if trimmed == "+" {
+        ("", true)
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        (prefix, true)
+    } else {
+        (trimmed, false)
+    };
+    let mut key_str = if plus_key { "+" } else { "" };
+    for part in head.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("cmd") {
+            ctrl = true;
+        } else if part.eq_ignore_ascii_case("alt") || part.eq_ignore_ascii_case("option") {
+            alt = true;
+        } else if part.eq_ignore_ascii_case("shift") {
+            shift = true;
+        } else if !plus_key {
+            key_str = part;
+        }
+    }
+    let key = egui::Key::from_name(key_str)?;
+    Some((ctrl, alt, shift, key))
+}
+
+/// Format an in-app shortcut into a saved string like `"Ctrl+H"`.
+pub(super) fn format_combo(ctrl: bool, alt: bool, shift: bool, key: egui::Key) -> String {
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(key.name());
+    parts.join("+")
+}
+
+/// Split a saved combo string into display keycaps (e.g. `["Ctrl", "H"]`).
+pub(super) fn combo_keycaps(combo: &str) -> Vec<String> {
+    let trimmed = combo.trim();
+    if trimmed == "+" {
+        return vec!["+".to_owned()];
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        let mut caps: Vec<String> = prefix.split('+').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        caps.push("+".to_owned());
+        return caps;
+    }
+    trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+}
+
+fn combo_pressed(i: &egui::InputState, combo: &str) -> bool {
+    let Some((ctrl, alt, shift, key)) = parse_combo(combo) else {
+        return false;
+    };
+    i.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key { key: which, pressed: true, repeat: false, modifiers, .. }
+                if *which == key
+                    && (modifiers.ctrl || modifiers.command) == ctrl
+                    && modifiers.alt == alt
+                    && modifiers.shift == shift
+        )
+    })
 }
 
 #[cfg(test)]

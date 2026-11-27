@@ -156,6 +156,10 @@ impl App {
         if hidden {
             self.toast(if played { "Skipped an explicit song" } else { "Nothing to play that isn't explicit" });
         }
+        self.auto_skip_streak = 0;
+        if !self.rating_settings.show_auto_skip_button {
+            self.rating_settings.auto_skip_active = true;
+        }
         self.start_queue(played);
         played
     }
@@ -166,6 +170,10 @@ impl App {
         let played = self.queue.replace_shuffled(tracks, fill);
         if hidden {
             self.toast("Nothing to play that isn't explicit");
+        }
+        self.auto_skip_streak = 0;
+        if !self.rating_settings.show_auto_skip_button {
+            self.rating_settings.auto_skip_active = true;
         }
         self.start_queue(played);
         played
@@ -695,6 +703,46 @@ impl App {
         self.handoff = ending || self.crossfade_skips;
         self.play_current();
         self.handoff = ending;
+    }
+
+    /// Automatically skip the playing track if it matches the enabled rating skip rules
+    /// (Skip Liked and/or Skip Disliked), with a cooldown and streak guard against infinite loops.
+    pub(super) fn check_auto_skip(&mut self, now: f64) {
+        if self.jam.guest() || !self.rating_settings.auto_skip_running() {
+            return;
+        }
+        if !(self.playing() || self.buffering) {
+            return;
+        }
+        if self.generation == self.auto_skip_gen {
+            return;
+        }
+        let liked = self.heard_liked()
+            || self.playing_id().and_then(|id| self.ratings.get(id)) == Some(crate::ytm::SongRating::Like);
+        let disliked = self.playing_id().and_then(|id| self.ratings.get(id)) == Some(crate::ytm::SongRating::Dislike)
+            || self.current_id().and_then(|id| self.ratings.get(id)) == Some(crate::ytm::SongRating::Dislike);
+        let should_skip = (self.rating_settings.skip_liked && liked) || (self.rating_settings.skip_disliked && disliked);
+        if !should_skip {
+            if self.playing() && self.audio.status.position() >= Duration::from_secs(3) {
+                self.auto_skip_streak = 0;
+            }
+            return;
+        }
+        if now - self.auto_skip_last_at < 0.35 {
+            return;
+        }
+        let limit = self.queue.tracks.len().clamp(1, 25);
+        if self.auto_skip_streak >= limit {
+            self.rating_settings.auto_skip_active = false;
+            self.auto_skip_streak = 0;
+            self.auto_skip_gen = self.generation;
+            self.toast("Auto-skip paused — upcoming songs are all rated");
+            return;
+        }
+        self.auto_skip_streak += 1;
+        self.auto_skip_last_at = now;
+        self.auto_skip_gen = self.generation;
+        self.skip_disliked();
     }
 
     pub(super) fn skip_disliked(&mut self) {

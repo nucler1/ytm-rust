@@ -487,6 +487,15 @@ pub struct App {
     liked: HashSet<String>,
     ratings: ratings::Ratings,
     rating_settings: ratings::Settings,
+    /// Loop-guard and cooldown state for automatic rating-based skipping.
+    auto_skip_streak: usize,
+    auto_skip_last_at: f64,
+    auto_skip_gen: u64,
+    /// Customizable in-app rating shortcuts (e.g. "Ctrl+H", "Ctrl+G").
+    shortcut_dislike_skip: String,
+    shortcut_quick_like: String,
+    /// Active key-capture slot in Settings › Keyboard shortcuts: Some(0)=Quick Like, Some(1)=Dislike & Skip.
+    shortcut_capture: Option<u8>,
     selection: Selection,
     find: find::ListFind,
     account_name: Option<String>,
@@ -1030,6 +1039,12 @@ impl App {
             liked: HashSet::new(),
             ratings: Default::default(),
             rating_settings: ratings::Settings::load(get),
+            auto_skip_streak: 0,
+            auto_skip_last_at: -10.0,
+            auto_skip_gen: 0,
+            shortcut_dislike_skip: get("shortcut_dislike_skip").filter(|s| !s.is_empty()).unwrap_or_else(|| "Ctrl+H".to_owned()),
+            shortcut_quick_like: get("shortcut_quick_like").filter(|s| !s.is_empty()).unwrap_or_else(|| "Ctrl+G".to_owned()),
+            shortcut_capture: None,
             selection: Selection::default(),
             find: Default::default(),
             account_name: None,
@@ -1771,7 +1786,14 @@ impl App {
                 SleepTimer::Until { at, .. } => {
                     if std::time::Instant::now() >= at {
                         self.sleep_timer = SleepTimer::Off;
-                        if self.playing() {
+                        if self.buffering {
+                            self.generation += 1;
+                            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                            self.audio.send(crate::audio::AudioCmd::Stop);
+                            self.buffering = false;
+                            self.resume_at = Some(Duration::ZERO);
+                            self.resume_counts = true;
+                        } else if self.playing() {
                             self.toggle();
                         }
                         self.toast("Sleep timer finished — playback paused");
@@ -1791,7 +1813,14 @@ impl App {
                     if changed || (self.playing() && near_end) {
                         self.sleep_timer = SleepTimer::Off;
                         self.sleep_track_id = None;
-                        if self.playing() {
+                        if self.buffering {
+                            self.generation += 1;
+                            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                            self.audio.send(crate::audio::AudioCmd::Stop);
+                            self.buffering = false;
+                            self.resume_at = Some(Duration::ZERO);
+                            self.resume_counts = true;
+                        } else if self.playing() {
                             self.toggle();
                         }
                         self.toast("Sleep timer finished — paused at end of track");
@@ -2111,11 +2140,18 @@ impl eframe::App for App {
             self.sidebar_drag = None;
             self.home_pin_drag = None;
         }
+        if self.shortcut_capture.is_some()
+            && (self.page != Page::Settings
+                || (self.settings_tab != pages::SettingsTab::Shortcuts && self.settings_query.trim().is_empty()))
+        {
+            self.shortcut_capture = None;
+        }
         self.shortcuts(&ctx);
         self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
+        self.check_auto_skip(now);
         let screen = ctx.content_rect();
 
         self.sync_look();
@@ -2546,6 +2582,8 @@ impl eframe::App for App {
         storage.set_string("hide_search_videos", b(self.hide_search_videos));
         storage.set_string("hide_explicit", b(self.hide_explicit));
         self.rating_settings.save(storage);
+        storage.set_string("shortcut_dislike_skip", self.shortcut_dislike_skip.clone());
+        storage.set_string("shortcut_quick_like", self.shortcut_quick_like.clone());
         storage.set_string("list_sorts", serde_json::to_string(&self.find.sorts).unwrap_or_default());
         storage.set_string("pinned_playlists", serde_json::to_string(&self.pinned).unwrap_or_default());
         storage.set_string("playlist_order", serde_json::to_string(&self.playlist_order).unwrap_or_default());

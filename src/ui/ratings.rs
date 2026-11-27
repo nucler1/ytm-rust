@@ -30,6 +30,9 @@ pub(super) struct Settings {
     pub list_icons: bool,
     pub dim_disliked: bool,
     pub skip_disliked: bool,
+    pub skip_liked: bool,
+    pub show_auto_skip_button: bool,
+    pub auto_skip_active: bool,
     pub confirm_unlike: bool,
     pub unlike_hold_ms: f32,
     pub unlike_notices: bool,
@@ -46,6 +49,9 @@ impl Settings {
             list_icons: on("ratings_list_icons"),
             dim_disliked: on("ratings_dim_disliked"),
             skip_disliked: get("ratings_skip_disliked").is_some_and(|v| v == "1"),
+            skip_liked: get("ratings_skip_liked").is_some_and(|v| v == "1"),
+            show_auto_skip_button: get("ratings_show_auto_skip_button").is_some_and(|v| v == "1"),
+            auto_skip_active: on("ratings_auto_skip_active"),
             confirm_unlike: on("ratings_confirm_unlike"),
             unlike_hold_ms: hold.map_or(DEFAULT_UNLIKE_MS, |v| v.round().clamp(MIN_UNLIKE_MS, MAX_UNLIKE_MS)),
             unlike_notices: on("ratings_unlike_notices"),
@@ -59,6 +65,9 @@ impl Settings {
             ("ratings_list_icons", self.list_icons),
             ("ratings_dim_disliked", self.dim_disliked),
             ("ratings_skip_disliked", self.skip_disliked),
+            ("ratings_skip_liked", self.skip_liked),
+            ("ratings_show_auto_skip_button", self.show_auto_skip_button),
+            ("ratings_auto_skip_active", self.auto_skip_active),
             ("ratings_confirm_unlike", self.confirm_unlike),
             ("ratings_unlike_notices", self.unlike_notices),
             ("ratings_dislike_notices", self.dislike_notices),
@@ -66,6 +75,10 @@ impl Settings {
             storage.set_string(key, if on { "1" } else { "0" }.to_owned());
         }
         storage.set_string(UNLIKE_MS, self.unlike_hold_ms.to_string());
+    }
+
+    pub fn auto_skip_running(&self) -> bool {
+        self.auto_skip_active && (self.skip_liked || self.skip_disliked)
     }
 
     pub fn share_unlike_settings(&self, ctx: &Context, account: u64) {

@@ -573,7 +573,7 @@ fn spotify_home_quick_grid(app: &mut App, ui: &mut Ui) {
     let accent = app.accent_color();
     let drag_key = egui::Id::unique("home-grid-drag");
     let mut active_drag: Option<(String, bool)> = ui.ctx().data(|d| d.get_temp(drag_key));
-    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
     let pointer_down = ui.input(|i| i.pointer.primary_down());
     let mut reorder_drop: Option<(String, bool, String, bool)> = None;
     let mut acts = Vec::new();
@@ -1991,7 +1991,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         }
         SettingsTab::Shortcuts => {
             super::hotkeys::settings_section(app, ui);
-            settings_shortcuts(ui);
+            settings_shortcuts(app, ui);
         }
         SettingsTab::About => {
             settings_updates(app, ui);
@@ -2223,11 +2223,16 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
     });
     settings_section(ui, tr!("settings-song-ratings"), None, None, |ui| {
         let ratings = &mut app.rating_settings;
+        let was_show_btn = ratings.show_auto_skip_button;
+        let was_skip_disliked = ratings.skip_disliked;
+        let was_skip_liked = ratings.skip_liked;
         for (i, (title, description, value)) in [
             (tr!("settings-ratings-player-button"), tr!("settings-ratings-player-button-desc"), &mut ratings.player_button),
             (tr!("settings-ratings-list-icons"), tr!("settings-ratings-list-icons-desc"), &mut ratings.list_icons),
             (tr!("settings-ratings-dim-disliked"), tr!("settings-ratings-dim-disliked-desc"), &mut ratings.dim_disliked),
             (tr!("settings-ratings-skip-disliked"), tr!("settings-ratings-skip-disliked-desc"), &mut ratings.skip_disliked),
+            ("Skip liked songs", "Automatically skip tracks that are already liked (great for radio and discovery).", &mut ratings.skip_liked),
+            ("Show quick auto-skip button", "Show a quick Skipper ON/OFF button in the player bar (right-click it for Liked/Disliked options).", &mut ratings.show_auto_skip_button),
             (tr!("settings-ratings-dislike-notices"), tr!("settings-ratings-dislike-notices-desc"), &mut ratings.dislike_notices),
             (tr!("settings-ratings-unlike-notices"), tr!("settings-ratings-unlike-notices-desc"), &mut ratings.unlike_notices),
             (tr!("settings-ratings-safe-likes"), tr!("settings-ratings-safe-likes-desc"), &mut ratings.confirm_unlike),
@@ -2238,6 +2243,12 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             setting_row(ui, title, Some(description), |ui| {
                 toggle(ui, value, title);
             });
+        }
+        if (was_show_btn && !ratings.show_auto_skip_button)
+            || (!ratings.show_auto_skip_button
+                && ((!was_skip_disliked && ratings.skip_disliked) || (!was_skip_liked && ratings.skip_liked)))
+        {
+            ratings.auto_skip_active = true;
         }
         divider(ui);
         setting_row(ui, tr!("settings-ratings-hold-to-remove"), None, |ui| {
@@ -3613,8 +3624,88 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Settings › Keyboard shortcuts.
-fn settings_shortcuts(ui: &mut Ui) {
+/// Settings › Keyboard shortcuts (including customizable Quick Like & Dislike + Skip).
+fn settings_shortcuts(app: &mut App, ui: &mut Ui) {
+    if let Some(slot) = app.shortcut_capture {
+        let captured = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, mods)) = captured {
+            if key == egui::Key::Escape {
+                app.shortcut_capture = None;
+            } else {
+                let combo = super::actions::format_combo(mods.ctrl || mods.command, mods.alt, mods.shift, key);
+                let other = if slot == 0 { &app.shortcut_dislike_skip } else { &app.shortcut_quick_like };
+                if other.eq_ignore_ascii_case(&combo) {
+                    app.toast(format!("{combo} is already used by the other rating shortcut"));
+                } else if slot == 0 {
+                    app.shortcut_quick_like = combo;
+                } else {
+                    app.shortcut_dislike_skip = combo;
+                }
+                app.shortcut_capture = None;
+            }
+        }
+    }
+    settings_section(
+        ui,
+        "Rating shortcuts",
+        None,
+        Some("In-app keyboard shortcuts for liking or disliking & skipping the playing song (disabled while typing)."),
+        |ui| {
+            let slots: [(u8, &str, &str, &str); 2] = [
+                (0, "Quick Like", "Toggle Like on the current song.", "Ctrl+G"),
+                (1, "Dislike & Skip", "Mark the current song as Dislike (if not already) and skip to the next track.", "Ctrl+H"),
+            ];
+            for (idx, (slot, label, desc, default_combo)) in slots.into_iter().enumerate() {
+                if idx > 0 {
+                    divider(ui);
+                }
+                let current_combo = if slot == 0 { app.shortcut_quick_like.clone() } else { app.shortcut_dislike_skip.clone() };
+                let capturing = app.shortcut_capture == Some(slot);
+                setting_row_wide(ui, label, Some(desc), 280.0, |ui| {
+                    if capturing {
+                        if pill(ui, "Cancel", None, false).clicked() {
+                            app.shortcut_capture = None;
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Press keys…").font(theme::semibold(12.5)).color(app.accent_color()));
+                    } else {
+                        if pill(ui, "Change", None, false).clicked() {
+                            app.shortcut_capture = Some(slot);
+                        }
+                        if current_combo != default_combo {
+                            ui.add_space(6.0);
+                            if pill(ui, "Reset", None, false).clicked() {
+                                let other = if slot == 0 { &app.shortcut_dislike_skip } else { &app.shortcut_quick_like };
+                                if other.eq_ignore_ascii_case(default_combo) {
+                                    app.toast(format!("{default_combo} is already used by the other rating shortcut"));
+                                } else if slot == 0 {
+                                    app.shortcut_quick_like = default_combo.to_owned();
+                                } else {
+                                    app.shortcut_dislike_skip = default_combo.to_owned();
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        let caps = super::actions::combo_keycaps(&current_combo);
+                        let (r, _) = ui.allocate_exact_size(vec2((caps.len() as f32 * 44.0).max(60.0), 28.0), Sense::hover());
+                        let mut x = r.right();
+                        for (j, k) in caps.iter().enumerate().rev() {
+                            x = keycap(ui, pos2(x, r.center().y), k) - 6.0;
+                            if j > 0 {
+                                let plus = ui.painter().text(pos2(x, r.center().y), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                                x = plus.left() - 6.0;
+                            }
+                        }
+                    }
+                });
+            }
+        },
+    );
     settings_section(ui, tr!("settings-keyboard-shortcuts"), None, None, |ui| {
         let keys: &[(&str, &[&str])] = &[
             (tr!("settings-play-pause"), &[tr!("settings-space")]),
