@@ -1098,7 +1098,7 @@ impl App {
             language,
             updater: None,
             storage: Default::default(),
-            auto_update: get("auto_update").is_none_or(|v| v == "1"),
+            auto_update: get("auto_update_v2").is_some_and(|v| v == "1"),
             // A nightly build stays on nightlies until told otherwise.
             update_nightly: get("update_channel").map_or_else(|| crate::update::is_nightly(&crate::update::build_version()), |v| v == "nightly"),
             close_to_tray: get("close_to_tray_v2").is_none_or(|v| v != "0"),
@@ -2598,7 +2598,7 @@ impl eframe::App for App {
         storage.set_string("output_device", device.unwrap_or_default());
         storage.set_string("output_device_name", device_name.unwrap_or_default());
         storage.set_string("language", self.language.clone().unwrap_or_default());
-        storage.set_string("auto_update", b(self.auto_update));
+        storage.set_string("auto_update_v2", b(self.auto_update));
         storage.set_string("update_channel", if self.update_nightly { "nightly" } else { "stable" }.to_owned());
         // eframe has just saved the window's geometry. Minimized or in the tray that's
         // 0×0 at -32000, which would reopen as a speck: keep the last real one instead.

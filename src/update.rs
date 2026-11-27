@@ -1,5 +1,4 @@
-//! Automatic updates disabled.
-#![allow(dead_code, unused_variables)]
+//! Automatic updates from GitHub Releases (`nucler1/ytm-rust`).
 //!
 //! The installed app (Inno Setup, per-user) checks the latest release at startup and
 //! every few hours, downloads a newer installer in the background, and runs it
@@ -43,10 +42,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-const LATEST: &str = "";
-const ALL_RELEASES: &str = "";
-const BY_TAG: &str = "";
-pub const RELEASES: &str = "";
+const LATEST: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases/latest";
+const ALL_RELEASES: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases";
+const BY_TAG: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases/tags/v";
+#[allow(dead_code)]
+pub const RELEASES: &str = "https://github.com/nucler1/ytm-rust/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -81,6 +81,7 @@ pub struct Updater {
     wake: Arc<dyn Fn() + Send + Sync>,
     notes: Notes,
     /// Total downloads of every release asset: None until asked, Some(None) while fetching.
+    #[allow(dead_code)]
     downloads: Arc<Mutex<Option<Option<u64>>>>,
     /// The nightly channel, rather than stable.
     nightly: Arc<AtomicBool>,
@@ -346,8 +347,12 @@ pub fn apply_main() -> bool {
         }
         // Even after a failure: the installer rolls back, so the old version is still there.
         // After this helper exits, so the next launch can delete it.
-        let exe = Path::new(dir).join("YouTube Music.exe");
-        if relaunch == "1" && exe.exists() {
+        let exe = [Path::new(dir).join("YouTube Music.exe"), Path::new(dir).join("youtube_music.exe")]
+            .into_iter()
+            .find(|p| p.exists());
+        if relaunch == "1"
+            && let Some(exe) = exe
+        {
             start_after_exit(&exe);
         }
     }
@@ -404,10 +409,10 @@ fn pick_release(feed: serde_json::Value, nightly: bool) -> Option<serde_json::Va
         .reduce(|best, r| if newer(&tag(&r), &tag(&best)) { r } else { best })
 }
 
-/// Whether `tag` is the one to install over `current`: newer, or on the stable channel,
-/// the stable release in place of a nightly build.
-fn wanted(tag: &str, current: &str, nightly: bool) -> bool {
-    newer(tag, current) || (!nightly && is_nightly(current) && !is_nightly(tag) && !tag.is_empty() && tag.trim_start_matches('v') != current)
+/// Whether `tag` is the one to install over `current`: strictly newer only (never downgrades
+/// a newer local or nightly build to an older release in the repo).
+fn wanted(tag: &str, current: &str, _nightly: bool) -> bool {
+    newer(tag, current)
 }
 
 impl Updater {
@@ -455,24 +460,134 @@ impl Updater {
 
     /// Release notes (Markdown) for `version`, fetched in the background the first time
     /// they're asked for; `None` until they arrive, or if the release has none.
-    pub fn notes(&self, _version: &str) -> Option<String> {
+    pub fn notes(&self, version: &str) -> Option<String> {
+        let v = version.trim_start_matches('v');
+        if !valid_version(v) {
+            return None;
+        }
+        let mut map = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = map.get(v) {
+            return cached.clone();
+        }
+        map.insert(v.to_owned(), None);
+        drop(map);
+        let notes = self.notes.clone();
+        let wake = self.wake.clone();
+        let ver = v.to_owned();
+        let _ = std::thread::Builder::new().name("update-notes".into()).spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let body: Option<String> = rt.block_on(async {
+                let http = client().ok()?;
+                let urls = [format!("{BY_TAG}{ver}"), format!("{ALL_RELEASES}/tags/{ver}")];
+                for url in urls {
+                    let Ok(resp) = http.get(url).send().await else { continue };
+                    let Ok(resp) = resp.error_for_status() else { continue };
+                    let Ok(json) = resp.json::<serde_json::Value>().await else { continue };
+                    if let Some(b) = json["body"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
+                        return Some(b.to_owned());
+                    }
+                    return None;
+                }
+                None
+            });
+            if let Some(body) = body {
+                notes.lock().unwrap_or_else(|e| e.into_inner()).insert(ver, Some(body));
+                (wake)();
+            }
+        });
         None
     }
 
-    /// How many times YouTube Music has been downloaded
+    /// How many times YouTube Music has been downloaded across GitHub releases.
+    #[allow(dead_code)]
     pub fn downloads(&self) -> Option<u64> {
+        let mut guard = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = *guard {
+            return cached;
+        }
+        *guard = Some(None);
+        drop(guard);
+        let slot = self.downloads.clone();
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("update-downloads".into()).spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let total: Option<u64> = rt.block_on(async {
+                let http = client().ok()?;
+                let list: serde_json::Value = http.get(format!("{ALL_RELEASES}?per_page=100")).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+                let arr = list.as_array()?;
+                let sum = arr
+                    .iter()
+                    .filter_map(|r| r["assets"].as_array())
+                    .flatten()
+                    .filter_map(|a| a["download_count"].as_u64())
+                    .sum();
+                Some(sum)
+            });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(total);
+            if total.is_some() {
+                (wake)();
+            }
+        });
         None
     }
 
     /// Check for a newer release and download it, in the background.
-    pub fn check(&self) {}
+    pub fn check(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, State::Checking | State::Downloading { .. }) {
+            return;
+        }
+        *state = State::Checking;
+        drop(state);
+        (self.wake)();
+        let u = self.clone();
+        let spawned = std::thread::Builder::new().name("updater".into()).spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                u.set(State::Failed("couldn't start update runtime".to_owned()));
+                return;
+            };
+            loop {
+                let nightly = u.nightly.load(Relaxed);
+                let next = match rt.block_on(u.run(nightly)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("update: {e:#}");
+                        State::Failed(e.to_string())
+                    }
+                };
+                if u.nightly.load(Relaxed) != nightly {
+                    u.set(State::Checking);
+                    continue;
+                }
+                u.set(next);
+                break;
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("update: couldn't spawn updater thread: {e}");
+            self.set(State::Failed(e.to_string()));
+        }
+    }
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
         let http = client()?;
         // Nightlies are prereleases, which the latest release never is: they're in the list.
-        let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| if nightly { format!("{ALL_RELEASES}?per_page=30") } else { LATEST.to_owned() });
-        let feed: serde_json::Value = http.get(feed).send().await?.error_for_status()?.json().await?;
-        let release = pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))?;
+        let feed_url = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| if nightly { format!("{ALL_RELEASES}?per_page=30") } else { LATEST.to_owned() });
+        let resp = http
+            .get(feed_url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            log::info!("update: no published releases found yet");
+            return Ok(State::UpToDate);
+        }
+        let feed: serde_json::Value = resp.error_for_status()?.json().await?;
+        let Some(release) = pick_release(feed, nightly) else {
+            log::info!("update: no matching releases found");
+            return Ok(State::UpToDate);
+        };
         let tag = release["tag_name"].as_str().unwrap_or_default();
         if let Some(body) = release["body"].as_str() {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).insert(tag.trim_start_matches('v').to_owned(), Some(body.to_owned()));
@@ -550,6 +665,7 @@ impl Updater {
                     anyhow::bail!("download SHA-256 mismatch (expected {exp}, got {actual})");
                 }
             }
+            let _ = std::fs::remove_file(&path);
             std::fs::rename(&part, &path)?;
         }
         // Old downloads are no longer needed.
@@ -576,7 +692,12 @@ impl Updater {
     /// Run the downloaded installer silently once this process has exited, then
     /// (if `relaunch`) start the updated app.
     pub fn install(&self, relaunch: bool) {
-        let State::Ready { installer, .. } = self.state() else { return };
+        let State::Ready { version, installer } = self.state() else { return };
+        let current = current_version();
+        if !newer(&version, &current) {
+            log::warn!("update: refusing downgrade from {current} to {version}");
+            return;
+        }
         let exe = std::env::current_exe().unwrap_or_default();
         if !self.apply(&installer, &exe, relaunch) && relaunch {
             // Nothing changed: start this version again.
@@ -776,7 +897,7 @@ fn valid_download_url(raw: &str) -> bool {
     }
     matches!(
         parsed.host_str(),
-        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com")
+        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com" | "github-releases.githubusercontent.com")
     )
 }
 
@@ -846,7 +967,17 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let status = tar_cmd().arg("-xf").arg(zip).arg("-C").arg(dir).status()?;
     #[cfg(windows)]
-    let exe = dir.join("YouTube Music.exe");
+    let exe = [dir.join("YouTube Music.exe"), dir.join("youtube_music.exe")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| {
+            std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .flat_map(|e| [e.path().join("YouTube Music.exe"), e.path().join("youtube_music.exe")])
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| dir.join("YouTube Music.exe"));
     // Everything is in one top-level folder: the binary, or on macOS the app bundle.
     #[cfg(not(windows))]
     let exe = std::fs::read_dir(dir)?
@@ -916,10 +1047,12 @@ mod tests {
         // A stable release after the nightly wins on the nightly channel too.
         let list = json!([r("v0.2.35", false), r("v0.2.34-nightly.20261110", true)]);
         assert_eq!(pick_release(list, true).unwrap()["tag_name"], "v0.2.35");
-        // Back on stable from a nightly: the stable release, though older.
-        assert!(wanted("v0.2.34", "0.2.34-nightly.20261110", false));
+        // Never downgrade a newer local or nightly build to an older release.
+        assert!(!wanted("v0.2.34", "0.2.34-nightly.20261110", false));
         assert!(!wanted("v0.2.34", "0.2.34-nightly.20261110", true));
+        assert!(!wanted("v0.2.34", "0.2.35", false));
         assert!(!wanted("v0.2.34", "0.2.34", false));
+        assert!(wanted("v0.2.35", "0.2.34-nightly.20261110", false));
         assert!(wanted("v0.2.34-nightly.20261111", "0.2.34-nightly.20261110", true));
     }
 }
