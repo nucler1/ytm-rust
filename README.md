@@ -3,6 +3,7 @@
   <h1>YouTube Music</h1>
   <p><strong>YouTube Music in a fast, native desktop app.</strong></p>
   <p>Built in Rust with egui and rodio. No Electron, no browser wrapper, and low memory usage (~5–150 MB) while playing.</p>
+  <p><em>This is a fork of <a href="https://github.com/grapedjuice/ytm-rs">grapedjuice/ytm-rs</a> (this works better and has more features).</em></p>
   <p><em>AI was used in making this project.</em></p>
 </div>
 
@@ -72,7 +73,8 @@ The compiled binary will be placed at `target\release\YouTube Music.exe`.
 
 ## Acknowledgements
 
-> **Note:** AI was used in making and developing this project.
+- This project is a fork of [grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs) (enhanced to work better and include significantly more features).
+- **Note:** AI was used in making and developing this project.
 
 ## Contributors
 
