@@ -45,6 +45,11 @@ The compiled binary will be placed at `target\release\YouTube Music.exe`.
 
 > **Note:** AI was used in making and developing this project.
 
+## Contributors
+
+- **Gemini**
+- **Antigravity**
+
 ## License
 
 YouTube Music is licensed under the GPL-3.0 License.
