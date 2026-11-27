@@ -3,6 +3,7 @@
   <h1>YouTube Music</h1>
   <p><strong>YouTube Music in a fast, native desktop app.</strong></p>
   <p>Built in Rust with egui and rodio. No Electron, no browser wrapper, and low memory usage (~190–230 MB) while playing.</p>
+  <p><em>AI was used in making this project.</em></p>
 </div>
 
 ## Features
@@ -39,6 +40,10 @@ cargo build --release
 ```
 
 The compiled binary will be placed at `target\release\YouTube Music.exe`.
+
+## Acknowledgements
+
+> **Note:** AI was used in making and developing this project.
 
 ## License
 
