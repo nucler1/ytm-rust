@@ -1,0 +1,326 @@
+//! Secrets (the Google and Spotify sign-ins) in the OS credential store: Windows
+//! Credential Manager, encrypted to the signed-in Windows user, on macOS the login
+//! Keychain, or on Linux the Secret Service (GNOME Keyring, KWallet).
+//!
+//! A credential holds at most 2,560 bytes and a Google cookie is close to that, so a
+//! secret is split over numbered entries: `name`, `name #2`, `name #3`, …
+//! Linux without a Secret Service running, a Keychain that refuses, and other
+//! systems keep the secret in a file only this user can read, in the data folder.
+
+use std::path::Path;
+
+const SERVICE: &str = "YouTube Music";
+
+/// The credential names for `name`, scoped to the data folder when it isn't the
+/// default one (`YTM_DATA_DIR` dev profiles, tests), so those never share or touch
+/// the real sign-ins.
+fn key(name: &str, data_dir: &Path) -> String {
+    let default = directories::ProjectDirs::from("", "", "YouTube Music").map(|d| d.data_dir().to_path_buf());
+    if default.as_deref() == Some(data_dir) {
+        name.to_owned()
+    } else {
+        format!("{name} ({})", data_dir.display())
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod store {
+    /// Credential Manager's limit on one secret. Secrets written in parts are read back
+    /// by this size everywhere, so those saved in parts by earlier versions still load.
+    const CHUNK: usize = 2560;
+    /// How much of a secret one entry holds when written. The Keychain and the Secret
+    /// Service have no such limit, and on macOS every entry asks for access on its own
+    /// (after each update, since the app is signed ad hoc), so there the whole secret
+    /// goes in one entry: one prompt instead of one per part.
+    #[cfg(windows)]
+    const WRITE_CHUNK: usize = CHUNK;
+    #[cfg(not(windows))]
+    const WRITE_CHUNK: usize = usize::MAX;
+    /// One store operation at a time: writes and deletes from several threads at once
+    /// can be lost (stale parts were left behind in testing).
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(test)]
+    pub fn tests_entry(key: &str, part: usize) -> keyring::Entry {
+        entry(key, part).unwrap()
+    }
+
+    fn entry(key: &str, part: usize) -> keyring::Result<keyring::Entry> {
+        let user = if part == 0 { key.to_owned() } else { format!("{key} #{}", part + 1) };
+        keyring::Entry::new(super::SERVICE, &user)
+    }
+
+    pub fn get(key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const MAX_PARTS: usize = 64;
+        let mut out = Vec::new();
+        for part in 0..MAX_PARTS {
+            match entry(key, part)?.get_secret() {
+                Ok(bytes) => {
+                    let full = bytes.len() == CHUNK;
+                    out.extend(bytes);
+                    if !full {
+                        break;
+                    }
+                }
+                Err(keyring::Error::NoEntry) if part == 0 => return Ok(None),
+                Err(keyring::Error::NoEntry) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    pub fn set(key: &str, secret: &[u8]) -> anyhow::Result<()> {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A secret of an exact multiple of CHUNK ends with an empty part, so reading knows
+        // where it stops. Written whole (WRITE_CHUNK), one of exactly CHUNK bytes makes the
+        // reader look for a second part, which isn't there: `delete_from` below removes
+        // any an earlier version left.
+        let mut parts: Vec<&[u8]> = secret.chunks(WRITE_CHUNK).collect();
+        if (WRITE_CHUNK == CHUNK && secret.len().is_multiple_of(CHUNK)) || secret.is_empty() {
+            parts.push(&[]);
+        }
+        const MAX_PARTS: usize = 64;
+        anyhow::ensure!(parts.len() <= MAX_PARTS, "secret exceeds maximum size ({} bytes)", MAX_PARTS * CHUNK);
+        for (i, part) in parts.iter().enumerate() {
+            entry(key, i)?.set_secret(part)?;
+        }
+        delete_from(key, parts.len())
+    }
+
+    pub fn delete(key: &str) -> anyhow::Result<()> {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        delete_from(key, 0)
+    }
+
+    /// Delete parts `first..` (left over from a longer secret).
+    fn delete_from(key: &str, first: usize) -> anyhow::Result<()> {
+        const MAX_PARTS: usize = 64;
+        for part in first..MAX_PARTS {
+            match entry(key, part)?.delete_credential() {
+                Ok(()) => {}
+                Err(keyring::Error::NoEntry) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod file {
+    use std::path::{Path, PathBuf};
+
+    /// No store here: the secret is a file named after its key, in the data folder.
+    fn path(key: &str, dir: &Path) -> PathBuf {
+        let safe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        dir.join(format!("{safe}.secret"))
+    }
+
+    pub fn get(key: &str, dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        match std::fs::read(path(key, dir)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set(key: &str, dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let p = path(key, dir);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = p.with_extension(format!("secret.{}.{seq}.tmp", std::process::id()));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = f.write_all(secret).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
+        match std::fs::remove_file(path(key, dir)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The store everywhere but Windows: the Keychain on macOS or the Secret Service on
+/// Linux when one answers, otherwise the file in `dir`.
+#[cfg(not(windows))]
+mod either {
+    use std::path::Path;
+
+    pub fn get(key: &str, dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match super::store::get(key) {
+            Ok(Some(s)) => return Ok(Some(s)),
+            Ok(None) => {}
+            Err(e) => log::debug!("credential store unavailable: {e:#}"),
+        }
+        super::file::get(key, dir)
+    }
+
+    pub fn set(key: &str, dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match super::store::set(key, secret) {
+            // Saved in the keyring: drop any copy an earlier run left in a file.
+            Ok(()) => return super::file::delete(key, dir),
+            Err(e) => log::info!("no credential store, keeping {key:?} in a file: {e:#}"),
+        }
+        super::file::set(key, dir, secret)
+    }
+
+    pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Err(e) = super::store::delete(key) {
+            log::debug!("credential store unavailable: {e:#}");
+        }
+        super::file::delete(key, dir)
+    }
+}
+
+#[cfg(not(windows))]
+use either as backend;
+
+/// Windows has only the Credential Manager; the data folder is just part of the key.
+#[cfg(windows)]
+mod backend {
+    use std::path::Path;
+
+    pub fn get(key: &str, _dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        super::store::get(key)
+    }
+    pub fn set(key: &str, _dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
+        super::store::set(key, secret)
+    }
+    pub fn delete(key: &str, _dir: &Path) -> anyhow::Result<()> {
+        super::store::delete(key)
+    }
+}
+
+/// The secret saved under `name`, if any.
+pub fn get(name: &str, data_dir: &Path) -> Option<Vec<u8>> {
+    backend::get(&key(name, data_dir), data_dir).unwrap_or_else(|e| {
+        log::warn!("couldn't read {name} from the credential store: {e:#}");
+        None
+    })
+}
+
+pub fn set(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
+    backend::set(&key(name, data_dir), data_dir, secret)
+}
+
+pub fn delete(name: &str, data_dir: &Path) {
+    if let Err(e) = backend::delete(&key(name, data_dir), data_dir) {
+        log::warn!("couldn't delete {name} from the credential store: {e:#}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn round_trip_across_chunks() {
+        let key = &format!("youtube-music vault test {}", std::process::id());
+        for len in [0, 10, 2560, 2561, 6000, 100] {
+            let secret: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            super::store::set(key, &secret).unwrap();
+            assert_eq!(super::store::get(key).unwrap().unwrap(), secret, "{len} bytes");
+        }
+        super::store::delete(key).unwrap();
+        assert!(super::store::get(key).unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod stress {
+    #[test]
+    #[ignore]
+    fn parallel_stress() {
+        let pid = std::process::id();
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for round in 0..15 {
+                        let key = format!("youtube-music stress {pid} {t}");
+                        super::store::set(&key, &vec![7u8; 6000]).unwrap();
+                        super::store::set(&key, &[7u8; 100]).unwrap();
+                        assert_eq!(super::store::get(&key).unwrap().unwrap().len(), 100, "round {round}");
+                        super::store::delete(&key).unwrap();
+                        for part in 0..3 {
+                            assert!(matches!(super::store::tests_entry(&key, part).get_secret(), Err(keyring::Error::NoEntry)), "thread {t} round {round} part {part} left");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_tests {
+    #[test]
+    fn round_trip_in_keyring_or_file() {
+        let dir = std::env::temp_dir().join(format!("youtube-music-vault-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for len in [0, 10, 2560, 2561, 6000, 100] {
+            let secret: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            super::set("test", &dir, &secret).unwrap();
+            assert_eq!(super::get("test", &dir).unwrap(), secret, "{len} bytes");
+        }
+        let in_keyring = super::store::get(&super::key("test", &dir)).ok().flatten().is_some();
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        // Exactly one copy: in the keyring, or in an owner-only file.
+        if in_keyring {
+            assert!(files.is_empty(), "keyring secret also left in a file");
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        eprintln!("stored in {}", if in_keyring { "the credential store" } else { "a file" });
+        super::delete("test", &dir);
+        assert!(super::get("test", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A secret an earlier version saved in parts still loads, and the next save puts it
+    /// in one entry and removes the old parts.
+    #[test]
+    fn parts_from_earlier_versions() {
+        let key = &format!("youtube-music vault parts test {}", std::process::id());
+        let old: Vec<u8> = (0..2660).map(|i| (i % 251) as u8).collect();
+        let (first, second) = old.split_at(2560);
+        let part = |i| super::store::tests_entry(key, i);
+        if part(0).set_secret(first).is_err() {
+            eprintln!("no credential store here, skipped");
+            return;
+        }
+        part(1).set_secret(second).unwrap();
+        assert_eq!(super::store::get(key).unwrap().unwrap(), old);
+        let new = vec![7u8; 3000];
+        super::store::set(key, &new).unwrap();
+        assert_eq!(super::store::get(key).unwrap().unwrap(), new);
+        assert!(matches!(part(1).get_secret(), Err(keyring::Error::NoEntry)), "old second part left");
+        super::store::delete(key).unwrap();
+        assert!(super::store::get(key).unwrap().is_none());
+    }
+}

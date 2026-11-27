@@ -1,0 +1,244 @@
+{
+  "id": "spotify",
+  "name": "Spotify",
+  "creators": [
+    "YouTube Music Desktop"
+  ],
+  "blurb": "Spotify desktop look: #1DB954 green accents, pure black frame with #121212 rounded surfaces, floating Your Library sidebar, green card play buttons, pill search & chips, and centered player controls.",
+  "source": "Spotify Desktop UI",
+  "accent": "#1db954",
+  "background": {
+    "mode": "accent_gradient",
+    "solid": "#000000",
+    "solid_light": "#f6f6f6",
+    "scrim": 0.25,
+    "np_dim": 0.52,
+    "page_dim": 0.22,
+    "crossfade_secs": 0.6
+  },
+  "lyrics": {
+    "font": "Spotify Mix UI Title",
+    "font_rem": [
+      [
+        0,
+        2.8
+      ],
+      [
+        1280,
+        3.6
+      ],
+      [
+        1600,
+        4.2
+      ]
+    ],
+    "line_height": 1.28,
+    "line_padding_rem": 1.4,
+    "anchor": 0.42,
+    "dim_alpha": 0.35,
+    "wobble": false
+  },
+  "cover": {
+    "radius": 10.0,
+    "size": 1.0,
+    "max_frac": 0.82
+  },
+  "now_playing": {
+    "title_align": "left",
+    "title_px": 24.0,
+    "artist_px": 16.0,
+    "title_lyric_font": true,
+    "panel_frac": [
+      0.42,
+      0.44
+    ],
+    "switch": {
+      "back": 0.12,
+      "selected": 0.22,
+      "radius": 20.0,
+      "at_corner": true,
+      "at_right": true,
+      "plain": true
+    }
+  },
+  "chrome": {
+    "radius": 8.0,
+    "player_bar": "docked",
+    "bar_height": 84.0,
+    "bar_color": "#000000",
+    "bar_layout": "song_left",
+    "progress_at": "above_transport",
+    "progress_width_frac": 0.38,
+    "progress_px": 4.0,
+    "progress_color": "accent",
+    "progress_radius": 100.0,
+    "progress_track": 0.24,
+    "progress_thumb": true,
+    "progress_thumb_px": 6.0,
+    "progress_thumb_color": "#ffffff",
+    "time_at": "above_progress",
+    "time_alpha": 0.72,
+    "play_button": "disc",
+    "play_scale": 0.92,
+    "transport_scale": 0.9,
+    "transport_gap": 1.15,
+    "side_alpha": 0.75,
+    "thumb_px": 56.0,
+    "thumb_radius": 6.0,
+    "bar_title_px": 14.0,
+    "bar_title_weight": "semibold",
+    "bar_byline_px": 12.0,
+    "bar_byline_alpha": 0.7,
+    "bar_np_border": false,
+    "bar_edge_top": false,
+    "tip_fill": "#282828",
+    "tip_text": "#ffffff"
+  },
+  "app": {
+    "font": "Spotify Mix UI",
+    "page_bg": "solid",
+    "sidebar": "floating",
+    "sidebar_alpha": 0.075,
+    "sidebar_border": 0.0,
+    "bar_alpha": 1.0,
+    "bar_border": false,
+    "nav": "pill",
+    "chip": "pill",
+    "chip_radius": 20.0,
+    "card_radius": 8.0,
+    "card_fill": 0.055,
+    "card_stroke": 0.0,
+    "thumb_radius": 6.0,
+    "panel_radius": 8.0,
+    "menu_radius": 6.0,
+    "menu_border": 0.06,
+    "menu_color": "#282828",
+    "hover": 0.1,
+    "text_dim": "#b3b3b3",
+    "text_color": "#ffffff",
+    "search_radius": 24.0,
+    "search_alpha": 0.12,
+    "search_border": 0.0,
+    "accent_controls": true,
+    "sheet": [
+      0.072,
+      10.0
+    ],
+    "heading_px": 24.0,
+    "heading_weight": "extra_bold",
+    "strap_alpha": 0.68,
+    "immersive_header": 0.52,
+    "header_title_px": 46.0,
+    "header_title_weight": "extra_bold",
+    "header_art_shadow": [
+      8.0,
+      28.0,
+      0.55
+    ],
+    "header_art_hover": 1.03,
+    "header_play_shadow": [
+      6.0,
+      18.0,
+      0.35
+    ],
+    "tabular_digits": true,
+    "scrollbar": [
+      8.0,
+      0.25
+    ],
+    "scrollbar_color": "#5a5a5a",
+    "controls": {
+      "idle_alpha": 0.78,
+      "button_fill": 0.09,
+      "button_hover": 0.14,
+      "accent_primary": true,
+      "play_hover_scale": 1.06,
+      "press_scale": 0.96
+    },
+    "nav_item": {
+      "radius": 6.0,
+      "height": 42.0,
+      "hover": 0.07,
+      "selected": 0.13,
+      "width": 248.0,
+      "hide_divider": true,
+      "playlists_label": "Your Library",
+      "playlists_plus": true,
+      "selected_color": "#ffffff"
+    },
+    "chip_look": {
+      "height": 32.0,
+      "fill": 0.1,
+      "hover": 0.16,
+      "selected_fill": "white",
+      "selected_text": "#000000",
+      "weight": "medium",
+      "selected_weight": "bold"
+    },
+    "card_look": {
+      "hover_scale": 1.0,
+      "shadow": [
+        8.0,
+        20.0,
+        0.45
+      ],
+      "title_px": 15.0,
+      "title_weight": "bold",
+      "subtitle_alpha": 0.7,
+      "image_zoom": 0.0,
+      "image_dim": 0.12,
+      "play_px": 48.0,
+      "play_alpha": 1.0,
+      "play_hover_accent": true,
+      "play_hover_scale": 1.06,
+      "play_color": "#1db954",
+      "play_glyph_color": "#000000",
+      "play_glyph_px": 11.0
+    },
+    "row_look": {
+      "height": 54.0,
+      "thumb_px": 40.0,
+      "radius": 6.0,
+      "hover": 0.09,
+      "current": 0.12,
+      "current_color": "#1db954",
+      "hover_menu": true,
+      "menu_dots_across": true,
+      "byline_alpha": 0.68,
+      "pad": 12.0
+    },
+    "menu_look": {
+      "row_px": 38.0,
+      "hover": 0.12,
+      "alpha": 1.0,
+      "shadow": [
+        8.0,
+        24.0,
+        0.55
+      ],
+      "row_radius": 4.0
+    },
+    "search_look": {
+      "height": 44.0,
+      "max_px": 480.0,
+      "color": "#1f1f1f",
+      "focus_color": "#ffffff",
+      "focus_ring": 2.0,
+      "drop_radius": 10.0,
+      "item_radius": 6.0
+    },
+    "toast_look": {
+      "color": "#1db954",
+      "text_color": "#000000",
+      "alpha": 1.0,
+      "radius": 8.0
+    },
+    "toggle_look": {
+      "size": [
+        42.0,
+        24.0
+      ],
+      "knob": 18.0
+    }
+  }
+}
