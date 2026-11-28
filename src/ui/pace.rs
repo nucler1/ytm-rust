@@ -28,7 +28,7 @@ struct Pace {
 /// Dev hooks: YTM_FPS=<hz> holds each frame to exactly 1/<hz> s instead, as vsync does
 /// on a visible window of that refresh rate (test windows sit off-screen, where Windows
 /// gives them ~21 fps); YTM_FPS_LOG logs the rate reached every 5 s.
-pub(super) fn frame(ctx: &egui::Context) {
+pub(super) fn frame(ctx: &egui::Context, max_fps: Option<f64>) {
     // A second pass in the same frame is no new frame.
     if ctx.current_pass_index() > 0 {
         return;
@@ -47,7 +47,12 @@ pub(super) fn frame(ctx: &egui::Context) {
         p.gap = gap();
         p.gap_checked = now;
     }
-    if let Some(next) = p.gap.map(|g| p.last + g)
+    let cap_gap = max_fps.filter(|&hz| hz > 0.0).map(|hz| Duration::from_secs_f64(1.0 / hz));
+    let effective_gap = match (p.gap, cap_gap) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(next) = effective_gap.map(|g| p.last + g)
         && next > now
     {
         std::thread::sleep(next - now);

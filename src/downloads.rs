@@ -127,6 +127,22 @@ impl Drop for TempGuard<'_> {
     }
 }
 
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(dst);
+                if std::fs::rename(src, dst).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(first)
+        }
+    }
+}
+
 fn write_index() {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,7 +154,7 @@ fn write_index() {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let mut guard = TempGuard::new(&tmp);
-    match std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file)) {
+    match std::fs::write(&tmp, json).and_then(|_| replace_file(&tmp, &file)) {
         Ok(()) => guard.disarm(),
         Err(e) => log::warn!("couldn't save the downloads index: {e}"),
     }
@@ -406,7 +422,7 @@ pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let mut guard = TempGuard::new(&tmp);
-    match std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file)) {
+    match std::fs::write(&tmp, json).and_then(|_| replace_file(&tmp, &file)) {
         Ok(()) => guard.disarm(),
         Err(e) => {
             log::warn!("couldn't save the lyrics of {video_id}: {e}");
@@ -420,7 +436,7 @@ pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
             let mut tag = mp4ameta::Tag::read_from_path(&tmp)?;
             tag.set_lyrics(&words);
             tag.write_to_path(&tmp)?;
-            std::fs::rename(&tmp, &audio)?;
+            replace_file(&tmp, &audio)?;
             Ok(())
         });
         match res {
@@ -504,8 +520,11 @@ pub fn save_blocks(t: &Track, blocks: &[bytes::Bytes], duration_ms: u64, loudnes
     {
         log::warn!("couldn't tag {}: {e:#}", path.display());
     }
-    std::fs::rename(&part, &path)?;
+    replace_file(&part, &path)?;
     guard.disarm();
+    if let Some(old_path) = mine.as_ref().filter(|old| *old != &path) {
+        let _ = std::fs::remove_file(old_path);
+    }
     {
         let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         let (mut first, mut videos) = st.index.get(&t.id).map(|e| (e.stands_for.clone(), e.videos.clone())).unwrap_or_default();
@@ -560,8 +579,11 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
         // Untagged audio still plays; keep it.
         log::warn!("couldn't tag {}: {e:#}", path.display());
     }
-    std::fs::rename(&part, &path)?;
+    replace_file(&part, &path)?;
     guard.disarm();
+    if let Some(old_path) = mine.as_ref().filter(|old| *old != &path) {
+        let _ = std::fs::remove_file(old_path);
+    }
     {
         let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         // Saved again, it stays the song version of the videos it was already.

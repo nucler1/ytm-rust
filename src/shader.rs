@@ -852,8 +852,8 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
         }
         let vp = info.viewport_in_pixels();
         let sigma = (f.look[0] * info.pixels_per_point).max(1.0);
-        // Each level about doubles the blur; the sample distance covers what's in between.
-        let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
+        // Each level about doubles the blur; cap at 3 levels to keep GPU FBO passes light.
+        let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, 3.min(LEVELS as i32 - 1)) as usize;
         let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
         let pad = (sigma * 2.5) as i32 + (2 << n);
         // The region to read, with room around it so its edges have something to blur with,

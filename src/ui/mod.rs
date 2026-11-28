@@ -823,6 +823,7 @@ pub struct App {
     /// When playback became idle (paused/stopped), for trimming unused memory.
     idle_since: Option<f64>,
     idle_trimmed: bool,
+    hidden_trim_at: Option<f64>,
     /// eframe's saved window geometry ("window") from the last time it was visible.
     good_window: Option<String>,
     /// The sidebar is a narrow icon rail.
@@ -1150,6 +1151,7 @@ impl App {
             window_hidden: false,
             idle_since: None,
             idle_trimmed: false,
+            hidden_trim_at: None,
             good_window: get("window"),
             sidebar_collapsed: get("sidebar_collapsed").is_some_and(|v| v == "1"),
             update_checked: None,
@@ -1714,10 +1716,19 @@ impl App {
             // Both lock and unlock arrived before this frame (e.g. waking from sleep): stay playing.
             self.paused_by_lock = false;
         } else {
-            if screen_locked && self.addon_auto_pause && self.playing() {
+            if screen_locked && self.addon_auto_pause && (self.playing() || self.buffering) {
                 self.paused_by_lock = true;
                 self.paused_by_lock_at = now;
-                self.toggle();
+                if self.buffering {
+                    self.generation += 1;
+                    self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                    self.audio.send(crate::audio::AudioCmd::Stop);
+                    self.buffering = false;
+                    self.resume_at = Some(Duration::ZERO);
+                    self.resume_counts = true;
+                } else {
+                    self.toggle();
+                }
             }
             if screen_unlocked && self.addon_auto_resume_unlock && self.paused_by_lock && !self.playing() {
                 self.paused_by_lock = false;
@@ -1839,8 +1850,9 @@ impl App {
             self.ab_track_id = cur_id;
             self.ab_loop = (None, None);
         }
-        if self.addon_ab_loop
-            && let (Some(a), Some(b)) = self.ab_loop
+        if !self.addon_ab_loop {
+            self.ab_loop = (None, None);
+        } else if let (Some(a), Some(b)) = self.ab_loop
             && b > a + Duration::from_millis(300)
             && self.playing()
         {
@@ -1931,7 +1943,12 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        pace::frame(ctx);
+        let max_fps = if self.np_open && self.playing() && self.np_tab == NpTab::Lyrics && self.lyrics_full_rate {
+            None
+        } else {
+            Some(60.0)
+        };
+        pace::frame(ctx, max_fps);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
         let focused = ctx.input(|i| i.focused);
@@ -2047,19 +2064,29 @@ impl eframe::App for App {
             crate::canvas::clear_cache();
             self.backend.trim_idle();
             trim_working_set();
+            // Run one follow-up trim after egui releases the forgotten GPU textures.
+            self.hidden_trim_at = Some(now + 1.0);
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if !self.window_hidden {
+            self.hidden_trim_at = None;
+        } else if let Some(at) = self.hidden_trim_at
+            && now >= at
+        {
+            self.hidden_trim_at = None;
+            trim_working_set();
         }
         if self.playing() || self.buffering {
             self.idle_since = None;
             self.idle_trimmed = false;
         } else {
             let since = *self.idle_since.get_or_insert(now);
-            if !self.idle_trimmed && now - since >= 30.0 {
+            if !self.idle_trimmed && now - since >= 15.0 {
                 self.idle_trimmed = true;
                 crate::canvas::clear_cache();
                 self.backend.trim_idle();
                 trim_working_set();
             } else if !self.idle_trimmed {
-                ctx.request_repaint_after(Duration::from_secs_f64((30.0 - (now - since)).max(0.5)));
+                ctx.request_repaint_after(Duration::from_secs_f64((15.0 - (now - since)).max(0.5)));
             }
         }
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
@@ -2152,6 +2179,9 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
         self.check_auto_skip(now);
+        if self.window_hidden && !self.mini.showing() {
+            return;
+        }
         let screen = ctx.content_rect();
 
         self.sync_look();
@@ -2981,7 +3011,11 @@ fn bar_layer_state(ctx: &egui::Context, layer: egui::LayerId, rect: egui::Rect) 
 fn trim_working_set() {
     #[cfg(windows)]
     unsafe {
+        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
         use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

@@ -121,14 +121,20 @@ impl Solver {
                 std::fs::create_dir_all(&self.dir)?;
                 std::fs::write(&script_tmp, pre)?;
                 std::fs::write(&sts_tmp, sts.to_string())?;
-                if let Err(e) = std::fs::rename(&script_tmp, &script) {
-                    let _ = std::fs::remove_file(&script_tmp);
-                    let _ = std::fs::remove_file(&sts_tmp);
-                    return Err(e.into());
+                if std::fs::rename(&script_tmp, &script).is_err() {
+                    let _ = std::fs::remove_file(&script);
+                    if let Err(e) = std::fs::rename(&script_tmp, &script) {
+                        let _ = std::fs::remove_file(&script_tmp);
+                        let _ = std::fs::remove_file(&sts_tmp);
+                        return Err(e.into());
+                    }
                 }
-                if let Err(e) = std::fs::rename(&sts_tmp, &sts_path) {
-                    let _ = std::fs::remove_file(&sts_tmp);
-                    return Err(e.into());
+                if std::fs::rename(&sts_tmp, &sts_path).is_err() {
+                    let _ = std::fs::remove_file(&sts_path);
+                    if let Err(e) = std::fs::rename(&sts_tmp, &sts_path) {
+                        let _ = std::fs::remove_file(&sts_tmp);
+                        return Err(e.into());
+                    }
                 }
                 // Keep only the current player: each is ~4 MB. Prune other player IDs.
                 if let Ok(old) = std::fs::read_dir(&self.dir) {

@@ -2410,6 +2410,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             });
             let mut load_idx: Option<usize> = None;
             let mut del_idx: Option<usize> = None;
+            if filter_show(ui, "queue snapshots save load restore") {
             for (i, snap) in app.queue_snapshots.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2424,6 +2425,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                         });
                     });
                 });
+            }
             }
             if let Some(i) = load_idx
                 && let Some(snap) = app.queue_snapshots.get(i).cloned()
@@ -3634,8 +3636,11 @@ fn settings_shortcuts(app: &mut App, ui: &mut Ui) {
             })
         });
         if let Some((key, mods)) = captured {
+            let has_mod = mods.ctrl || mods.command || mods.alt || mods.shift;
             if key == egui::Key::Escape {
                 app.shortcut_capture = None;
+            } else if !has_mod && matches!(key, egui::Key::Space | egui::Key::Tab | egui::Key::Enter | egui::Key::Backspace) {
+                app.toast("Use a modifier (Ctrl/Alt/Shift) with Space, Tab, Enter, or Backspace");
             } else {
                 let combo = super::actions::format_combo(mods.ctrl || mods.command, mods.alt, mods.shift, key);
                 let other = if slot == 0 { &app.shortcut_dislike_skip } else { &app.shortcut_quick_like };
@@ -4322,9 +4327,11 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                             song_changed = true;
                         }
                     });
-                    divider(ui);
-                    if eq_bands(ui, "song-eq", &mut song_gains) {
-                        song_changed = true;
+                    if filter_show(ui, tr!("settings-equalizer-search-words")) {
+                        divider(ui);
+                        if eq_bands(ui, "song-eq", &mut song_gains) {
+                            song_changed = true;
+                        }
                     }
                     if song_changed {
                         app.save_song_eq_gains(&cur_id, song_gains);

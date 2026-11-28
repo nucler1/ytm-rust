@@ -1298,13 +1298,24 @@ fn output_switcher_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent
         .on_hover_text(tip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
-        let slot = app.output_devices_pending.clone();
-        let backend = app.backend.clone();
-        std::thread::spawn(move || {
-            let devs = crate::audio::output_devices();
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(devs);
-            backend.wake();
-        });
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FETCHING: AtomicBool = AtomicBool::new(false);
+        if FETCHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            let slot = app.output_devices_pending.clone();
+            let backend = app.backend.clone();
+            if std::thread::Builder::new()
+                .name("audio-devices".into())
+                .spawn(move || {
+                    let devs = crate::audio::output_devices();
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(devs);
+                    FETCHING.store(false, Ordering::Release);
+                    backend.wake();
+                })
+                .is_err()
+            {
+                FETCHING.store(false, Ordering::Release);
+            }
+        }
     }
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
@@ -1397,7 +1408,7 @@ fn eq_quick_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color
                                 if song_on {
                                     app.eq_on = true;
                                     app.eq_per_song = true;
-                                    let seed = app.eq_gains;
+                                    let seed = app.eq_default_gains;
                                     app.save_song_eq_gains(cur_id, seed);
                                 } else {
                                     app.clear_current_song_eq();

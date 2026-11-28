@@ -22,7 +22,7 @@ const DISK_BUDGET: u64 = 64 * 1024 * 1024;
 /// A page full of covers doesn't ask for them all at once.
 const MAX_DOWNLOADS: usize = 8;
 /// Downloaded pictures not made into textures yet, kept in memory.
-const BYTES_BUDGET: usize = 4 * 1024 * 1024;
+const BYTES_BUDGET: usize = 2 * 1024 * 1024;
 
 enum Entry {
     Pending,
@@ -202,7 +202,9 @@ impl BytesLoader for HttpImages {
     }
 
     fn forget_all(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        cache.shrink_to_fit();
     }
 
     fn byte_size(&self) -> usize {
@@ -223,12 +225,12 @@ impl BytesLoader for HttpImages {
 }
 
 /// GPU memory the thumbnails may keep before the least recently drawn are dropped.
-const TEXTURE_BUDGET: usize = 12 * 1024 * 1024;
+const TEXTURE_BUDGET: usize = 6 * 1024 * 1024;
 /// A big picture (now playing's cover, a banner: 3.5 MB at 960 px) not drawn for this
 /// long is dropped even under the budget: one per song played would otherwise pile up
 /// until it. It comes back from the disk cache when it's next shown.
 const BIG: usize = 1024 * 1024;
-const BIG_UNUSED: Duration = Duration::from_secs(30);
+const BIG_UNUSED: Duration = Duration::from_secs(15);
 
 struct Texture {
     handle: TextureHandle,
@@ -301,7 +303,9 @@ impl TextureLoader for Textures {
     }
 
     fn forget_all(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cache.clear();
+        state.cache.shrink_to_fit();
     }
 
     fn end_pass(&self, pass_index: u64) {

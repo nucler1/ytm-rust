@@ -395,6 +395,22 @@ fn trim_heap_periodically() {
             unsafe { libc::malloc_trim(0) };
         })
         .ok();
+    #[cfg(windows)]
+    std::thread::Builder::new()
+        .name("heap-trim".into())
+        .spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: Win32 process-local heap compaction and working-set trim.
+            unsafe {
+                use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+                use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+                if let Ok(heap) = GetProcessHeap() {
+                    let _ = HeapCompact(heap, HEAP_FLAGS(0));
+                }
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            }
+        })
+        .ok();
 }
 
 /// Linux: note what the session is, and pick the window system for this run. Called
