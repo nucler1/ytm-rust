@@ -42,6 +42,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+#[allow(dead_code)]
 const LATEST: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases/latest";
 const ALL_RELEASES: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases";
 const BY_TAG: &str = "https://api.github.com/repos/nucler1/ytm-rust/releases/tags/v";
@@ -214,11 +215,7 @@ fn asset_name(version: &str) -> String {
     } else {
         (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
     };
-    if portable {
-        format!("ytm-rs-portable-{version}{suffix}.zip")
-    } else {
-        format!("Youtube Music Rust {version}{suffix}.{setup}")
-    }
+    if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
 }
 
 fn valid_asset_filename(name: &str) -> bool {
@@ -243,24 +240,47 @@ fn pick_asset<'a>(assets: &'a [serde_json::Value], want: &str, portable: bool) -
             has_arm64 == is_arm64
         };
         if portable {
-            return assets.iter().find(|x| {
+            return assets
+                .iter()
+                .find(|x| {
+                    x["name"].as_str().is_some_and(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        arch_ok(&lower) && lower.ends_with(".zip") && lower.contains("portable")
+                    })
+                })
+                .or_else(|| {
+                    assets.iter().find(|x| {
+                        x["name"].as_str().is_some_and(|n| {
+                            let lower = n.to_ascii_lowercase();
+                            arch_ok(&lower) && lower.ends_with(".zip")
+                        })
+                    })
+                })
+                .or_else(|| {
+                    assets.iter().find(|x| {
+                        x["name"].as_str().is_some_and(|n| {
+                            let lower = n.to_ascii_lowercase();
+                            arch_ok(&lower) && lower.ends_with(".exe") && !lower.starts_with("unins")
+                        })
+                    })
+                });
+        }
+        return assets
+            .iter()
+            .find(|x| {
                 x["name"].as_str().is_some_and(|n| {
                     let lower = n.to_ascii_lowercase();
-                    arch_ok(&lower) && lower.ends_with(".zip") && lower.contains("portable")
+                    arch_ok(&lower) && lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|x| {
+                    x["name"].as_str().is_some_and(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        arch_ok(&lower) && lower.ends_with(".exe") && !lower.starts_with("unins")
+                    })
                 })
             });
-        }
-        return assets.iter().find(|x| {
-            x["name"].as_str().is_some_and(|n| {
-                let lower = n.to_ascii_lowercase();
-                arch_ok(&lower)
-                    && lower.ends_with(".exe")
-                    && (lower.contains("setup")
-                        || lower.contains("installer")
-                        || lower.contains("youtube music rust")
-                        || lower.contains("youtube.music.rust"))
-            })
-        });
     }
     None
 }
@@ -632,7 +652,7 @@ impl Updater {
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
         let http = client()?;
         // Nightlies are prereleases, which the latest release never is: they're in the list.
-        let feed_url = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| if nightly { format!("{ALL_RELEASES}?per_page=30") } else { LATEST.to_owned() });
+        let feed_url = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| format!("{ALL_RELEASES}?per_page=30"));
         let resp = http
             .get(feed_url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -664,8 +684,8 @@ impl Updater {
         // A release published before its installer was built: nothing to install
         // yet, so this isn't an error. The next check picks it up.
         let Some(asset) = release["assets"].as_array().and_then(|a| pick_asset(a, &want, portable)) else {
-            log::info!("update: release {tag} has no {want} yet");
-            return Ok(State::UpToDate);
+            log::warn!("update: release {tag} has no matching asset for {want}");
+            return Ok(State::Failed(format!("Release {tag} has no compatible download asset")));
         };
         let file_name = asset["name"].as_str().unwrap_or(want.as_str());
         anyhow::ensure!(valid_asset_filename(file_name), "invalid release asset filename: {file_name}");
@@ -740,9 +760,13 @@ impl Updater {
             }
         }
         let unpacked = self.dir.join(format!("ytm-rs-{version}"));
+        let is_archive = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("tgz"));
         let ready = if cfg!(target_os = "macos") && !portable {
             open_dmg(&path, &unpacked)?
-        } else if portable || cfg!(unix) {
+        } else if is_archive || (cfg!(unix) && !cfg!(target_os = "macos")) {
             unzip_exe(&path, &unpacked)?
         } else {
             path
@@ -957,10 +981,9 @@ fn valid_download_url(raw: &str) -> bool {
     if parsed.scheme() != "https" {
         return false;
     }
-    matches!(
-        parsed.host_str(),
-        Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com" | "github-releases.githubusercontent.com")
-    )
+    parsed.host_str().is_some_and(|h| {
+        h == "github.com" || h.ends_with(".github.com") || h.ends_with(".githubusercontent.com")
+    })
 }
 
 fn file_sha256(path: &Path) -> anyhow::Result<String> {

@@ -3573,7 +3573,11 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             tr!("settings-automatic-updates-desc")
         };
         setting_row(ui, tr!("settings-automatic-updates"), Some(auto_desc), |ui| {
-            ui.add_enabled_ui(installed, |ui| toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates")));
+            ui.add_enabled_ui(installed, |ui| {
+                if toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates")).changed() && app.auto_update {
+                    check = true;
+                }
+            });
         });
         divider(ui);
         let desc = "Stable: finished releases, ready for everyday listening.\nNightly: experimental. It can break at any time.";
