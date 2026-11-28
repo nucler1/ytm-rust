@@ -1,7 +1,8 @@
 # YouTube Music Project Guidelines & Workflow
 
 ## Build & Release Protocol
-- **Version Source of Truth:** Always inspect `Cargo.toml` (`version` on line 3) as the single source of truth for the release version. Tag and publish all releases with that exact version (e.g. tag `v<version>`, `ytm-rs-portable-<version>.zip`, `ytm-rs-setup-<version>.exe`).
+- **Version Source of Truth:** Always inspect `Cargo.toml` (`version` on line 3) as the single source of truth for the release version. Tag and publish all releases with that exact version (e.g. tag `v<version>`).
+- **Release Assets (No Portable Zip):** Do NOT release or package Portable Zip (`ytm-rs-portable-*.zip`). Only publish the installer / setup executable (`ytm-rs-setup-<version>.exe` or `YouTube.Music.Setup.exe`).
 - **Release Output Placement:** Whenever compiling release builds (`cargo build --release`), always copy the output binary `youtube-music\target\release\youtube_music.exe` to `..\YouTube Music Setup.exe` (in `C:\Users\smpm5\Desktop\Youtube music\YouTube Music Setup.exe`).
 - **Disk Space Cleanup (`cargo clean`):** Always run `cargo clean` (or delete `target\`) immediately after finishing verification/builds so intermediate compilation artifacts do not accumulate and consume 6+ GB of disk space.
 - **No Loose Duplicate Binaries:** Never leave loose `.exe` files in the `youtube-music\` source directory or duplicate binaries in the workspace root.
