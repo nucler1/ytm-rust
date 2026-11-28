@@ -1586,7 +1586,7 @@ impl Backend {
         let playing = self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, s)| s.clone());
         let (found, ()) = tokio::join!(self.find_stream(&video_id), async {
             if let Some(s) = playing {
-                s.finished().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), s.finished()).await;
             }
         });
         if moot() {
@@ -2525,9 +2525,12 @@ impl Backend {
     }
 
     /// Releases cached swap/prefetch stream buffers while idle or hidden to keep RAM low.
-    pub fn trim_idle(&self) {
+    /// Pass `keep_prefetch = true` while playing so minimizing doesn't drop the next song's buffer.
+    pub fn trim_idle(&self, keep_prefetch: bool) {
         *self.swap_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some((_, s)) = self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if !keep_prefetch
+            && let Some((_, s)) = self.prefetched.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
             s.cancel();
         }
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());

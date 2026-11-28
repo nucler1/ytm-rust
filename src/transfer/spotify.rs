@@ -859,8 +859,9 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let tmp = cache.with_extension(format!("json.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &cache)).is_err() {
+        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &cache)).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&cache, &json);
         }
     }
     Ok(hashes)

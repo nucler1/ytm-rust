@@ -92,12 +92,14 @@ struct Entry {
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
 /// As Settings titles them, in this run's language: a search for one finds it there.
-fn sections() -> [(&'static str, SettingsTab); 23] {
+fn sections() -> [(&'static str, SettingsTab); 27] {
     use SettingsTab::*;
     [
         (tr!("settings-account"), Account),
         (tr!("settings-connections"), Connections),
         (tr!("settings-playback"), Playback),
+        (tr!("settings-song-ratings"), Playback),
+        ("Addons", Playback),
         ("Recap", Recap),
         (tr!("settings-sound"), Playback),
         (tr!("settings-music-videos"), Playback),
@@ -107,6 +109,7 @@ fn sections() -> [(&'static str, SettingsTab); 23] {
         (tr!("settings-lyrics-timing"), Lyrics),
         (tr!("settings-lyrics-sources"), Lyrics),
         (tr!("settings-appearance"), Appearance),
+        ("Custom theme (Mix & match)", Appearance),
         (tr!("settings-mini-player"), Appearance),
         (tr!("settings-app-icon"), Appearance),
         (tr!("settings-general"), General),
@@ -114,6 +117,7 @@ fn sections() -> [(&'static str, SettingsTab); 23] {
         (tr!("settings-downloads"), General),
         (tr!("settings-network"), General),
         ("Import", General),
+        ("Rating shortcuts", Shortcuts),
         (tr!("settings-keyboard-shortcuts"), Shortcuts),
         ("System-wide shortcuts", Shortcuts),
         (tr!("settings-updates"), About),
@@ -514,6 +518,8 @@ mod tests {
         // A section's title, written out or by its message's id.
         let titled = |name: &str| {
             code.contains(&format!("(ui, \"{name}\""))
+                || code.contains(&format!("ui,\n        \"{name}\""))
+                || code.contains(&format!("ui,\r\n        \"{name}\""))
                 || code.match_indices("(ui, tr!(\"").any(|(i, _)| {
                     let rest = &code[i + 10..];
                     let id = &rest[..rest.find('"').unwrap_or(0)];

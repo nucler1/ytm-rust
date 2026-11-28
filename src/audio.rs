@@ -617,7 +617,7 @@ const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
 
 /// How long a song keeps playing at full volume for the next one to load before it
 /// fades out anyway.
-const HANDOFF_WAIT: Duration = Duration::from_secs(3);
+const HANDOFF_WAIT: Duration = Duration::from_secs(5);
 
 /// Gain for a volume slider position. Ears hear amplitude roughly logarithmically,
 /// so on a linear slider nearly all the change is in its bottom few pixels; the cubic
@@ -1029,6 +1029,10 @@ fn run(
                     fade_in = f.start(crossfade);
                     log::debug!("audio: crossfade into generation {generation} over {fade_in} ms");
                 }
+                if fade_in == 0 && crossfade > 0 && !fading.is_empty() {
+                    fade_in = crossfade.clamp(QUICK_FADE_MS, 2000);
+                    log::debug!("audio: late crossfade into generation {generation} over {fade_in} ms");
+                }
                 fade_out = Arc::new(AtomicU32::new(0));
                 song_ms = new_song_ms;
                 player.append(Meter::new(source, status.clone(), fade_in, fade_out.clone()));
@@ -1121,7 +1125,11 @@ fn run(
             {
                 // Keeps playing at full volume until the next song starts (see `Start`).
                 // In real time, at the speed it's playing.
-                let left = length.map(|d| d.saturating_sub(song_pos(&song_ms)).div_f32(status.speed()));
+                let sk_frames = status.skipped_frames.load(Ordering::Relaxed);
+                let sk_rate = status.skipped_rate.load(Ordering::Relaxed).max(1) as u64;
+                let sk_ms = sk_frames.saturating_mul(1000) / sk_rate;
+                let effective_pos = song_pos(&song_ms) + Duration::from_millis(sk_ms);
+                let left = length.map(|d| d.saturating_sub(effective_pos).div_f32(status.speed()));
                 log::debug!("audio: handing off from generation {current}, {left:?} left");
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 fading.push(Fading { player: old, shared: shared.take(), out: fade_out.clone(), waiting: Some((Instant::now(), left)) });
@@ -1320,7 +1328,8 @@ fn run(
             let sk_frames = status.skipped_frames.load(Ordering::Relaxed);
             let sk_rate = status.skipped_rate.load(Ordering::Relaxed).max(1) as u64;
             let sk_ms = sk_frames.saturating_mul(1000) / sk_rate;
-            status.set_position((pos.as_millis() as u64).saturating_add(sk_ms));
+            let effective_pos = pos + Duration::from_millis(sk_ms);
+            status.set_position(effective_pos.as_millis() as u64);
             // Start the next song early, to crossfade into it. Not for songs barely
             // longer than the fade, nor while a pause fades out (it'd start the next one
             // playing). (The fade's in real time: more of the song when faster.)
@@ -1330,7 +1339,7 @@ fn run(
                 && !status.hushed.load(Ordering::Relaxed)
                 && let Some(d) = length
                 && d > crossfade * 2
-                && pos + crossfade >= d
+                && effective_pos + crossfade >= d
                 // Not a podcast feed's file: the ads its host puts in make it run longer
                 // than YouTube Music's length, so it plays to its real end.
                 && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed)

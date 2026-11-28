@@ -95,6 +95,7 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
     if !matches!(s, Setting::Custom(_)) {
         crate::vault::delete(VAULT, data_dir);
     }
+    std::fs::create_dir_all(data_dir)?;
     std::fs::write(data_dir.join("proxy"), mode)?;
     Ok(())
 }

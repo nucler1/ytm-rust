@@ -2201,7 +2201,9 @@ pub fn compose(base_id: &str, mix: &ThemeMix) -> Preset {
     if let Some(id) = &mix.background {
         out.background = get(id).background.clone();
     }
-    if let Some(id) = &mix.accent {
+    if let Some(id) = &mix.accent
+        && !id.starts_with('#')
+    {
         out.accent = get(id).accent.clone();
     }
     use std::hash::{Hash, Hasher};
@@ -2224,13 +2226,17 @@ pub fn set_active(id: &str) {
 pub fn set_active_with_mix(base_id: &str, mix: &ThemeMix) {
     let base = get(base_id);
     let clean_slot = |slot: &Option<String>| slot.as_deref().filter(|id| get(id).id != base.id).map(|id| get(id).id.clone());
+    let clean_accent = mix.accent.as_deref().filter(|s| !s.starts_with('#')).and_then(|id| {
+        let p = get(id);
+        (p.id != base.id).then(|| p.id.clone())
+    });
     let normalized = ThemeMix {
         app: clean_slot(&mix.app),
         chrome: clean_slot(&mix.chrome),
         now_playing: clean_slot(&mix.now_playing),
         lyrics: clean_slot(&mix.lyrics),
         background: clean_slot(&mix.background),
-        accent: clean_slot(&mix.accent),
+        accent: clean_accent,
     };
     if normalized.is_empty() {
         set_active(&base.id);

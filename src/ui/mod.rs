@@ -1204,7 +1204,7 @@ impl App {
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             crossfade: get("crossfade").is_some_and(|v| v == "1"),
             handoff: false,
-            crossfade_skips: get("crossfade_skips").is_some_and(|v| v == "1"),
+            crossfade_skips: get("crossfade_skips_v2").is_none_or(|v| v == "1"),
             crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
@@ -1610,7 +1610,12 @@ impl App {
             AccentSource::Custom(c) => c,
             AccentSource::System => theme::system_accent().unwrap_or_else(|| self.look().accent(self.accent)),
             AccentSource::File => (self.file_theme().accent).or_else(|| theme::file_accent(&self.accent_file())).unwrap_or_else(|| self.look().accent(self.accent)),
-            AccentSource::Theme => self.look().accent(self.accent),
+            AccentSource::Theme => self
+                .theme_mix
+                .accent
+                .as_deref()
+                .and_then(crate::preset::hex)
+                .unwrap_or_else(|| self.look().accent(self.accent)),
         }
     }
 
@@ -2062,7 +2067,7 @@ impl eframe::App for App {
         if self.window_hidden && !was_hidden {
             ctx.forget_all_images();
             crate::canvas::clear_cache();
-            self.backend.trim_idle();
+            self.backend.trim_idle(self.playing() || self.buffering);
             trim_working_set();
             // Run one follow-up trim after egui releases the forgotten GPU textures.
             self.hidden_trim_at = Some(now + 1.0);
@@ -2083,7 +2088,7 @@ impl eframe::App for App {
             if !self.idle_trimmed && now - since >= 15.0 {
                 self.idle_trimmed = true;
                 crate::canvas::clear_cache();
-                self.backend.trim_idle();
+                self.backend.trim_idle(false);
                 trim_working_set();
             } else if !self.idle_trimmed {
                 ctx.request_repaint_after(Duration::from_secs_f64((15.0 - (now - since)).max(0.5)));
@@ -2700,7 +2705,7 @@ impl eframe::App for App {
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
-        storage.set_string("crossfade_skips", b(self.crossfade_skips));
+        storage.set_string("crossfade_skips_v2", b(self.crossfade_skips));
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_default_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_per_song", b(self.eq_per_song));
@@ -2805,8 +2810,9 @@ impl HomeCache {
                 Some(c) => {
                     if let Ok(json) = serde_json::to_vec(&c) {
                         let tmp = path.with_extension("json.tmp");
-                        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+                        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
                             let _ = std::fs::remove_file(&tmp);
+                            let _ = std::fs::write(&path, &json);
                         }
                     }
                 }

@@ -218,10 +218,9 @@ fn socket_config() -> WebSocketConfig {
 #[allow(clippy::result_large_err)]
 fn reject_browser_origin(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
     if request.headers().contains_key(http::header::ORIGIN) {
-        return Err(http::Response::builder()
-            .status(http::StatusCode::FORBIDDEN)
-            .body(Some("browser origins are not allowed".into()))
-            .expect("403 response"));
+        let mut resp = http::Response::new(Some("browser origins are not allowed".into()));
+        *resp.status_mut() = http::StatusCode::FORBIDDEN;
+        return Err(resp);
     }
     Ok(response)
 }

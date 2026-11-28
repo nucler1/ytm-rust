@@ -398,9 +398,18 @@ pub fn apply_main() -> bool {
         }
         // Even after a failure: the installer rolls back, so the old version is still there.
         // After this helper exits, so the next launch can delete it.
-        let exe = [Path::new(dir).join("YouTube Music.exe"), Path::new(dir).join("youtube_music.exe")]
-            .into_iter()
-            .find(|p| p.exists());
+        let installed_default = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Programs").join("YouTube Music").join("YouTube Music.exe"));
+        let exe = if !Path::new(dir).join("unins000.exe").exists()
+            && let Some(def) = installed_default.filter(|p| p.exists())
+        {
+            Some(def)
+        } else {
+            [Path::new(dir).join("YouTube Music.exe"), Path::new(dir).join("youtube_music.exe")]
+                .into_iter()
+                .find(|p| p.exists())
+        };
         if relaunch == "1"
             && let Some(exe) = exe
         {

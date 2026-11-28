@@ -249,8 +249,9 @@ pub async fn find(http: &reqwest::Client, data_dir: &Path, track: &Track) -> Opt
         let snapshot = with_index(&dir, |i| serde_json::to_vec(&i.songs).ok().map(|b| (i.path.clone(), b)));
         if let Some((path, bytes)) = snapshot {
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(&path, &bytes);
             }
         }
     })

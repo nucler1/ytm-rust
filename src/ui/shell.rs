@@ -371,12 +371,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if resp.clicked() && !collapsed {
             app.actions.push(Action::Go(Page::Home));
         }
-        ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
-        if logo.logo_text.is_empty() {
-            ui.label(egui::RichText::new("Music").font(theme::bold(22.0)).color(theme::text()));
-        } else {
-            logo_name(ui, &logo, app.accent_color());
+        let bar_shows_logo = logo.logo_in_bar && !logo.logo_text.is_empty() && ui.ctx().content_rect().width() >= 860.0;
+        if !bar_shows_logo {
+            ui.add_space(8.0);
+            if logo.logo_text.is_empty() || logo.logo_in_bar {
+                ui.label(egui::RichText::new("Music").font(theme::bold(22.0)).color(theme::text()));
+            } else {
+                logo_name(ui, &logo, app.accent_color());
+            }
         }
     }
     ui.allocate_space(vec2(row_w, head.min_rect().height()));
@@ -728,7 +731,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         let r = ui.max_rect();
         let screen = ui.ctx().content_rect();
         let [a, px] = tb.band.unwrap_or([0.0, search_h + 34.0]);
-        let band = Rect::from_min_max(pos2(r.left() - 28.0, screen.top()), pos2(r.right(), r.top() + px));
+        let left_pad = if app.spotify_layout { 0.0 } else { 28.0 };
+        let band = Rect::from_min_max(pos2(r.left() - left_pad, screen.top()), pos2(r.right(), r.top() + px));
         let on = if tb.band_on_scroll { (app.page_scrolled / 40.0).clamp(0.0, 1.0) } else { 1.0 };
         // The band takes the pointer from what's scrolled under it.
         if let Some(g) = glass {
@@ -749,8 +753,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         let r = ui.max_rect();
         // Ends just past the search box (where it was last frame), not across the empty row.
         let box_right = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("search-box-right")));
-        let w = box_right.map_or(r.width().min(max), |x| (x + 16.0 - r.left()).min(r.width()).min(max));
-        let pill = Rect::from_min_size(r.min - vec2(10.0, 6.0), vec2(w + 4.0, search_h + 12.0));
+        let w = box_right.map_or(r.width().min(max), |x| (x + 12.0 - r.left()).clamp(120.0, r.width().min(max)));
+        let pill = Rect::from_min_size(pos2(r.left(), r.top() - 6.0), vec2(w.min(r.width()), search_h + 12.0));
         // Dark glass on dark pages, light on light ones, so the box in it stays readable.
         let fill = if theme::light() { theme::with_alpha(Color32::WHITE, tb.capsule[0]) } else { theme::shade(tb.capsule[0]) };
         if let Some(g) = glass {

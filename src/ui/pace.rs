@@ -47,7 +47,18 @@ pub(super) fn frame(ctx: &egui::Context, max_fps: Option<f64>) {
         p.gap = gap();
         p.gap_checked = now;
     }
-    let cap_gap = max_fps.filter(|&hz| hz > 0.0).map(|hz| Duration::from_secs_f64(1.0 / hz));
+    let acting = ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+            )
+        })
+    });
+    let cap_gap = (!acting).then_some(max_fps).flatten().filter(|&hz| hz > 0.0).map(|hz| Duration::from_secs_f64(1.0 / hz));
     let effective_gap = match (p.gap, cap_gap) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),

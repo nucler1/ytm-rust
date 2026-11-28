@@ -431,8 +431,9 @@ impl App {
         // A song running into the next crossfades (so does Next, when that's switched
         // on); swapping Song <-> Video keeps the current audio playing until the alternate
         // stream is ready, avoiding a silent buffering gap.
-        if !(swap && self.playing()) {
-            self.audio.send(if self.handoff && at.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        if !(swap && (self.playing() || self.buffering)) {
+            let use_handoff = at.is_zero() && (self.handoff || (self.crossfade && self.crossfade_skips));
+            self.audio.send(if use_handoff { AudioCmd::Handoff } else { AudioCmd::Stop });
         }
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
@@ -751,8 +752,11 @@ impl App {
         }
         let generation = self.generation;
         // With just this track in the queue, Repeat all would play it again.
+        // Cut immediately instead of crossfading a disliked or auto-skipped track.
         if self.queue.repeat != Repeat::All || self.queue.tracks.len() > 1 || self.queue.fill.is_some() {
+            let prev = std::mem::replace(&mut self.crossfade_skips, false);
             self.next();
+            self.crossfade_skips = prev;
         }
         if self.generation == generation {
             // Nothing to advance to yet. Cancel a buffered play too, and carry on

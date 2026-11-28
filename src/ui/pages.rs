@@ -3127,7 +3127,32 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             divider(ui);
             mix_row(ui, "Background & blur", "Backdrop blur, gradient mesh, and dark/light page surface.", &mut app.theme_mix.background);
             divider(ui);
-            mix_row(ui, "Theme accent", "Default accent colour inherited when Accent colour is set to Theme.", &mut app.theme_mix.accent);
+            setting_row(
+                ui,
+                "Theme accent",
+                Some("Pick any custom accent colour for your mixed theme (applies immediately)."),
+                |ui| {
+                    let base_col = app.look().accent(app.accent);
+                    let current_col = app
+                        .theme_mix
+                        .accent
+                        .as_deref()
+                        .and_then(|s| crate::preset::hex(s).or_else(|| Some(crate::preset::get(s).accent(app.accent))))
+                        .unwrap_or(base_col);
+                    let mut picked = current_col;
+                    if app.theme_mix.accent.is_some() {
+                        if pill(ui, "Reset", None, false).clicked() {
+                            app.theme_mix.accent = None;
+                        }
+                        ui.add_space(8.0);
+                    }
+                    super::colorpick::button(ui, &mut picked, "Theme accent");
+                    if picked != current_col {
+                        app.theme_mix.accent = Some(format!("#{:02x}{:02x}{:02x}", picked.r(), picked.g(), picked.b()));
+                        app.accent_source = super::AccentSource::Theme;
+                    }
+                },
+            );
             if !app.theme_mix.is_empty() {
                 divider(ui);
                 setting_row(ui, "Reset custom mix", Some("Return all layers to your selected base theme."), |ui| {
@@ -3138,8 +3163,12 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         },
     );
-    if was_theme != app.theme_id || was_mix != app.theme_mix {
-        // The blur is baked into the art when it arrives: the same song needs it again.
+    if was_theme != app.theme_id
+        || was_mix.background != app.theme_mix.background
+        || was_mix.now_playing != app.theme_mix.now_playing
+    {
+        // The blur is baked into the art when it arrives: only re-fetch when art/blur layers change,
+        // never on every frame while dragging the Theme accent color picker.
         app.art_key = None;
         app.request_art();
     }
