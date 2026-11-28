@@ -214,7 +214,11 @@ fn asset_name(version: &str) -> String {
     } else {
         (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
     };
-    if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
+    if portable {
+        format!("ytm-rs-portable-{version}{suffix}.zip")
+    } else {
+        format!("Youtube Music Rust {version}{suffix}.{setup}")
+    }
 }
 
 fn valid_asset_filename(name: &str) -> bool {
@@ -249,7 +253,12 @@ fn pick_asset<'a>(assets: &'a [serde_json::Value], want: &str, portable: bool) -
         return assets.iter().find(|x| {
             x["name"].as_str().is_some_and(|n| {
                 let lower = n.to_ascii_lowercase();
-                arch_ok(&lower) && lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+                arch_ok(&lower)
+                    && lower.ends_with(".exe")
+                    && (lower.contains("setup")
+                        || lower.contains("installer")
+                        || lower.contains("youtube music rust")
+                        || lower.contains("youtube.music.rust"))
             })
         });
     }
