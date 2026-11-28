@@ -953,48 +953,29 @@ impl Backend {
         if self.api.account().is_none() {
             return;
         }
-        // Signing out deletes the session, so only once youtube.com shows it signed out
-        // twice, a minute apart (each after a rotation, which can bring it back). One
-        // signed-out answer can be a hiccup (throttling, a consent or "unusual traffic"
-        // page), and a refused rotation alone isn't proof either: the clients whose
-        // sessions last never sign out on their own.
-        for attempt in 0..2 {
-            if self.api.epoch() != epoch {
-                return;
-            }
-            if let Err(e) = self.api.rotate().await {
-                log::info!("rotating cookies while checking the session: {e:#}");
-            }
-            if self.api.epoch() != epoch {
-                return;
-            }
-            let Some(account) = self.api.account() else { return };
-            match self.api.session_from_cookie(&account.cookie).await {
-                Ok(_) => return,
-                Err(e) if e.is::<ytmapi::NotSignedIn>() => {
-                    log::warn!("signed-in session looks signed out ({}): {e:#}", if attempt == 0 { "checking again in a minute" } else { "twice" });
-                    if attempt == 0 {
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    }
-                }
-                // Offline, throttled or similar: nothing learned.
-                Err(e) => {
-                    log::info!("couldn't check the session: {e:#}");
-                    return;
-                }
-            }
-            if self.api.epoch() != epoch {
-                return;
-            }
+        // Never auto-logout or wipe the saved session on our own: transient consent pages,
+        // rate limits, or RotateCookies 401s can look signed out even while the session is valid.
+        // Try refreshing cookies and picking up any Set-Cookie headers, and keep the user signed in
+        // unless they explicitly click Sign out.
+        if self.api.epoch() != epoch {
+            return;
+        }
+        if let Err(e) = self.api.rotate().await {
+            log::info!("rotating cookies while checking the session: {e:#}");
         }
         if self.api.epoch() != epoch {
             return;
         }
-        log::warn!("signed-in session no longer valid");
-        self.forget_session().await;
-        let _ = self.tx.send(Resp::LoggedIn(false));
-        let _ = self.tx.send(Resp::Error("Your YouTube sign-in expired. Sign in again to get your library back".into()));
-        self.wake();
+        let Some(account) = self.api.account() else { return };
+        match self.api.session_from_cookie(&account.cookie).await {
+            Ok(_) => {}
+            Err(e) if e.is::<ytmapi::NotSignedIn>() => {
+                log::warn!("session check looked signed out (keeping saved login intact): {e:#}");
+            }
+            Err(e) => {
+                log::info!("couldn't check the session: {e:#}");
+            }
+        }
     }
 
     /// Act as another of the account's channels. Not while likes of a selection or a

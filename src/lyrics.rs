@@ -776,8 +776,9 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
                 for f in &a.parts {
                     c = c.max(f.start);
                 }
-                let last = a.parts.last_mut().unwrap();
-                last.dur = next_start.saturating_sub(last.start).max(0);
+                if let Some(last) = a.parts.last_mut() {
+                    last.dur = next_start.saturating_sub(last.start).max(0);
+                }
                 a.dur = c.saturating_sub(a.start).max(0);
             }
         } else {
@@ -1058,7 +1059,8 @@ fn keep_qrc_line(t: &mut QrcLine, st: &mut Singers, early: bool, meta: Option<(&
     let colon = r.find([':', '：']);
     let Some(ci) = colon else { return true };
     let name = r[..ci].trim().to_owned();
-    let after = &r[ci + r[ci..].chars().next().unwrap().len_utf8()..];
+    let Some(ch) = r[ci..].chars().next() else { return true };
+    let after = &r[ci + ch.len_utf8()..];
     if name.is_empty() {
         return true;
     }

@@ -202,7 +202,7 @@ impl Solver {
                                 }
                             }
                         }
-                        let (_, rt, ctx) = loaded.as_ref().unwrap();
+                        let Some((_, rt, ctx)) = loaded.as_ref() else { continue };
                         watchdog(rt);
                         let _ = reply.send(solve(ctx, n, sig));
                     }

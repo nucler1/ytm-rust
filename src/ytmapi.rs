@@ -602,8 +602,17 @@ impl Api {
         if let Some(a) = self.account().filter(|a| a.cookie == cookie) {
             self.keep(&a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
+        let final_host = resp.url().host_str().unwrap_or_default().to_owned();
         let html = resp.error_for_status()?.text().await?;
-        anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
+        anyhow::ensure!(
+            final_host == "www.youtube.com" || final_host == "music.youtube.com",
+            "unexpected redirect while checking session ({final_host})"
+        );
+        anyhow::ensure!(html.contains("ytcfg.set("), "YouTube returned an interstitial page while checking session");
+        anyhow::ensure!(
+            html.contains("\"USER_SESSION_ID\":\"") || html.contains("\"LOGGED_IN\":true"),
+            NotSignedIn
+        );
         // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.
         let page_id = between(&html, "\"datasyncId\":\"", "\"").and_then(|d| {

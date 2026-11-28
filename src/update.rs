@@ -118,6 +118,9 @@ pub fn installed() -> bool {
     if cfg!(target_os = "macos") {
         return bundle_of(&exe).is_some() && portable_dir().is_none();
     }
+    if cfg!(windows) && portable_dir().is_none() {
+        return true;
+    }
     let marker = if cfg!(windows) { "unins000.exe" } else { "install.txt" };
     exe.parent().is_some_and(|d| d.join(marker).exists())
 }
@@ -212,6 +215,45 @@ fn asset_name(version: &str) -> String {
         (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
     };
     if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
+}
+
+fn valid_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+}
+
+/// Find the release asset for this build: exact `want` first, then Windows installer/portable
+/// naming variants (such as `YouTube.Music.Setup.exe`).
+fn pick_asset<'a>(assets: &'a [serde_json::Value], want: &str, portable: bool) -> Option<&'a serde_json::Value> {
+    if let Some(exact) = assets.iter().find(|x| x["name"].as_str() == Some(want)) {
+        return Some(exact);
+    }
+    if cfg!(windows) {
+        let is_arm64 = cfg!(target_arch = "aarch64");
+        let arch_ok = |lower: &str| {
+            let has_arm64 = lower.contains("arm64") || lower.contains("aarch64");
+            has_arm64 == is_arm64
+        };
+        if portable {
+            return assets.iter().find(|x| {
+                x["name"].as_str().is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    arch_ok(&lower) && lower.ends_with(".zip") && lower.contains("portable")
+                })
+            });
+        }
+        return assets.iter().find(|x| {
+            x["name"].as_str().is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                arch_ok(&lower) && lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+            })
+        });
+    }
+    None
 }
 
 /// The portable build's folder: the download ships a `portable.txt` beside the exe
@@ -603,10 +645,12 @@ impl Updater {
         let want = asset_name(&version);
         // A release published before its installer was built: nothing to install
         // yet, so this isn't an error. The next check picks it up.
-        let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want.as_str())) else {
+        let Some(asset) = release["assets"].as_array().and_then(|a| pick_asset(a, &want, portable)) else {
             log::info!("update: release {tag} has no {want} yet");
             return Ok(State::UpToDate);
         };
+        let file_name = asset["name"].as_str().unwrap_or(want.as_str());
+        anyhow::ensure!(valid_asset_filename(file_name), "invalid release asset filename: {file_name}");
         let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
         anyhow::ensure!(valid_download_url(url), "untrusted release download URL");
         if packaged() {
@@ -623,7 +667,7 @@ impl Updater {
             .map(str::trim)
             .filter(|h| !h.is_empty());
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(&want);
+        let path = self.dir.join(file_name);
         let cached_ok = std::fs::metadata(&path).map(|m| m.len()).ok() == Some(size)
             && expected_sha256.is_none_or(|exp| file_sha256(&path).is_ok_and(|got| got.eq_ignore_ascii_case(exp)));
         if !cached_ok {

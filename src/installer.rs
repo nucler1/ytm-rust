@@ -14,7 +14,7 @@ const APP_NAME: &str = "YouTube Music";
 #[cfg(windows)]
 const EXE_NAME: &str = "YouTube Music.exe";
 #[cfg(windows)]
-const VERSION: &str = "0.3.4";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Checks if installation or uninstallation is needed.
 ///
@@ -141,6 +141,13 @@ fn win_check_install() -> bool {
         let uninstall_key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}");
         if !reg_uninstall_exists(&uninstall_key) {
             let _ = register_app(&target_exe, &install_dir);
+        } else {
+            let _ = set_reg_sz(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                &uninstall_key,
+                "DisplayVersion",
+                VERSION,
+            );
         }
         return false;
     }
@@ -209,9 +216,28 @@ fn win_check_install() -> bool {
         log::warn!("Registering installed app failed: {e}");
     }
 
-    // Launch the newly installed application with remaining args
+    // When invoked silently by the auto-updater (`/VERYSILENT`), exit cleanly so the updater
+    // helper controls whether to relaunch (avoiding a double launch or unexpected relaunch on quit).
+    let silent = args.iter().any(|a| a.to_string_lossy().eq_ignore_ascii_case("/VERYSILENT"));
+    if silent {
+        return true;
+    }
+
+    // Launch the newly installed application with remaining non-installer args
     let mut cmd = std::process::Command::new(&target_exe);
-    cmd.args(std::env::args_os().skip(1));
+    for a in std::env::args_os().skip(1) {
+        let s = a.to_string_lossy();
+        if s.eq_ignore_ascii_case("/SUPPRESSMSGBOXES")
+            || s.eq_ignore_ascii_case("/NORESTART")
+            || s.eq_ignore_ascii_case("/CURRENTUSER")
+            || s.eq_ignore_ascii_case("/ALLUSERS")
+            || s.to_ascii_uppercase().starts_with("/DIR=")
+            || s.to_ascii_uppercase().starts_with("/LOG=")
+        {
+            continue;
+        }
+        cmd.arg(a);
+    }
     match cmd.spawn() {
         Ok(_) => {
             log::info!("Successfully launched installed YouTube Music from {}", target_exe.display());
@@ -231,7 +257,6 @@ fn default_install_dir() -> Option<PathBuf> {
         .map(|p| p.join("Programs").join(APP_NAME))
 }
 
-#[cfg(windows)]
 #[cfg(windows)]
 fn reg_uninstall_exists(subkey: &str) -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};

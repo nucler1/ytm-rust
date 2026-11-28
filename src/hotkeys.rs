@@ -106,8 +106,12 @@ impl Bindings {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         // Beside it and renamed, so a crash can't leave half a file.
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)
+        fs::write(&tmp, &text)?;
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, &text)?;
+        }
+        Ok(())
     }
 }
 
