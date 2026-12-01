@@ -3,7 +3,7 @@
   <h1>YouTube Music</h1>
   <p><strong>This is a fork of <a href="https://github.com/grapedjuice/ytm-rs">grapedjuice/ytm-rs</a> (ytm-rust works better and has more features)</strong></p>
   <p>YouTube Music in a fast, native desktop app.</p>
-  <p>Built in Rust with egui and rodio. No Electron, no browser wrapper, and low memory usage (~5–150 MB) while playing.</p>
+  <p>Built in Rust with egui and rodio. No Electron, no browser wrapper, and low memory usage (~5–50 MB) while playing.</p>
   <p><em>AI was used in making this project.</em></p>
 </div>
 
