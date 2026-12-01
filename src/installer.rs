@@ -22,6 +22,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the installed version, or uninstalled) and the current process should exit.
 /// Returns `false` if the process should continue normal execution.
 /// True when running from the self-installed `%LOCALAPPDATA%\Programs\YouTube Music` location.
+#[allow(dead_code)]
 pub fn is_installed() -> bool {
     #[cfg(not(windows))]
     {

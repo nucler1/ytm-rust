@@ -147,21 +147,12 @@ mod imp {
     }
 
     pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) {
-        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
         let Some(&h) = WINDOW.get() else { return };
-        // SAFETY: the app's own window; once set, the system owns the region. If SetWindowRgn fails, DeleteObject frees it.
+        // SAFETY: the app's own window; once set, the system owns the region.
         unsafe {
-            let region = shape.and_then(|(left, top, right, bottom, d)| {
-                let rgn = CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d);
-                (!rgn.is_invalid()).then_some(rgn)
-            });
-            if let Some(rgn) = region {
-                if SetWindowRgn(HWND(h as *mut _), Some(rgn), true) == 0 {
-                    let _ = DeleteObject(rgn.into());
-                }
-            } else {
-                SetWindowRgn(HWND(h as *mut _), None, true);
-            }
+            let region = shape.map(|(left, top, right, bottom, d)| CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d));
+            SetWindowRgn(HWND(h as *mut _), region, true);
         }
     }
 
@@ -226,7 +217,7 @@ mod imp {
     pub fn set(on: bool) -> bool {
         let Some(&h) = WINDOW.get() else { return false };
         let hwnd = HWND(h as *mut _);
-        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = SAVED.lock().unwrap();
         if on == saved.is_some() {
             return true;
         }
@@ -234,15 +225,12 @@ mod imp {
         unsafe {
             SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), None);
             if on {
-                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
-                    SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), Some(LPARAM(0)));
-                    return false;
-                }
                 let style = GetWindowLongW(hwnd, GWL_STYLE);
                 let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
                 let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(hwnd, &mut placement);
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
                 let r = info.rcMonitor;
                 // winit keeps a maximized window without the system frame (the app's own
                 // title bar) to the work area, which would leave the taskbar's strip out:
@@ -259,7 +247,7 @@ mod imp {
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top + 1, flags);
                 *saved = Some(Saved { style, ex_style, placement });
             } else if let Some(s) = saved.take() {
-                SetWindowLongW(hwnd, GWL_STYLE, s.style & !(WS_MAXIMIZE.0 as i32));
+                SetWindowLongW(hwnd, GWL_STYLE, s.style);
                 SetWindowLongW(hwnd, GWL_EXSTYLE, s.ex_style);
                 let _ = SetWindowPlacement(hwnd, &s.placement);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);

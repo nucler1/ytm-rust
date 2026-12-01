@@ -12,11 +12,29 @@ use egui::{Color32, CursorIcon, Id, Pos2, Rect, ResizeDirection, Sense, Stroke, 
 
 use crate::theme;
 
-/// The top of the window, the search box's row included: the window buttons are this
-/// tall, and its middle is the line they, the search box and the logo share.
+/// The top of the window, the search box's row included: its middle is the line the
+/// search box and the logo share.
 pub const HEIGHT: f32 = 56.0;
-/// The window buttons' width, as Windows draws them.
-const BUTTON_W: f32 = 46.0;
+/// The notch at the window's top right that holds the window buttons, hanging from its
+/// top edge, and what a page puts beside them: this tall.
+const NOTCH_H: f32 = 32.0;
+/// A button in the notch, and how far its highlight stays from the window's top: clear
+/// of the notch's bottom edge too.
+pub const NOTCH_BUTTON: egui::Vec2 = vec2(30.0, 24.0);
+const NOTCH_TOP: f32 = 3.0;
+const NOTCH_GAP: f32 = 2.0;
+/// From the window's edge to the outermost button, and from the notch's curved side to
+/// its innermost one, which clears the curve.
+const NOTCH_PAD_EDGE: f32 = 3.0;
+const NOTCH_PAD_IN: f32 = 8.0;
+/// The curve where the notch meets the window's top edge, and its rounded bottom corner.
+const NOTCH_FLARE: f32 = 8.0;
+const NOTCH_CURVE: f32 = 14.0;
+/// Between the window buttons and what a page puts in the notch: a thin line.
+const NOTCH_SEP: f32 = 7.0;
+const BUTTONS_W: f32 = 3.0 * NOTCH_BUTTON.x + 2.0 * NOTCH_GAP;
+/// A classic window button's width, as Windows draws them: the title bar's full height.
+const CLASSIC_BUTTON_W: f32 = 46.0;
 /// How far in from the window's edge resizing starts, and along a corner.
 const EDGE: f32 = 5.0;
 const CORNER: f32 = 14.0;
@@ -37,9 +55,9 @@ impl Choice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Automatic",
-            Self::Own => "YouTube Music's",
-            Self::System => "System's",
+            Self::Auto => crate::tr!("ui-automatic"),
+            Self::Own => crate::tr!("window-app-titlebar"),
+            Self::System => crate::tr!("window-system-titlebar"),
         }
     }
 
@@ -91,6 +109,19 @@ pub fn init(data_dir: &std::path::Path) {
 const LIGHTS_X: f32 = 20.0;
 const LIGHTS_W: f32 = 84.0;
 
+/// The three window buttons, from the left edge of the first to the right edge of the
+/// last (macOS 26's; earlier ones are a little narrower). `LIGHTS_W` is the room kept
+/// for them at the top left; this is the buttons alone.
+const LIGHTS_SPAN: f32 = 60.0;
+
+/// The narrowest the sidebar's icon rail can be: on macOS the window buttons sit over its
+/// top, with as much room after them as before, so its edge doesn't run up against them.
+/// It stays this wide in fullscreen, where they're hidden, so the rail doesn't jump going
+/// in and out.
+pub fn rail_min() -> f32 {
+    if inset() { LIGHTS_X + LIGHTS_SPAN + LIGHTS_X } else { 0.0 }
+}
+
 /// macOS: the system's window buttons over the app's top row, the system's title strip
 /// gone. `YTM_NATIVE_TITLEBAR` keeps the strip.
 pub fn inset() -> bool {
@@ -130,16 +161,264 @@ fn shown(ctx: &egui::Context) -> bool {
     own_row() && !ctx.data(|d| d.get_temp::<bool>(Id::unique("titlebar-fullscreen")).unwrap_or(false)) && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
+/// Settings › Appearance › Classic title bar: the window buttons square along the top
+/// right, as before the notch, and what went in the notch back in its page. Once a
+/// frame before drawing.
+/// Returns true once after Windows locks the user session (`WTS_SESSION_LOCK`).
+pub fn take_screen_locked() -> bool {
+    #[cfg(windows)]
+    {
+        frame::take_screen_locked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns true once after Windows unlocks the user session (`WTS_SESSION_UNLOCK`).
+pub fn take_screen_unlocked() -> bool {
+    #[cfg(windows)]
+    {
+        frame::take_screen_unlocked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+/// Returns true once after a Windows mouse Back side button (`XBUTTON1`, `APPCOMMAND_BROWSER_BACKWARD`, or `VK_BROWSER_BACK`).
+pub fn take_mouse_back() -> bool {
+    #[cfg(windows)]
+    {
+        frame::take_mouse_back()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns true once after a Windows mouse Forward side button (`XBUTTON2`, `APPCOMMAND_BROWSER_FORWARD`, or `VK_BROWSER_FORWARD`).
+pub fn take_mouse_forward() -> bool {
+    #[cfg(windows)]
+    {
+        frame::take_mouse_forward()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Register the UI wake callback so Win32 mouse side-button / lock messages repaint immediately.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_wake(wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(windows)]
+    frame::set_wake(wake);
+}
+
+pub fn set_classic(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("titlebar-classic"), on));
+}
+
+fn classic(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::unique("titlebar-classic")).unwrap_or(false))
+}
+
 fn maximized(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.viewport().maximized.unwrap_or(false))
 }
 
-/// The window buttons' corner, which what's drawn at the top right stays clear of.
+/// Which top corner a page's buttons go in: the window buttons' notch at the right, or
+/// one of their own at the left.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Start,
+    End,
+}
+
+/// How much room pages have taken in each notch, this pass and the last: a row drawn
+/// before the page that fills the notch keeps clear of it all the same.
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    pass: u64,
+    end: f32,
+    start: f32,
+    last_end: f32,
+}
+
+fn taken(ctx: &egui::Context) -> Taken {
+    let pass = ctx.cumulative_pass_nr();
+    let t = ctx.data(|d| d.get_temp::<Taken>(Id::unique("notch-taken"))).unwrap_or_default();
+    if t.pass == pass { t } else { Taken { pass, end: 0.0, start: 0.0, last_end: t.end } }
+}
+
+/// The width of what pages put in a notch, the gaps between them included.
+fn items_w(taken: f32) -> f32 {
+    (taken - NOTCH_GAP).max(0.0)
+}
+
+/// The notch's own part, not its curve into the window's top edge: the window buttons
+/// and what's beside them at the right, or a page's at the left. None while there's no
+/// title bar (full screen), or nothing in the left one.
+fn notch_body(ctx: &egui::Context, side: Side, end: f32, start: f32) -> Option<Rect> {
+    if !notch_shown(ctx) {
+        return None;
+    }
+    let s = ctx.content_rect();
+    let px = 1.0 / ctx.pixels_per_point();
+    // On whole pixels: its straight edges stay sharp, and meet the curve without a seam.
+    let snap = |x: f32| (x / px).round() * px;
+    match side {
+        Side::End => {
+            let items = items_w(end);
+            let w = NOTCH_PAD_EDGE + BUTTONS_W + if items > 0.0 { NOTCH_SEP + items } else { 0.0 } + NOTCH_PAD_IN;
+            Some(Rect::from_min_max(pos2(snap(s.right() - w), s.top()), pos2(s.right(), snap(s.top() + NOTCH_H))))
+        }
+        Side::Start => {
+            let items = items_w(start);
+            (items > 0.0).then(|| Rect::from_min_max(s.min, pos2(snap(s.left() + NOTCH_PAD_EDGE + items + NOTCH_PAD_IN), snap(s.top() + NOTCH_H))))
+        }
+    }
+}
+
+/// The window buttons' notch, its curve included, or the classic buttons' corner: what's
+/// drawn at the top right stays clear of it.
 pub fn buttons_rect(ctx: &egui::Context) -> Option<Rect> {
+    if classic(ctx) {
+        return classic_rect(ctx);
+    }
+    let t = taken(ctx);
+    notch_body(ctx, Side::End, t.end.max(t.last_end), 0.0).map(|b| b.with_min_x(b.left() - NOTCH_FLARE))
+}
+
+/// The layer the notches are painted on, and the one just above it for what's in them.
+fn notch_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, Id::unique("window-buttons"))
+}
+
+fn notch_items_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, Id::unique("notch-items"))
+}
+
+/// Room for `w` points of a page's buttons in a notch, laid out from the window's edge
+/// inwards (right to left in the right one), on the notch's layer: none while there's no
+/// title bar. Each call this pass goes further in; the notch grows to hold them.
+pub fn notch_ui(ui: &mut Ui, side: Side, w: f32) -> Option<Ui> {
+    let ctx = ui.ctx();
+    if !notch_shown(ctx) {
+        return None;
+    }
+    let s = ctx.content_rect();
+    let mut t = taken(ctx);
+    let (x0, x1, layout) = match side {
+        Side::End => {
+            let right = s.right() - NOTCH_PAD_EDGE - BUTTONS_W - NOTCH_SEP - t.end;
+            t.end += w + NOTCH_GAP;
+            (right - w, right, egui::Layout::right_to_left(egui::Align::Center))
+        }
+        Side::Start => {
+            let left = s.left() + NOTCH_PAD_EDGE + t.start;
+            t.start += w + NOTCH_GAP;
+            (left, left + w, egui::Layout::left_to_right(egui::Align::Center))
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(Id::unique("notch-taken"), t));
+    // Over the notch, which is painted at the end of the pass.
+    ctx.set_sublayer(notch_layer(), notch_items_layer());
+    let rect = Rect::from_x_y_ranges(x0..=x1, s.top() + NOTCH_TOP..=s.top() + NOTCH_TOP + NOTCH_BUTTON.y);
+    let mut child = ui.new_child(egui::UiBuilder::new().layer_id(notch_items_layer()).max_rect(rect).layout(layout));
+    child.set_clip_rect(s);
+    // The notch doesn't fade or slide with what put them there (now playing coming up).
+    child.set_opacity(1.0);
+    // Exactly `w` wide: the caller spaces its buttons itself.
+    child.spacing_mut().item_spacing.x = 0.0;
+    Some(child)
+}
+
+/// Whether the notches are up: the app's own title bar, not classic, not in full screen.
+/// While they are, what goes in them never goes back to its place in the page.
+pub fn notch_shown(ctx: &egui::Context) -> bool {
+    custom() && shown(ctx) && !classic(ctx)
+}
+
+/// The classic window buttons' corner, the title bar's full height.
+fn classic_rect(ctx: &egui::Context) -> Option<Rect> {
     (custom() && shown(ctx)).then(|| {
         let screen = ctx.content_rect();
-        Rect::from_min_size(pos2(screen.right() - 3.0 * BUTTON_W, screen.top()), vec2(3.0 * BUTTON_W, HEIGHT))
+        Rect::from_min_size(pos2(screen.right() - 3.0 * CLASSIC_BUTTON_W, screen.top()), vec2(3.0 * CLASSIC_BUTTON_W, HEIGHT))
     })
+}
+
+/// The fill behind a highlighted button in a notch.
+pub fn notch_highlight(ui: &Ui, r: Rect, h: f32, down: bool) {
+    if h > 0.0 {
+        ui.painter().rect_filled(r, 7.0, theme::glass(if down { 0.20 } else { 0.14 } * h));
+    }
+}
+
+/// An icon button the size of the window buttons, for a notch.
+pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(NOTCH_BUTTON, Sense::click());
+    let resp = super::widgets::named(resp, name).on_hover_text(name).on_hover_cursor(CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || on, 0.12);
+    notch_highlight(ui, r, h, resp.is_pointer_button_down_on());
+    super::widgets::focus_ring(ui, &resp, r, 7.0);
+    super::widgets::icon_at(ui, r.center(), glyph, size, theme::lerp_color(theme::text_dim(), theme::text(), h));
+    resp
+}
+
+/// A chip that fits a notch: white while `selected`.
+pub fn notch_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(12.5), Color32::PLACEHOLDER);
+    let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + 22.0, NOTCH_BUTTON.y), Sense::click());
+    let resp = super::widgets::named(resp, label).on_hover_cursor(CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
+    ui.painter().rect_filled(r, 7.0, theme::lerp_color(theme::glass(0.12 + 0.06 * h), theme::text(), s));
+    super::widgets::focus_ring(ui, &resp, r, 7.0);
+    let fg = theme::lerp_color(theme::text(), Color32::from_gray(15), s);
+    ui.painter().galley(r.center() - text.size() / 2.0, text, fg);
+    resp
+}
+
+/// The notches: darker than what's behind them, in its colour; lighter on light pages.
+fn notch_fill() -> Color32 {
+    if theme::light() { theme::with_alpha(Color32::WHITE, 0.55) } else { theme::with_alpha(Color32::BLACK, 0.42) }
+}
+
+/// A notch: `body` and the curve where it meets the window's top edge, beside it.
+fn paint_notch(painter: &egui::Painter, body: Rect, side: Side, fill: Color32) {
+    let corner = match side {
+        Side::End => egui::CornerRadius { sw: NOTCH_CURVE as u8, ..Default::default() },
+        Side::Start => egui::CornerRadius { se: NOTCH_CURVE as u8, ..Default::default() },
+    };
+    painter.rect_filled(body, corner, fill);
+    // The curve: the corner between the notch's side and the window's top, less a
+    // quarter circle, its arc softened over a pixel.
+    let px = 1.0 / painter.ctx().pixels_per_point();
+    let (k, c, from, to) = match side {
+        Side::End => (body.left_top(), pos2(body.left() - NOTCH_FLARE, body.top() + NOTCH_FLARE), -std::f32::consts::FRAC_PI_2, 0.0),
+        Side::Start => (body.right_top(), pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE), -std::f32::consts::FRAC_PI_2, -std::f32::consts::PI),
+    };
+    let clear = theme::with_alpha(fill, 0.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(k, fill);
+    const N: u32 = 12;
+    for i in 0..=N {
+        let a = from + (to - from) * i as f32 / N as f32;
+        let dir = vec2(a.cos(), a.sin());
+        mesh.colored_vertex(c + dir * (NOTCH_FLARE + px / 2.0), fill);
+        mesh.colored_vertex(c + dir * (NOTCH_FLARE - px / 2.0), clear);
+    }
+    for i in 0..N {
+        let (s0, t0, s1, t1) = (1 + 2 * i, 2 + 2 * i, 3 + 2 * i, 4 + 2 * i);
+        mesh.add_triangle(0, s0, s1);
+        mesh.add_triangle(s0, t0, s1);
+        mesh.add_triangle(t0, t1, s1);
+    }
+    painter.add(mesh);
 }
 
 /// The top margin above a row `row` tall at the top of the window: `normal`, or with the
@@ -181,15 +460,18 @@ pub fn below_lights(ctx: &egui::Context) -> f32 {
     if lights_rect(ctx).is_some() { HEIGHT } else { 0.0 }
 }
 
-/// Once a frame, before drawing: macOS keeps the traffic lights on the app's top row.
-/// `full`: the full window is up (the mini player keeps the system's title strip),
-/// None while switching between them.
+/// Once a frame, before drawing: macOS keeps the traffic lights on the app's top row, and
+/// Windows forgets where the maximize button was until it's drawn again (not in the mini
+/// player or full screen). `full`: the full window is up (the mini player keeps the
+/// system's title strip), None while switching between them.
 ///
 /// macOS puts them back where its own title strip would have them when it lays the
 /// window out again (resized, full screen left, the frame back after the mini player),
 /// and that can come after the frame drawn for the change. So for a moment after one,
 /// it's looked at again a few times a second, until they stay put.
 pub fn sync(ctx: &egui::Context, full: Option<bool>) {
+    #[cfg(windows)]
+    frame::snap_forget();
     #[cfg(target_os = "macos")]
     if inset() {
         let id = Id::unique("titlebar-sync");
@@ -218,7 +500,7 @@ pub fn drag_area(ui: &Ui, rect: Rect, id: &str) {
     if !shown(ui.ctx()) {
         return;
     }
-    if drag_strip(ui, rect, id).double_clicked() {
+    if toggles(ui, &drag_strip(ui, rect, id)) {
         let max = maximized(ui.ctx());
         // macOS: what System Settings › Desktop & Dock says a double-click on a title bar does.
         #[cfg(target_os = "macos")]
@@ -229,6 +511,35 @@ pub fn drag_area(ui: &Ui, rect: Rect, id: &str) {
         }
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
     }
+}
+
+/// Whether a click on the strip `resp` maximizes or restores the window: a finger's by
+/// [`double_tapped`] alone. egui counts taps as clicks too, so letting its double-click in
+/// as well would toggle the window back on a quick third tap.
+fn toggles(ui: &Ui, resp: &egui::Response) -> bool {
+    let finger = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+    if finger { double_tapped(ui, resp) } else { resp.double_clicked() }
+}
+
+/// A finger's double tap on `resp`. A finger lands less exactly than a mouse clicks, and
+/// egui's double-click wants both clicks within 6 points and 0.3 s (#190): a tap counts
+/// within a touch target's width of the one before, and GNOME's double-click time.
+fn double_tapped(ui: &Ui, resp: &egui::Response) -> bool {
+    const DELAY: f64 = 0.4;
+    const NEAR: f32 = 48.0;
+    let (Some(at), true) = (resp.interact_pointer_pos(), resp.clicked()) else { return false };
+    let now = ui.input(|i| i.time);
+    let id = resp.id.with("tap");
+    let double = ui.data(|d| d.get_temp::<(f64, Pos2)>(id)).is_some_and(|(t, p)| now - t < DELAY && p.distance(at) < NEAR);
+    ui.data_mut(|d| {
+        // A third tap starts over, rather than toggling back.
+        if double {
+            d.remove::<(f64, Pos2)>(id);
+        } else {
+            d.insert_temp(id, (now, at));
+        }
+    });
+    double
 }
 
 /// [`drag_area`] without the double-click, with or without the system's frame (the mini
@@ -259,33 +570,91 @@ pub fn edge_inset() -> f32 {
     if custom() { EDGE } else { 0.0 }
 }
 
-/// Minimize, maximize or restore, and close, at the window's top right.
-/// Returns `true` if the Close (`X`) button was clicked.
-pub fn window_buttons(ctx: &egui::Context) -> bool {
-    let Some(rect) = buttons_rect(ctx) else { return false };
+/// Interactive hit area for a window button inside the top-right notch: reaches the
+/// window's top edge, the notch's bottom, and for Close the window's right edge so throwing
+/// the pointer into the corner while maximized still highlights and clicks Close.
+fn window_button_hit(r: Rect, screen: Rect, notch_bottom: f32, close: bool) -> Rect {
+    Rect::from_min_max(pos2(r.left(), screen.top()), pos2(if close { screen.right() } else { r.right() }, notch_bottom))
+}
+
+/// The notches, and in the right one minimize, maximize or restore, and close. Last in
+/// the pass, once pages have put what they will in them.
+pub fn window_buttons(ctx: &egui::Context) {
+    if classic(ctx) {
+        return classic_buttons(ctx);
+    }
+    let t = taken(ctx);
+    let Some(body) = notch_body(ctx, Side::End, t.end, 0.0) else { return };
+    let start = notch_body(ctx, Side::Start, 0.0, t.start);
     let max = maximized(ctx);
-    let mut close_clicked = false;
-    egui::Area::new(Id::unique("window-buttons")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
-        let kinds = [(Kind::Minimize, "Minimize"), (if max { Kind::Restore } else { Kind::Maximize }, if max { "Restore" } else { "Maximize" }), (Kind::Close, "Close")];
-        for (i, (kind, name)) in kinds.into_iter().enumerate() {
-            let r = Rect::from_min_size(rect.min + vec2(i as f32 * BUTTON_W, 0.0), vec2(BUTTON_W, HEIGHT));
-            let resp = ui.interact(r, Id::unique(("window-button", i)), Sense::click());
+    let screen = ctx.content_rect();
+    // The layer is this area's, so what pages put in the notch (just above it) moves with it.
+    egui::Area::new(Id::unique("window-buttons")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        ui.set_clip_rect(screen);
+        let fill = notch_fill();
+        // The notches move the window too, between their buttons.
+        for (b, side) in [(Some(body), Side::End), (start, Side::Start)] {
+            let Some(b) = b else { continue };
+            paint_notch(ui.painter(), b, side, fill);
+            drag_area(ui, b, if side == Side::End { "notch-end" } else { "notch-start" });
+        }
+        let items = items_w(t.end);
+        if items > 0.0 {
+            let x = screen.right() - NOTCH_PAD_EDGE - BUTTONS_W - NOTCH_SEP / 2.0;
+            let mid = screen.top() + NOTCH_TOP + NOTCH_BUTTON.y / 2.0;
+            ui.painter().vline(x, mid - 7.0..=mid + 7.0, Stroke::new(1.0, theme::glass(0.18)));
+        }
+        let left = screen.right() - NOTCH_PAD_EDGE - BUTTONS_W;
+        for (i, (kind, name)) in kinds(max).into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(left + i as f32 * (NOTCH_BUTTON.x + NOTCH_GAP), screen.top() + NOTCH_TOP), NOTCH_BUTTON);
+            let hit = window_button_hit(r, screen, body.bottom(), kind == Kind::Close);
+            let resp = ui.interact(hit, Id::unique(("window-button", i)), Sense::click());
             let resp = super::widgets::named(resp, name);
-            paint_button(ui, r, kind, &resp);
+            let snap = if kind.maximizes() { snap(ui, if max { hit } else { hit.with_min_y(screen.top() + EDGE) }) } else { Snap::default() };
+            paint_button(ui, r, kind, &resp, snap, false);
             if resp.has_focus() {
-                ui.painter().rect_stroke(r.shrink(3.0), 3.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r, 7.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
             }
-            if resp.clicked() {
-                match kind {
-                    Kind::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                    Kind::Maximize => ctx.send_viewport_cmd(ViewportCommand::Maximized(true)),
-                    Kind::Restore => ctx.send_viewport_cmd(ViewportCommand::Maximized(false)),
-                    Kind::Close => close_clicked = true,
-                }
+            if resp.clicked() || snap.clicked {
+                ctx.send_viewport_cmd(kind.command());
             }
         }
     });
-    close_clicked
+}
+
+/// The classic window buttons: square, side by side at the top right, the title bar's
+/// full height, as Windows draws them.
+fn classic_buttons(ctx: &egui::Context) {
+    let Some(rect) = classic_rect(ctx) else { return };
+    let max = maximized(ctx);
+    egui::Area::new(Id::unique("window-buttons")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+        for (i, (kind, name)) in kinds(max).into_iter().enumerate() {
+            let r = Rect::from_min_size(rect.min + vec2(i as f32 * CLASSIC_BUTTON_W, 0.0), vec2(CLASSIC_BUTTON_W, HEIGHT));
+            // Close reaches the window's right edge, so the pointer thrown into the corner
+            // while maximized still clicks it.
+            let hit = if kind == Kind::Close { r.with_max_x(ctx.content_rect().right()) } else { r };
+            // Not the notch's ids: a click held through the switch mustn't land on what's under it now.
+            let resp = super::widgets::named(ui.interact(hit, Id::unique(("classic-window-button", i)), Sense::click()), name);
+            let top = ctx.content_rect().top() + if max { 0.0 } else { EDGE };
+            let snap = if kind.maximizes() { snap(ui, r.with_min_y(top)) } else { Snap::default() };
+            paint_button(ui, r, kind, &resp, snap, true);
+            if resp.has_focus() {
+                ui.painter().rect_stroke(r.shrink(3.0), 3.0, Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() || snap.clicked {
+                ctx.send_viewport_cmd(kind.command());
+            }
+        }
+    });
+}
+
+/// Minimize, maximize or restore (`max`: the window is maximized), and close, with their names.
+fn kinds(max: bool) -> [(Kind, &'static str); 3] {
+    [
+        (Kind::Minimize, crate::tr!("window-minimize")),
+        if max { (Kind::Restore, crate::tr!("window-restore")) } else { (Kind::Maximize, crate::tr!("window-maximize")) },
+        (Kind::Close, crate::tr!("ui-close")),
+    ]
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -296,19 +665,64 @@ enum Kind {
     Close,
 }
 
-fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response) {
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.1);
-    let down = resp.is_pointer_button_down_on();
+impl Kind {
+    fn maximizes(self) -> bool {
+        matches!(self, Self::Maximize | Self::Restore)
+    }
+
+    fn command(self) -> ViewportCommand {
+        match self {
+            Self::Minimize => ViewportCommand::Minimized(true),
+            Self::Maximize => ViewportCommand::Maximized(true),
+            Self::Restore => ViewportCommand::Maximized(false),
+            Self::Close => ViewportCommand::Close,
+        }
+    }
+}
+
+/// What Windows 11 tells of the pointer over the maximize button, which it takes for its
+/// own there (for its snap layouts) so egui sees the pointer leave. Nothing elsewhere.
+#[derive(Clone, Copy, Default)]
+struct Snap {
+    hovered: bool,
+    down: bool,
+    clicked: bool,
+}
+
+/// Have Windows 11 take `hit` (in points) for the window's maximize button this frame,
+/// so hovering it shows the snap layouts.
+fn snap(ui: &Ui, hit: Rect) -> Snap {
+    #[cfg(windows)]
+    return frame::snap(ui, hit);
+    #[cfg(not(windows))]
+    {
+        let _ = (ui, hit);
+        Snap::default()
+    }
+}
+
+/// A window button in `r`: rounded in the notch, or square and `classic`.
+fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response, snap: Snap, classic: bool) {
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || snap.hovered, 0.1);
+    let down = resp.is_pointer_button_down_on() || snap.down;
     let p = ui.painter();
+    let radius = if classic { 0.0 } else { 7.0 };
     let fg = if kind == Kind::Close {
         // Windows' own close red, and a darker one while held.
-        let red = if down { Color32::from_rgb(0x94, 0x1F, 0x15) } else { Color32::from_rgb(0xC4, 0x2B, 0x1C) };
+        let red = match (classic, down) {
+            (true, true) => Color32::from_rgb(0x94, 0x1F, 0x15),
+            (true, false) => Color32::from_rgb(0xC4, 0x2B, 0x1C),
+            (false, true) => Color32::from_rgb(0xB8, 0x0F, 0x1D),
+            (false, false) => Color32::from_rgb(0xE8, 0x11, 0x23),
+        };
         if h > 0.0 {
-            p.rect_filled(r, 0.0, red.gamma_multiply(h));
+            p.rect_filled(r, radius, red.gamma_multiply(h));
         }
         theme::lerp_color(theme::text_dim(), Color32::WHITE, h)
     } else {
-        if h > 0.0 {
+        if !classic {
+            notch_highlight(ui, r, h, down);
+        } else if h > 0.0 {
             p.rect_filled(r, 0.0, theme::glass(if down { 0.16 } else { 0.10 } * h));
         }
         theme::lerp_color(theme::text_dim(), theme::text(), h)
@@ -323,10 +737,10 @@ fn paint_button(ui: &Ui, r: Rect, kind: Kind, resp: &egui::Response) {
             p.line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], s);
         }
         Kind::Maximize => {
-            p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), 1.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), if classic { 1.0 } else { 2.0 }, s, egui::StrokeKind::Middle);
         }
         Kind::Restore => {
-            p.rect_stroke(Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(8.0, 8.0)), 1.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(8.0, 8.0)), if classic { 1.0 } else { 1.5 }, s, egui::StrokeKind::Middle);
             // The window behind: its top and right edges, showing past the front one.
             let b = Rect::from_center_size(c + vec2(1.0, -1.0), vec2(8.0, 8.0));
             p.line_segment([pos2(b.left() + 2.0, b.top()), b.right_top()], s);
@@ -371,23 +785,31 @@ fn edges(ctx: &egui::Context, sides_only: bool) {
         (Rect::from_min_max(pos2(r - CORNER, b - EDGE), pos2(r, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
         (Rect::from_min_max(pos2(r - EDGE, b - CORNER), pos2(r, b)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
     ];
-    egui::Area::new(Id::unique("resize-edges")).order(egui::Order::Foreground).fixed_pos(s.min).show(ctx, |ui| {
-        ui.set_clip_rect(s);
-        for (i, (rect, dir, cursor)) in edges.into_iter().enumerate() {
-            let side = matches!(dir, ResizeDirection::East | ResizeDirection::West);
-            if sides_only && !side {
-                continue;
+    // Above `window-buttons` and `notch-items` (both `Order::Foreground`, which move to top
+    // on click). Only the thin strips below take input. Each senses both clicks and drags
+    // (without focus) so buttons and notch drag strips underneath don't also hover or
+    // trigger on the outer resize edge.
+    egui::Area::new(Id::unique("resize-edges"))
+        .order(egui::Order::Tooltip)
+        .sense(Sense::hover())
+        .fixed_pos(s.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(s);
+            for (i, (rect, dir, cursor)) in edges.into_iter().enumerate() {
+                let side = matches!(dir, ResizeDirection::East | ResizeDirection::West);
+                if sides_only && !side {
+                    continue;
+                }
+                // The sides run the full height when they're all there is.
+                let rect = if sides_only { Rect::from_x_y_ranges(rect.x_range(), s.y_range()) } else { rect };
+                // Not focusable: twelve unnamed stops for Tab otherwise.
+                let resp = ui.interact(rect, Id::unique(("resize-edge", i)), Sense::CLICK | Sense::DRAG).on_hover_cursor(cursor);
+                // On the press itself, so the edge doesn't lag behind the pointer.
+                if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                    ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                }
             }
-            // The sides run the full height when they're all there is.
-            let rect = if sides_only { Rect::from_x_y_ranges(rect.x_range(), s.y_range()) } else { rect };
-            // Not focusable: twelve unnamed stops for Tab otherwise.
-            let resp = ui.interact(rect, Id::unique(("resize-edge", i)), Sense::DRAG).on_hover_cursor(cursor);
-            // On the press itself, so the edge doesn't lag behind the pointer.
-            if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
-            }
-        }
-    });
+        });
 }
 
 /// The main window, from `main`: its whole area is the app's to draw on.
@@ -404,10 +826,8 @@ fn edges(ctx: &egui::Context, sides_only: bool) {
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
     #[cfg(windows)]
-    {
-        let own = custom();
-        let no_caption = own && drop_caption(gl_vendor, std::env::var("YTM_DROP_CAPTION").ok().as_deref());
-        frame::init(hwnd, own, no_caption);
+    if custom() {
+        frame::init(hwnd, drop_caption(gl_vendor, std::env::var("YTM_DROP_CAPTION").ok().as_deref()));
     }
 }
 
@@ -544,90 +964,55 @@ mod mac {
     }
 }
 
-/// Returns true once after Windows locks the user session (`WTS_SESSION_LOCK`).
-pub fn take_screen_locked() -> bool {
-    #[cfg(windows)]
-    {
-        frame::take_screen_locked()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Returns true once after Windows unlocks the user session (`WTS_SESSION_UNLOCK`).
-pub fn take_screen_unlocked() -> bool {
-    #[cfg(windows)]
-    {
-        frame::take_screen_unlocked()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Returns true once after a Windows mouse Back side button (`XBUTTON1`, `APPCOMMAND_BROWSER_BACKWARD`, or `VK_BROWSER_BACK`).
-pub fn take_mouse_back() -> bool {
-    #[cfg(windows)]
-    {
-        frame::take_mouse_back()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Returns true once after a Windows mouse Forward side button (`XBUTTON2`, `APPCOMMAND_BROWSER_FORWARD`, or `VK_BROWSER_FORWARD`).
-pub fn take_mouse_forward() -> bool {
-    #[cfg(windows)]
-    {
-        frame::take_mouse_forward()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Register the UI wake callback so Win32 mouse side-button / lock messages repaint immediately.
-#[cfg_attr(not(windows), allow(unused_variables))]
-pub fn set_wake(wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
-    #[cfg(windows)]
-    frame::set_wake(wake);
-}
-
 #[cfg(windows)]
 mod frame {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, ClientToScreen, FillRect, GetMonitorInfoW, GetStockObject, GetWindowDC, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC,
+        ScreenToClient,
     };
     use windows::Win32::UI::Controls::MARGINS;
-    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT, WM_SETTINGCHANGE, WM_STYLECHANGING, WS_CAPTION,
+        GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, GetWindowRect, HTMAXBUTTON, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WINDOWPOS,
+        WS_CAPTION,
     };
 
-    /// Whether the custom borderless frame styling is active (false when using the native title bar).
-    static CUSTOM_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     /// See `super::drop_caption`.
-    static NO_CAPTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-    static SCREEN_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static SCREEN_UNLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static MOUSE_NAV_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static MOUSE_NAV_FWD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static X1_DOWN_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static X2_DOWN_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static PREV_ASYNC_X1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static PREV_ASYNC_X2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static LAST_BACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static LAST_FWD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static NO_CAPTION: AtomicBool = AtomicBool::new(false);
+
+    /// Windows 11, whose snap layouts show over the area a window says is its maximize
+    /// button. Windows 10 has none, and its window is left as it was.
+    static SNAP_LAYOUTS: AtomicBool = AtomicBool::new(false);
+    static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+    static SCREEN_UNLOCKED: AtomicBool = AtomicBool::new(false);
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+
+    pub fn take_screen_locked() -> bool {
+        SCREEN_LOCKED.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn take_screen_unlocked() -> bool {
+        SCREEN_UNLOCKED.swap(false, Ordering::Relaxed)
+    }
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static MOUSE_NAV_BACK: AtomicBool = AtomicBool::new(false);
+    static MOUSE_NAV_FWD: AtomicBool = AtomicBool::new(false);
+    static X1_DOWN_SEEN: AtomicBool = AtomicBool::new(false);
+    static X2_DOWN_SEEN: AtomicBool = AtomicBool::new(false);
+    static PREV_ASYNC_X1: AtomicBool = AtomicBool::new(false);
+    static PREV_ASYNC_X2: AtomicBool = AtomicBool::new(false);
+    static LAST_BACK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FWD_MS: AtomicU64 = AtomicU64::new(0);
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static WAKE: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
     const WM_NCXBUTTONDOWN: u32 = 0x00AB;
@@ -657,32 +1042,32 @@ mod frame {
         start.elapsed().as_millis() as u64 + 1000
     }
 
-    fn should_fire(last: &std::sync::atomic::AtomicU64) -> bool {
+    fn should_fire(last: &AtomicU64) -> bool {
         let t = now_ms();
-        let prev = last.load(std::sync::atomic::Ordering::Relaxed);
+        let prev = last.load(Ordering::Relaxed);
         if t.saturating_sub(prev) < NAV_DEBOUNCE_MS {
             return false;
         }
-        last.store(t, std::sync::atomic::Ordering::Relaxed);
+        last.store(t, Ordering::Relaxed);
         true
     }
 
     fn trigger_back(hwnd: HWND) {
         if should_fire(&LAST_BACK_MS) {
-            MOUSE_NAV_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            MOUSE_NAV_BACK.store(true, Ordering::Relaxed);
             wake_ui(hwnd);
         }
     }
 
     fn trigger_fwd(hwnd: HWND) {
         if should_fire(&LAST_FWD_MS) {
-            MOUSE_NAV_FWD.store(true, std::sync::atomic::Ordering::Relaxed);
+            MOUSE_NAV_FWD.store(true, Ordering::Relaxed);
             wake_ui(hwnd);
         }
     }
 
-    fn poll_async_xbutton(vk: i32, prev_down: &std::sync::atomic::AtomicBool, last_ms: &std::sync::atomic::AtomicU64) -> bool {
-        let raw_hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    fn poll_async_xbutton(vk: i32, prev_down: &AtomicBool, last_ms: &AtomicU64) -> bool {
+        let raw_hwnd = MAIN_HWND.load(Ordering::Relaxed);
         if raw_hwnd == 0 {
             return false;
         }
@@ -696,7 +1081,7 @@ mod frame {
             let down = GetAsyncKeyState(vk) < 0;
             (is_fg, down)
         };
-        let was_down = prev_down.swap(down, std::sync::atomic::Ordering::Relaxed);
+        let was_down = prev_down.swap(down, Ordering::Relaxed);
         if is_fg && down && !was_down {
             should_fire(last_ms)
         } else {
@@ -716,93 +1101,154 @@ mod frame {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
-    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
-    const WTS_SESSION_LOCK: usize = 0x7;
-    const WTS_SESSION_UNLOCK: usize = 0x8;
-    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-
-    pub fn take_screen_locked() -> bool {
-        SCREEN_LOCKED.swap(false, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn take_screen_unlocked() -> bool {
-        SCREEN_UNLOCKED.swap(false, std::sync::atomic::Ordering::Relaxed)
-    }
 
     pub fn take_mouse_back() -> bool {
-        let from_msg = MOUSE_NAV_BACK.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let from_msg = MOUSE_NAV_BACK.swap(false, Ordering::Relaxed);
         let from_async = poll_async_xbutton(VK_XBUTTON1, &PREV_ASYNC_X1, &LAST_BACK_MS);
         from_msg || from_async
     }
 
     pub fn take_mouse_forward() -> bool {
-        let from_msg = MOUSE_NAV_FWD.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let from_msg = MOUSE_NAV_FWD.swap(false, Ordering::Relaxed);
         let from_async = poll_async_xbutton(VK_XBUTTON2, &PREV_ASYNC_X2, &LAST_FWD_MS);
         from_msg || from_async
     }
 
-    fn wts_session_notify(hwnd: HWND, register: bool) {
-        use std::ffi::c_void;
-        type RegisterFn = unsafe extern "system" fn(HWND, u32) -> i32;
-        type UnregisterFn = unsafe extern "system" fn(HWND) -> i32;
-        unsafe extern "system" {
-            fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: *mut c_void, dw_flags: u32) -> *mut c_void;
-            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
-        }
-        static WTS: std::sync::OnceLock<(Option<RegisterFn>, Option<UnregisterFn>)> = std::sync::OnceLock::new();
-        let (reg, unreg) = *WTS.get_or_init(|| {
-            const DLL: [u16; 13] = [
-                b'w' as u16, b't' as u16, b's' as u16, b'a' as u16, b'p' as u16, b'i' as u16,
-                b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-            ];
-            // SAFETY: null-terminated UTF-16 System32 DLL name; kept loaded for process lifetime.
-            let m = unsafe { LoadLibraryExW(DLL.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-            if m.is_null() {
-                return (None, None);
-            }
-            // SAFETY: null-terminated ASCII export names in wtsapi32.dll.
-            let p_reg = unsafe { GetProcAddress(m, c"WTSRegisterSessionNotification".as_ptr().cast()) };
-            let p_unreg = unsafe { GetProcAddress(m, c"WTSUnRegisterSessionNotification".as_ptr().cast()) };
-            let f_reg = (!p_reg.is_null()).then(|| unsafe { std::mem::transmute::<*const c_void, RegisterFn>(p_reg) });
-            let f_unreg = (!p_unreg.is_null()).then(|| unsafe { std::mem::transmute::<*const c_void, UnregisterFn>(p_unreg) });
-            (f_reg, f_unreg)
-        });
-        if register {
-            if let Some(f) = reg {
-                // SAFETY: valid app HWND on the UI thread.
-                unsafe { let _ = f(hwnd, NOTIFY_FOR_THIS_SESSION); }
-            }
-        } else if let Some(f) = unreg {
-            // SAFETY: valid app HWND being destroyed.
-            unsafe { let _ = f(hwnd); }
-        }
+    /// The maximize button as Windows sees it: where it is (in the window's pixels, None
+    /// while it isn't drawn), and the pointer over it, which Windows sends as messages for
+    /// the frame rather than the app's area, so egui doesn't see it.
+    struct SnapButton {
+        rect: Option<RECT>,
+        /// Drawn last frame, so the pointer's state on it still holds.
+        drawn: bool,
+        hovered: bool,
+        down: bool,
+        clicked: bool,
+        ctx: Option<egui::Context>,
     }
 
-    pub fn init(hwnd: *mut std::ffi::c_void, custom_frame: bool, no_caption: bool) {
+    static SNAP: Mutex<SnapButton> = Mutex::new(SnapButton { rect: None, drawn: false, hovered: false, down: false, clicked: false, ctx: None });
+
+    pub fn init(hwnd: *mut std::ffi::c_void, no_caption: bool) {
         let hwnd = HWND(hwnd);
-        CUSTOM_FRAME.store(custom_frame, std::sync::atomic::Ordering::Relaxed);
-        NO_CAPTION.store(no_caption, std::sync::atomic::Ordering::Relaxed);
-        MAIN_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        NO_CAPTION.store(no_caption, Ordering::Relaxed);
+        SNAP_LAYOUTS.store(crate::backdrop::windows_build().is_some_and(|build| build >= 22000), Ordering::Relaxed);
         // SAFETY: the app's own window, on the thread that made it (still hidden: eframe
         // shows it after the first frame); the subclass lives as long as the window.
         unsafe {
+            MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             if !SetWindowSubclass(hwnd, Some(proc), 1, 0).as_bool() {
                 log::warn!("title bar: couldn't subclass the window");
                 return;
             }
-            wts_session_notify(hwnd, true);
-            if custom_frame {
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 });
-                if no_caption {
-                    // The subclass keeps it off when winit sets the style again.
-                    log::info!("title bar: window without the caption style");
-                    SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(WS_CAPTION.0 as i32));
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 });
+            {
+                use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+                use windows::core::w;
+                type RegFn = unsafe extern "system" fn(HWND, u32) -> windows::core::BOOL;
+                if let Ok(m) = LoadLibraryW(w!("wtsapi32.dll"))
+                    && let Some(p) = GetProcAddress(m, windows::core::s!("WTSRegisterSessionNotification"))
+                {
+                    let reg: RegFn = std::mem::transmute(p);
+                    let _ = reg(hwnd, 0);
                 }
-                // Have Windows ask for the window's areas again.
-                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            if no_caption {
+                // The subclass keeps it off when winit sets the style again.
+                log::info!("title bar: window without the caption style");
+                SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(WS_CAPTION.0 as i32));
+            }
+            // Have Windows ask for the window's areas again.
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    /// Until the maximize button is drawn again this frame, the window has none. A button
+    /// that wasn't drawn last frame (the mini player, full screen) lets go of the pointer.
+    pub fn snap_forget() {
+        let mut s = SNAP.lock().unwrap();
+        s.rect = None;
+        if !std::mem::take(&mut s.drawn) {
+            (s.hovered, s.down, s.clicked) = (false, false, false);
+        }
+    }
+
+    /// See `super::snap`.
+    pub fn snap(ui: &egui::Ui, hit: egui::Rect) -> super::Snap {
+        if !SNAP_LAYOUTS.load(Ordering::Relaxed) {
+            return super::Snap::default();
+        }
+        let ctx = ui.ctx();
+        let ppp = ctx.pixels_per_point();
+        // Up, not to the nearest: a pixel row half in the resize strip above stays the strip's.
+        let px = |v: f32| (v * ppp).ceil() as i32;
+        let mut s = SNAP.lock().unwrap();
+        s.ctx.get_or_insert_with(|| ctx.clone());
+        // Not under a dialog, where egui keeps the pointer from the button too.
+        if !ctx.memory(|m| m.allows_interaction(ui.layer_id())) {
+            s.clicked = false;
+            return super::Snap::default();
+        }
+        s.rect = Some(RECT { left: px(hit.left()), top: px(hit.top()), right: px(hit.right()), bottom: px(hit.bottom()) });
+        s.drawn = true;
+        super::Snap { hovered: s.hovered, down: s.down, clicked: std::mem::take(&mut s.clicked) }
+    }
+
+    /// The maximize button's messages, answered here: Windows shows the snap layouts while
+    /// the pointer rests where the window answers `HTMAXBUTTON`, and from then on sends the
+    /// pointer's moves and presses there as the frame's. None for what goes on as usual.
+    fn snap_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let on_button = wparam.0 == HTMAXBUTTON as usize;
+        let mut s = SNAP.lock().unwrap();
+        let before = (s.hovered, s.down);
+        let result = match msg {
+            WM_NCHITTEST => {
+                let r = s.rect?;
+                // Screen coordinates, signed: a monitor left of or above the main one.
+                let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                // SAFETY: the app's own window; the point is ours.
+                let inside = unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+                return inside.then_some(LRESULT(HTMAXBUTTON as isize));
+            }
+            WM_NCMOUSEMOVE if on_button => {
+                if !s.hovered {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                    // SAFETY: the app's own window; the struct is ours and sized.
+                    let _ = unsafe { TrackMouseEvent(&mut track) };
+                }
+                s.hovered = true;
+                // On to Windows, which times the snap layouts by it.
+                None
+            }
+            // Not on to Windows, which would hold the pointer in a loop of its own; the
+            // app's button maximizes or restores on the release, as a click does.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if on_button => {
+                (s.hovered, s.down) = (true, true);
+                Some(LRESULT(0))
+            }
+            WM_NCLBUTTONUP if on_button => {
+                s.clicked |= std::mem::take(&mut s.down);
+                Some(LRESULT(0))
+            }
+            // Resized or on another monitor's scale: the button moved, and is where the next
+            // frame draws it.
+            WM_SIZE | WM_DPICHANGED => {
+                s.rect = None;
+                return None;
+            }
+            // Off the button, or a press Windows called off: it doesn't click.
+            WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_MOUSEMOVE | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                (s.hovered, s.down) = (false, false);
+                None
+            }
+            _ => return None,
+        };
+        if ((s.hovered, s.down) != before || s.clicked)
+            && let Some(ctx) = &s.ctx
+        {
+            ctx.request_repaint();
+        }
+        result
     }
 
     /// The reserved row is outside egui's clear. Black lets DWM show the material there.
@@ -831,32 +1277,61 @@ mod frame {
         }
     }
 
-    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
         // SAFETY: called by Windows with the window's own message; for WM_NCCALCSIZE with
         // wparam set, lparam points at an NCCALCSIZE_PARAMS; for WM_STYLECHANGING, at a
-        // STYLESTRUCT.
+        // STYLESTRUCT; for WM_WINDOWPOSCHANGING, at a WINDOWPOS.
         unsafe {
-            if msg == WM_NCDESTROY {
-                MAIN_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
-                wts_session_notify(hwnd, false);
-                let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
-                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            if SNAP_LAYOUTS.load(Ordering::Relaxed)
+                && let Some(result) = snap_message(hwnd, msg, wparam, lparam)
+            {
+                return result;
+            }
+            if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 && NO_CAPTION.load(Ordering::Relaxed) {
+                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
+            }
+            // Without the caption style, as GLFW's frameless windows (#196): maximized to
+            // the work area, and no old-style title bar drawn on activation or a new title.
+            if NO_CAPTION.load(Ordering::Relaxed) {
+                if msg == WM_GETMINMAXINFO {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    to_work_area(hwnd, &mut *(lparam.0 as *mut MINMAXINFO));
+                    return result;
+                }
+                if msg == WM_WINDOWPOSCHANGING {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if IsZoomed(hwnd).as_bool() && !pos.flags.contains(SWP_NOSIZE) {
+                        keep_to_work_area(hwnd, pos);
+                    }
+                    return result;
+                }
+                // Activation still goes to winit, which tracks focus by it; lparam -1 asks
+                // Windows not to repaint the frame for it, so no old-style title bar shows.
+                if msg == WM_NCACTIVATE {
+                    DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
+                    return LRESULT(1);
+                }
+                if msg == WM_NCPAINT {
+                    clear_edge(hwnd);
+                    return LRESULT(1);
+                }
             }
             if msg == WM_WTSSESSION_CHANGE {
                 if wparam.0 == WTS_SESSION_LOCK {
-                    SCREEN_LOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    SCREEN_LOCKED.store(true, Ordering::Relaxed);
                 } else if wparam.0 == WTS_SESSION_UNLOCK {
-                    SCREEN_UNLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    SCREEN_UNLOCKED.store(true, Ordering::Relaxed);
                 }
             }
             if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_NCXBUTTONDOWN | WM_NCXBUTTONDBLCLK) {
                 let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
                 if (xb & 0x0001) != 0 {
-                    X1_DOWN_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    X1_DOWN_SEEN.store(true, Ordering::Relaxed);
                     trigger_back(hwnd);
                     return LRESULT(1);
                 } else if (xb & 0x0002) != 0 {
-                    X2_DOWN_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    X2_DOWN_SEEN.store(true, Ordering::Relaxed);
                     trigger_fwd(hwnd);
                     return LRESULT(1);
                 }
@@ -864,12 +1339,12 @@ mod frame {
             if matches!(msg, WM_XBUTTONUP | WM_NCXBUTTONUP) {
                 let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
                 if (xb & 0x0001) != 0 {
-                    if !X1_DOWN_SEEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    if !X1_DOWN_SEEN.swap(false, Ordering::Relaxed) {
                         trigger_back(hwnd);
                     }
                     return LRESULT(1);
                 } else if (xb & 0x0002) != 0 {
-                    if !X2_DOWN_SEEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    if !X2_DOWN_SEEN.swap(false, Ordering::Relaxed) {
                         trigger_fwd(hwnd);
                     }
                     return LRESULT(1);
@@ -914,44 +1389,16 @@ mod frame {
             if msg == WM_SETTINGCHANGE {
                 crate::tray::refresh_theme();
             }
-            if !CUSTOM_FRAME.load(std::sync::atomic::Ordering::Relaxed) {
-                return DefSubclassProc(hwnd, msg, wparam, lparam);
-            }
-            if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 && lparam.0 != 0 && NO_CAPTION.load(std::sync::atomic::Ordering::Relaxed) {
-                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
-            }
-            // Without the caption style, as GLFW's frameless windows (#196): maximized to
-            // the work area, and no old-style title bar drawn on activation or a new title.
-            if NO_CAPTION.load(std::sync::atomic::Ordering::Relaxed) {
-                if msg == WM_GETMINMAXINFO {
-                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                    if lparam.0 != 0 {
-                        to_work_area(hwnd, &mut *(lparam.0 as *mut MINMAXINFO));
-                    }
-                    return result;
-                }
-                // Activation still goes to winit, which tracks focus by it; lparam -1 asks
-                // Windows not to repaint the frame for it, so no old-style title bar shows.
-                if msg == WM_NCACTIVATE {
-                    DefSubclassProc(hwnd, msg, wparam, LPARAM(-1));
-                    return LRESULT(1);
-                }
-                if msg == WM_NCPAINT {
-                    clear_edge(hwnd);
-                    return LRESULT(1);
-                }
-            }
-            if msg != WM_NCCALCSIZE || wparam.0 == 0 || lparam.0 == 0 {
+            if msg != WM_NCCALCSIZE || wparam.0 == 0 {
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 if msg == WM_NCPAINT {
                     clear_edge(hwnd);
                 }
                 return result;
             }
-            let ptr = lparam.0 as *mut NCCALCSIZE_PARAMS;
-            let proposed = (*ptr).rgrc[0];
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            let proposed = params.rgrc[0];
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-            let params = &mut *ptr;
             // winit's shift: the same rectangle a pixel lower. Anything else is its own
             // sizing (maximized), kept.
             let r = params.rgrc[0];
@@ -991,6 +1438,38 @@ mod frame {
         mm.ptMaxSize = POINT { x: w.right - w.left, y: w.bottom - w.top };
     }
 
+    /// Windows takes the maximized size above as the main monitor's, and when it covers
+    /// that monitor in both directions it adds the difference between the two monitors.
+    /// On a monitor at least the main one's size, with a taskbar, no size given there
+    /// comes out as its work area: the window grew past it, over the taskbar and onto
+    /// the next monitor, all of it frame that nothing paints (#257). So a maximized
+    /// window bigger than its work area is put back to it as it's set.
+    fn keep_to_work_area(hwnd: HWND, pos: &mut WINDOWPOS) {
+        let r = RECT { left: pos.x, top: pos.y, right: pos.x + pos.cx, bottom: pos.y + pos.cy };
+        // SAFETY: the app's own window; `r` is ours. A resize alone stays on the window's
+        // monitor; a move goes where winit keeps a maximized window's area.
+        let monitor = unsafe { if pos.flags.contains(SWP_NOMOVE) { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) } };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` is ours and sized.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            fit(pos, info.rcWork);
+        }
+    }
+
+    /// Keeps `pos` to the work area `w` when it's bigger: at it, or a resize alone to
+    /// its size, where the window is.
+    fn fit(pos: &mut WINDOWPOS, w: RECT) {
+        let (cx, cy) = (w.right - w.left, w.bottom - w.top);
+        if pos.cx <= cx && pos.cy <= cy {
+            return;
+        }
+        if pos.flags.contains(SWP_NOMOVE) {
+            (pos.cx, pos.cy) = (pos.cx.min(cx), pos.cy.min(cy));
+        } else {
+            (pos.x, pos.y, pos.cx, pos.cy) = (w.left, w.top, cx, cy);
+        }
+    }
+
     /// Whether `r` covers all of the monitor it's on: the one it's going to, while the
     /// window moves to another.
     fn fills_monitor(r: &RECT) -> bool {
@@ -1002,11 +1481,65 @@ mod frame {
         let m = info.rcMonitor;
         r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOZORDER, WINDOWPOS};
+
+        use super::fit;
+
+        /// #257's monitors: a 1920x1080 main one, and a 2560x1440 one above it whose
+        /// taskbar takes 48 pixels.
+        const WORK: RECT = RECT { left: 0, top: -1440, right: 2560, bottom: -48 };
+
+        /// Windows grows the work area's size by the difference between the two monitors:
+        /// 3200x1752 from the top left of the upper one.
+        #[test]
+        fn maximized_on_a_bigger_monitor_stays_on_its_work_area() {
+            let mut pos = WINDOWPOS { x: 0, y: -1440, cx: 3200, cy: 1752, flags: SWP_NOZORDER, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, -1440, 2560, 1392));
+            assert_eq!(pos.flags, SWP_NOZORDER);
+        }
+
+        /// A resize alone doesn't move the window, to that monitor or any other.
+        #[test]
+        fn a_resize_alone_stays_where_it_is() {
+            let mut pos = WINDOWPOS { x: 0, y: 0, cx: 4000, cy: 1000, flags: SWP_NOZORDER | SWP_NOMOVE, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, 0, 2560, 1000));
+            assert_eq!(pos.flags, SWP_NOZORDER | SWP_NOMOVE);
+        }
+
+        /// Already within the work area (a smaller or the same monitor): as it was.
+        #[test]
+        fn within_the_work_area_is_left_alone() {
+            let mut pos = WINDOWPOS { x: 0, y: -1440, cx: 2560, cy: 1392, flags: SWP_NOZORDER, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, -1440, 2560, 1392));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Choice;
+    use egui::{Rect, pos2, vec2};
+
+    use super::{Choice, NOTCH_BUTTON, NOTCH_H, NOTCH_PAD_EDGE, NOTCH_TOP, window_button_hit};
+
+    #[test]
+    fn close_button_hit_reaches_top_right_corner() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let close_r = Rect::from_min_size(pos2(screen.right() - NOTCH_PAD_EDGE - NOTCH_BUTTON.x, NOTCH_TOP), NOTCH_BUTTON);
+        let close_hit = window_button_hit(close_r, screen, NOTCH_H, true);
+        assert!(close_hit.contains(pos2(screen.right(), screen.top())));
+        assert!(close_hit.contains(pos2(close_r.center().x, NOTCH_H)));
+        let max_r = close_r.translate(vec2(-(NOTCH_BUTTON.x + 2.0), 0.0));
+        let max_hit = window_button_hit(max_r, screen, NOTCH_H, false);
+        assert!(max_hit.contains(pos2(max_r.center().x, screen.top())));
+        assert!(!max_hit.contains(pos2(screen.right(), screen.top())));
+    }
 
     #[test]
     fn only_intel_opengl_drops_the_caption_style_unless_forced() {
@@ -1029,5 +1562,74 @@ mod tests {
         assert!(!Choice::Auto.own(true, ""));
         assert!(Choice::Own.own(false, "KDE"));
         assert!(!Choice::System.own(true, "GNOME"));
+    }
+}
+#[cfg(test)]
+mod tap_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    /// Two clicks on a title bar strip, `gap` seconds and `dx` points apart, by a finger
+    /// (as egui-winit sends a tap: the touch with the pointer's events) or the mouse:
+    /// whether the second one maximizes, as `drag_area` decides.
+    fn second_is_double(finger: bool, gap: f64, dx: f32) -> bool {
+        let doubles = toggles(finger, &[(0.5, 0.0), (0.5 + gap, dx)]);
+        assert!(doubles <= 1);
+        doubles == 1
+    }
+
+    /// Clicks on a title bar strip at (seconds, points right): how many times the window
+    /// would maximize or restore.
+    fn toggles(finger: bool, clicks: &[(f64, f32)]) -> usize {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "", &[]);
+        let click = |t: f64, p: Pos2, id: u64| {
+            let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: p, force: None };
+            let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            match finger {
+                true => vec![(t, vec![touch(egui::TouchPhase::Start), Event::PointerMoved(p), button(true)]), (t + 0.08, vec![touch(egui::TouchPhase::End), button(false), Event::PointerGone])],
+                false => vec![(t, vec![Event::PointerMoved(p), button(true)]), (t + 0.08, vec![button(false)])],
+            }
+        };
+        let mut frames = vec![(0.0, vec![])];
+        for (n, &(t, dx)) in clicks.iter().enumerate() {
+            frames.extend(click(t, pos2(300.0 + dx, 20.0), n as u64 + 1));
+        }
+        let mut doubles = 0;
+        for (t, events) in frames {
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let strip = super::drag_strip(ui, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 50.0)), "test");
+                doubles += usize::from(super::toggles(ui, &strip));
+            });
+            out.textures_delta.clear();
+        }
+        doubles
+    }
+
+    /// A quick triple tap maximizes once, whichever pair of taps egui would take as a
+    /// double-click.
+    #[test]
+    fn a_quick_triple_tap_maximizes_once() {
+        assert_eq!(toggles(true, &[(0.5, 0.0), (0.65, 0.0), (0.8, 0.0)]), 1);
+        assert_eq!(toggles(true, &[(0.5, 0.0), (0.85, 0.0), (1.0, 0.0)]), 1);
+    }
+
+    #[test]
+    fn a_finger_double_taps_the_title_bar_as_a_finger_lands() {
+        // What egui's double-click already takes.
+        assert!(second_is_double(true, 0.15, 0.0));
+        // A finger's second tap a little beside the first, or a little later.
+        assert!(second_is_double(true, 0.15, 8.0));
+        assert!(second_is_double(true, 0.35, 0.0));
+        // Too late, or somewhere else: two taps.
+        assert!(!second_is_double(true, 0.5, 0.0));
+        assert!(!second_is_double(true, 0.15, 60.0));
+    }
+
+    #[test]
+    fn the_mouse_double_clicks_as_before() {
+        assert!(second_is_double(false, 0.15, 0.0));
+        assert!(!second_is_double(false, 0.15, 8.0));
+        assert!(!second_is_double(false, 0.35, 0.0));
     }
 }

@@ -15,7 +15,9 @@ use crossbeam_channel::{RecvTimeoutError, Sender};
 use rquickjs::{Context, Runtime, qjs};
 use tokio::sync::oneshot;
 
-/// yt-dlp/ejs 0.8.0 (Unlicense; bundles meriyah, ISC, and astring, MIT).
+/// yt-dlp/ejs 0.8.0 (Unlicense; bundles meriyah, ISC, and astring, MIT), with the core
+/// rebuilt with ejs's 40b7a7d (#81) until a release has it: newer players (92eef845,
+/// 05a4ffc0) failed with "not a function" without it.
 const LIB: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const CORE: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
 /// A song's resolve and the next one's prefetch solve within seconds of each other.
@@ -58,28 +60,19 @@ impl Solver {
         if let Some((p, _)) = cached.as_ref().filter(|(_, at)| at.elapsed() < PLAYER_TTL) {
             return Ok(p.clone());
         }
-        if self.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < Duration::from_secs(600)) {
+        if self.failed.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(600)) {
             anyhow::bail!("the player couldn't be prepared a moment ago");
         }
         let res = self.prepare(http).await;
         match &res {
             Ok(p) => *cached = Some((p.clone(), Instant::now())),
-            Err(_) => *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now()),
+            Err(_) => *self.failed.lock().unwrap() = Some(Instant::now()),
         }
         res
     }
 
     async fn prepare(&self, http: &reqwest::Client) -> anyhow::Result<Player> {
-        let mut iframe_resp = http.get("https://www.youtube.com/iframe_api").timeout(Duration::from_secs(15)).send().await?.error_for_status()?;
-        const MAX_IFRAME_API_BYTES: usize = 1024 * 1024;
-        let mut iframe_bytes = Vec::new();
-        while let Some(chunk) = iframe_resp.chunk().await? {
-            if iframe_bytes.len().saturating_add(chunk.len()) > MAX_IFRAME_API_BYTES {
-                anyhow::bail!("iframe_api exceeded size limit");
-            }
-            iframe_bytes.extend_from_slice(&chunk);
-        }
-        let iframe = String::from_utf8(iframe_bytes)?;
+        let iframe = http.get("https://www.youtube.com/iframe_api").send().await?.error_for_status()?.text().await?;
         let id = player_id(&iframe).ok_or_else(|| anyhow::anyhow!("no player version in iframe_api"))?;
         let script = self.dir.join(format!("{id}.js"));
         let sts = match std::fs::read_to_string(self.dir.join(format!("{id}.sts"))).ok().and_then(|s| s.trim().parse().ok()) {
@@ -87,65 +80,20 @@ impl Solver {
             _ => {
                 let t = Instant::now();
                 let url = format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
-                let mut resp = http.get(url).timeout(Duration::from_secs(30)).send().await?.error_for_status()?;
-                const MAX_PLAYER_JS_BYTES: usize = 16 * 1024 * 1024;
-                if resp.content_length().is_some_and(|n| n > MAX_PLAYER_JS_BYTES as u64) {
-                    anyhow::bail!("player script exceeds size limit");
-                }
-                let mut raw = Vec::new();
-                while let Some(chunk) = resp.chunk().await? {
-                    if raw.len().saturating_add(chunk.len()) > MAX_PLAYER_JS_BYTES {
-                        anyhow::bail!("player script exceeds size limit");
-                    }
-                    raw.extend_from_slice(&chunk);
-                }
-                let base = String::from_utf8(raw)?;
+                let base = http.get(url).send().await?.error_for_status()?.text().await?;
                 let sts = signature_timestamp(&base).ok_or_else(|| anyhow::anyhow!("no signatureTimestamp in player {id}"))?;
                 let (reply, rx) = oneshot::channel();
-                self.send(Job::Preprocess { base: base.clone(), reply })?;
-                let pre = match rx.await {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        let (reply, rx) = oneshot::channel();
-                        self.send(Job::Preprocess { base, reply })?;
-                        rx.await??
-                    }
-                };
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let pid = std::process::id();
-                let script_tmp = script.with_extension(format!("js.{pid}.{seq}.tmp"));
-                let sts_path = self.dir.join(format!("{id}.sts"));
-                let sts_tmp = self.dir.join(format!("{id}.sts.{pid}.{seq}.tmp"));
-                std::fs::create_dir_all(&self.dir)?;
-                std::fs::write(&script_tmp, pre)?;
-                std::fs::write(&sts_tmp, sts.to_string())?;
-                if std::fs::rename(&script_tmp, &script).is_err() {
-                    let _ = std::fs::remove_file(&script);
-                    if let Err(e) = std::fs::rename(&script_tmp, &script) {
-                        let _ = std::fs::remove_file(&script_tmp);
-                        let _ = std::fs::remove_file(&sts_tmp);
-                        return Err(e.into());
-                    }
-                }
-                if std::fs::rename(&sts_tmp, &sts_path).is_err() {
-                    let _ = std::fs::remove_file(&sts_path);
-                    if let Err(e) = std::fs::rename(&sts_tmp, &sts_path) {
-                        let _ = std::fs::remove_file(&sts_tmp);
-                        return Err(e.into());
-                    }
-                }
-                // Keep only the current player: each is ~4 MB. Prune other player IDs.
+                self.send(Job::Preprocess { base, reply })?;
+                let pre = rx.await?.map_err(|e| e.context(format!("preparing player {id}")))?;
+                // Keep only the current player: each is ~4 MB.
                 if let Ok(old) = std::fs::read_dir(&self.dir) {
                     for f in old.flatten() {
-                        let name = f.file_name();
-                        let s = name.to_string_lossy();
-                        if !s.starts_with(&id) && !s.ends_with(".tmp") {
-                            let _ = std::fs::remove_file(f.path());
-                        }
+                        let _ = std::fs::remove_file(f.path());
                     }
                 }
+                std::fs::create_dir_all(&self.dir)?;
+                std::fs::write(&script, pre)?;
+                std::fs::write(self.dir.join(format!("{id}.sts")), sts.to_string())?;
                 log::info!("player {id} preprocessed in {:?}", t.elapsed());
                 sts
             }
@@ -169,7 +117,7 @@ impl Solver {
         let path = self.dir.join(format!("{}.js", player.id));
         let (reply, rx) = oneshot::channel();
         self.send(Job::Solve { path: path.clone(), n: n.clone(), sig: sig.clone(), reply })?;
-        match rx.await {
+        let res = match rx.await {
             Ok(res) => res,
             // The worker hit its idle timeout just as the job arrived; a new one takes it.
             Err(_) => {
@@ -177,12 +125,15 @@ impl Solver {
                 self.send(Job::Solve { path, n, sig, reply })?;
                 rx.await?
             }
-        }
+        };
+        // Which of YouTube's player versions it failed on: a new one can break the solver
+        // (#411), and a report's log should say which (#455).
+        res.map_err(|e| e.context(format!("player {}", player.id)))
     }
 
     /// Hand a job to the worker, starting it if it has exited.
     fn send(&self, mut job: Job) -> anyhow::Result<()> {
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut worker = self.worker.lock().unwrap();
         if let Some(tx) = worker.as_ref() {
             match tx.send(job) {
                 Ok(()) => return Ok(()),
@@ -190,7 +141,7 @@ impl Solver {
             }
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        std::thread::Builder::new().name("jsc".into()).stack_size(8 << 20).spawn(move || {
+        std::thread::Builder::new().name("jsc".into()).spawn(move || {
             let mut loaded: Option<(PathBuf, Runtime, Context)> = None;
             loop {
                 match rx.recv_timeout(IDLE) {
@@ -208,7 +159,7 @@ impl Solver {
                                 }
                             }
                         }
-                        let Some((_, rt, ctx)) = loaded.as_ref() else { continue };
+                        let (_, rt, ctx) = loaded.as_ref().unwrap();
                         watchdog(rt);
                         let _ = reply.send(solve(ctx, n, sig));
                     }
@@ -242,8 +193,7 @@ fn watchdog(rt: &Runtime) {
 /// Parse the player and extract its solver functions into a standalone script.
 fn preprocess(base: &str) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
-    rt.set_memory_limit(128 << 20);
-    rt.set_max_stack_size(4 << 20);
+    rt.set_max_stack_size(64 << 20);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     ctx.with(|ctx| {
@@ -258,8 +208,7 @@ fn preprocess(base: &str) -> anyhow::Result<String> {
 fn load(path: &Path) -> anyhow::Result<(Runtime, Context)> {
     let t = std::time::Instant::now();
     let rt = Runtime::new()?;
-    rt.set_memory_limit(128 << 20);
-    rt.set_max_stack_size(4 << 20);
+    rt.set_max_stack_size(64 << 20);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     let cached = path.with_extension("qbc");
@@ -270,10 +219,7 @@ fn load(path: &Path) -> anyhow::Result<(Runtime, Context)> {
     if fresh {
         let bc = compile(&std::fs::read_to_string(path)?)?;
         ctx.with(|ctx| run_bytecode(&ctx, &bc))?;
-        let tmp = cached.with_extension(format!("qbc.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &bc).is_err() || std::fs::rename(&tmp, &cached).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = std::fs::write(&cached, &bc);
     }
     log::debug!("jsc: loaded solver in {:?}", t.elapsed());
     Ok((rt, ctx))
@@ -283,8 +229,7 @@ fn load(path: &Path) -> anyhow::Result<(Runtime, Context)> {
 /// that defines the global `_r`.
 fn compile(pre: &str) -> anyhow::Result<Vec<u8>> {
     let rt = Runtime::new()?;
-    rt.set_memory_limit(128 << 20);
-    rt.set_max_stack_size(4 << 20);
+    rt.set_max_stack_size(64 << 20);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     // QuickJS's parser wants a NUL after the source.
@@ -366,5 +311,15 @@ mod tests {
         assert_eq!(player_id(r"var a='https:\/\/www.youtube.com\/s\/player\/5203c085\/www-widgetapi.vflset'").as_deref(), Some("5203c085"));
         assert_eq!(signature_timestamp("x={a:1,signatureTimestamp:20732,b:2}"), Some(20732));
         assert_eq!(signature_timestamp("sts:123,sts:20733"), Some(20733));
+    }
+
+    /// A solve that fails says which player version it was, for the log.
+    #[tokio::test]
+    async fn a_failed_solve_names_the_player() {
+        let dir = std::env::temp_dir().join(format!("ytm-solver-test-{}", std::process::id()));
+        let player = Player { id: "0badc0de".into(), sts: 0 };
+        // No script for it in `dir`: the worker can't load it.
+        let e = Solver::new(&dir).solve(&player, Some("abc".into()), None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("player 0badc0de"), "{e:#}");
     }
 }

@@ -14,14 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-const MAX_WS_MESSAGE: usize = 1024 * 1024;
-const MAX_WS_FRAME: usize = 256 * 1024;
-const MAX_ROOM_QUEUE: usize = 500;
-const MAX_ROOM_MEMBERS: usize = 100;
-const MAX_EVENT_QUEUE: usize = 256;
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -38,7 +31,7 @@ pub const CODE_LEN: usize = 6;
 
 /// Link that opens the app (through the website) and joins the room.
 pub fn share_link(code: &str) -> String {
-    format!("youtube-music://jam/{code}")
+    format!("https://grapedjuice.github.io/ytm-rs/jam/?c={code}")
 }
 
 /// A fresh random room code.
@@ -70,6 +63,20 @@ pub struct Member {
     pub name: String,
 }
 
+/// An added occurrence of a song in the room's queue.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub id: String,
+    pub owner: String,
+    pub by: Option<String>,
+}
+
+impl QueueEntry {
+    pub fn new(owner: String, by: Option<String>) -> Self {
+        Self { id: uuid::Uuid::new_v4().to_string(), owner, by }
+    }
+}
+
 /// The host's queue and playback, as sent to guests.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RoomState {
@@ -81,6 +88,9 @@ pub struct RoomState {
     /// Which member added which song (video ID → member ID), for the per-guest cap.
     #[serde(default)]
     pub owner: HashMap<String, String>,
+    /// Occurrence metadata aligned with queue rows. The maps are for older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<Option<QueueEntry>>,
     pub vid: String,
     /// Position in ms at `ts`.
     pub pos: u64,
@@ -155,10 +165,24 @@ pub struct Jam {
 }
 
 impl Jam {
+    /// Channel-backed connection for checking the UI's outbound commands without a relay.
+    #[cfg(test)]
+    pub(crate) fn test_connection() -> (Jam, impl FnMut() -> Vec<serde_json::Value>) {
+        let (out, mut commands) = mpsc::unbounded_channel();
+        let (_, events) = unbounded();
+        let conn = Jam { code: "ABC234".into(), out, events };
+        let read = move || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .map(|m| match m { Out::Text(t) => serde_json::from_str(&t).unwrap(), Out::Leave => serde_json::json!({ "t": "bye" }) })
+                .collect()
+        };
+        (conn, read)
+    }
+
     /// Connect to room `code`: `create` starts it (we're the host), otherwise join.
     pub fn start(backend: &crate::backend::Backend, code: String, create: bool, name: String) -> Jam {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let (ev_tx, ev_rx) = bounded(MAX_EVENT_QUEUE);
+        let (ev_tx, ev_rx) = unbounded();
         let wake = backend.clone();
         let task = Conn { code: code.clone(), create, name, events: ev_tx, wake: Arc::new(move || wake.wake()), offset: Arc::new(AtomicI64::new(0)) };
         backend.spawn(task.run(out_rx));
@@ -244,33 +268,14 @@ impl In {
     fn checked(self) -> Option<Self> {
         Some(match self {
             In::Welcome { you, host, control, queue, members, state, tick, now } => {
-                if members.len() > MAX_ROOM_MEMBERS {
-                    return None;
-                }
                 let state = match state {
                     Some(s) => Some(Stamped { v: s.v.checked()?, ts: s.ts }),
                     None => None,
                 };
-                let tick = match tick {
-                    Some(t) if !t.v.vid.is_empty() && !is_video_id(&t.v.vid) => return None,
-                    t => t,
-                };
                 In::Welcome { you, host, control, queue, members, state, tick, now }
             }
             In::State(s) => In::State(Stamped { v: s.v.checked()?, ts: s.ts }),
-            In::Tick(t) => {
-                if !t.v.vid.is_empty() && !is_video_id(&t.v.vid) {
-                    return None;
-                }
-                In::Tick(t)
-            }
             In::Req { from, name, cmd: Cmd::Add { track } } => In::Req { from, name, cmd: Cmd::Add { track: peer_track(track)? } },
-            In::Members { host, members } => {
-                if members.len() > MAX_ROOM_MEMBERS {
-                    return None;
-                }
-                In::Members { host, members }
-            }
             In::Req { from, name, cmd: Cmd::Next { track } } => In::Req { from, name, cmd: Cmd::Next { track: peer_track(track)? } },
             m => m,
         })
@@ -279,14 +284,16 @@ impl In {
 
 impl RoomState {
     fn checked(mut self) -> Option<Self> {
-        if self.queue.len() > MAX_ROOM_QUEUE
-            || self.by.len() > MAX_ROOM_QUEUE
-            || self.owner.len() > MAX_ROOM_QUEUE
-            || (!self.vid.is_empty() && !is_video_id(&self.vid))
-        {
+        if !self.vid.is_empty() && !is_video_id(&self.vid) {
             return None;
         }
         self.queue = self.queue.into_iter().map(peer_track).collect::<Option<_>>()?;
+        if !self.entries.is_empty() {
+            let mut ids = std::collections::HashSet::new();
+            if self.entries.len() != self.queue.len() || !self.entries.iter().flatten().all(|e| !e.id.is_empty() && ids.insert(&e.id)) {
+                return None;
+            }
+        }
         Some(self)
     }
 }
@@ -326,10 +333,6 @@ fn yes() -> bool {
     true
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
 /// Why a connection ended.
 enum End {
     /// Left, or the room ended: nothing to show or retry.
@@ -352,16 +355,14 @@ struct Conn {
 
 impl Conn {
     fn emit(&self, e: Event) {
-        let _ = self.events.try_send(e);
+        let _ = self.events.send(e);
         (self.wake)();
     }
 
     /// When (locally) the server time `ts` was.
     fn local_instant(&self, ts: i64) -> Instant {
-        let server_now = now_ms().saturating_add(self.offset.load(Ordering::Relaxed));
-        let age = server_now.saturating_sub(ts).clamp(0, 60_000);
-        let now = Instant::now();
-        now.checked_sub(Duration::from_millis(age as u64)).unwrap_or(now)
+        let age = ((crate::unix_ms() as i64) + self.offset.load(Ordering::Relaxed) - ts).clamp(0, 60_000);
+        Instant::now() - Duration::from_millis(age as u64)
     }
 
     async fn run(mut self, mut out: mpsc::UnboundedReceiver<Out>) {
@@ -387,23 +388,17 @@ impl Conn {
                 End::Dropped(e) => {
                     log::warn!("jam: connection dropped: {e}");
                     // The room survives a few minutes without anyone in it; rejoin it.
+                    self.create = false;
                     retries += 1;
                     if retries > 6 {
-                        self.emit(Event::Closed("Lost the connection to the jam".into()));
+                        self.emit(Event::Closed(crate::tr!("jam-connection-lost").to_owned()));
                         return;
                     }
                     self.emit(Event::Reconnecting);
-                    let delay = tokio::time::sleep(Duration::from_secs(2 * retries));
-                    tokio::pin!(delay);
-                    loop {
-                        tokio::select! {
-                            _ = &mut delay => break,
-                            msg = out.recv() => {
-                                if matches!(msg, Some(Out::Leave) | None) {
-                                    return;
-                                }
-                            }
-                        }
+                    tokio::time::sleep(Duration::from_secs(2 * retries)).await;
+                    // Leaving while reconnecting.
+                    if matches!(out.try_recv(), Ok(Out::Leave)) || out.is_closed() {
+                        return;
                     }
                 }
             }
@@ -412,18 +407,15 @@ impl Conn {
 
     async fn session(&mut self, out: &mut mpsc::UnboundedReceiver<Out>) -> End {
         let base = std::env::var("YTM_JAM_SERVER").unwrap_or_else(|_| SERVER.to_owned());
-        let name: String = url_encode(&self.name);
-        let url = format!("{}/jam/{}?create={}&name={name}&v=1", base.trim_end_matches('/'), self.code, self.create as u8);
+        let create = if self.create { "1" } else { "0" };
+        let url = url::Url::parse_with_params(&format!("{}/jam/{}", base.trim_end_matches('/'), self.code), [("create", create), ("name", &self.name), ("v", "1")]);
         // Through the proxy setting, like everything else.
         let connect = async {
-            let u = url::Url::parse(&url)?;
+            let u = url?;
             let host = u.host_str().unwrap_or_default().to_owned();
             let port = u.port_or_known_default().unwrap_or(443);
             let tcp = crate::proxy::connect(&host, port).await?;
-            let cfg = WebSocketConfig::default()
-                .max_message_size(Some(MAX_WS_MESSAGE))
-                .max_frame_size(Some(MAX_WS_FRAME));
-            anyhow::Ok(tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(cfg), None).await?)
+            anyhow::Ok(tokio_tungstenite::client_async_tls(u.as_str(), tcp).await?)
         };
         let ws = match tokio::time::timeout(Duration::from_secs(10), connect).await {
             Ok(Ok((ws, _))) => ws,
@@ -435,21 +427,20 @@ impl Conn {
         keepalive.tick().await;
         // Clock sync: a few pings right after joining; the quickest round trip wins.
         let mut sync = tokio::time::interval(Duration::from_millis(200));
-        sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut pings_left = 0u32;
         let mut best_rtt = i64::MAX;
         let mut last_rx = Instant::now();
         loop {
             tokio::select! {
                 msg = out.recv() => match msg {
-                    Some(Out::Text(t)) => match tokio::time::timeout(Duration::from_secs(10), tx.send(Message::text(t))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => return End::Dropped(e.to_string()),
-                        Err(_) => return End::Dropped("write timed out".into()),
-                    },
+                    Some(Out::Text(t)) => {
+                        if let Err(e) = tx.send(Message::text(t)).await {
+                            return End::Dropped(e.to_string());
+                        }
+                    }
                     Some(Out::Leave) | None => {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::text(r#"{"t":"bye"}"#))).await;
-                        let _ = tokio::time::timeout(Duration::from_secs(2), tx.close()).await;
+                        let _ = tx.send(Message::text(r#"{"t":"bye"}"#)).await;
+                        let _ = tx.close().await;
                         return End::Done(None);
                     }
                 },
@@ -458,15 +449,13 @@ impl Conn {
                     if last_rx.elapsed() > Duration::from_secs(60) {
                         return End::Dropped("no reply from the server".into());
                     }
-                    match tokio::time::timeout(Duration::from_secs(10), tx.send(Message::text("ping"))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => return End::Dropped(e.to_string()),
-                        Err(_) => return End::Dropped("write timed out".into()),
+                    if let Err(e) = tx.send(Message::text("ping")).await {
+                        return End::Dropped(e.to_string());
                     }
                 }
                 _ = sync.tick(), if pings_left > 0 => {
                     pings_left -= 1;
-                    let _ = tokio::time::timeout(Duration::from_secs(10), tx.send(Message::text(format!(r#"{{"t":"ping","c":{}}}"#, now_ms())))).await;
+                    let _ = tx.send(Message::text(format!(r#"{{"t":"ping","c":{}}}"#, crate::unix_ms()))).await;
                 }
                 msg = rx.next() => {
                     last_rx = Instant::now();
@@ -491,8 +480,7 @@ impl Conn {
                     match m {
                         In::Welcome { you, host, control, queue, members, state, tick, now } => {
                             // A first guess until the pings answer.
-                            self.offset.store(now.saturating_sub(now_ms()), Ordering::Relaxed);
-                            sync.reset();
+                            self.offset.store(now - (crate::unix_ms() as i64), Ordering::Relaxed);
                             pings_left = 5;
                             self.create = false;
                             self.emit(Event::Welcome { you, host, control, queue, members });
@@ -517,20 +505,25 @@ impl Conn {
                         }
                         In::Req { from, name, cmd } => self.emit(Event::Req { from, name, cmd }),
                         In::Pong { c, s } => {
-                            let rtt = now_ms().saturating_sub(c);
-                            if (0..=30_000).contains(&rtt) && rtt < best_rtt {
+                            let rtt = (crate::unix_ms() as i64) - c;
+                            if rtt >= 0 && rtt < best_rtt {
                                 best_rtt = rtt;
-                                let mid = c.saturating_add(rtt / 2);
-                                self.offset.store(s.saturating_sub(mid), Ordering::Relaxed);
+                                self.offset.store(s - (c + rtt / 2), Ordering::Relaxed);
                             }
                         }
                         In::Error { code, msg } => {
                             let text = match code.as_str() {
-                                "not_found" => "No jam with that code. Check it and try again".to_owned(),
-                                "taken" => "That jam code is taken, try again".to_owned(),
-                                "full" => "That jam is full".to_owned(),
-                                "denied" => msg.clone().unwrap_or_else(|| "Only the host can do that".to_owned()),
-                                "rate" => "Slow down a little".to_owned(),
+                                "not_found" => crate::tr!("jam-not-found").to_owned(),
+                                "taken" => crate::tr!("jam-code-taken").to_owned(),
+                                "full" => crate::tr!("jam-full").to_owned(),
+                                // The relay says why in English: the reasons it gives, in the app's language.
+                                "denied" => match msg.as_deref() {
+                                    Some("Only the host can control playback") => crate::tr!("jam-host-only-playback").to_owned(),
+                                    Some("The host turned off adding songs") => crate::tr!("jam-adding-off").to_owned(),
+                                    Some(m) if !m.eq_ignore_ascii_case("only the host can do that") => m.to_owned(),
+                                    _ => crate::tr!("jam-host-only").to_owned(),
+                                },
+                                "rate" => crate::tr!("jam-slow-down").to_owned(),
                                 _ => msg.unwrap_or(code.clone()),
                             };
                             if matches!(code.as_str(), "denied" | "rate") {
@@ -539,21 +532,12 @@ impl Conn {
                                 return End::Refused(text);
                             }
                         }
-                        In::Ended => return End::Done(Some("The host ended the jam".into())),
+                        In::Ended => return End::Done(Some(crate::tr!("jam-host-ended").to_owned())),
                     }
                 }
             }
         }
     }
-}
-
-fn url_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 #[cfg(test)]

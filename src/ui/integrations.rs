@@ -9,7 +9,6 @@ use crate::backend;
 use super::{App, dev_var, notes, updatable};
 
 impl App {
-    #[allow(dead_code)]
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
         if enabled {
@@ -27,7 +26,7 @@ impl App {
     /// What's playing, as Discord would get it, paused or not.
     pub(super) fn discord_presence(&self) -> Option<crate::discord::Presence> {
         let t = self.playing_track()?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let now = crate::unix_ms() as i64;
         // In real time: a song at 2x is over in half its length.
         let speed = self.audio.status.speed() as f64;
         let start_ms = now - (self.audio.status.position().as_millis() as f64 / speed) as i64;
@@ -99,10 +98,10 @@ impl App {
     /// The window's title, which the taskbar and Alt+Tab show: the current song, or the
     /// app's name with none. Named like a browser's picture in picture while the mini
     /// player is the video: Wayland lets no app put itself above others, but a KDE window
-    /// rule for that title (and the app, YouTube Music) can.
+    /// rule for that title (and the app, ytm-rs) can.
     pub(super) fn sync_title(&mut self, ctx: &egui::Context) {
         let want = if self.mini.active() && super::mini::video_active() {
-            "Picture in picture".to_owned()
+            crate::tr!("player-pip").to_owned()
         } else {
             window_title(self.current().map(|t| (t.title.as_str(), t.artist_line())))
         };
@@ -143,16 +142,11 @@ impl App {
         n.expect(generation);
         let dir = self.backend.data_dir().join("notification-cover");
         let http = self.backend.http();
-        static NOTIFY_COVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         self.backend.spawn(async move {
             let cover = match art {
                 Some(url) => async {
                     let resp = http.get(&url).timeout(Duration::from_secs(5)).send().await?.error_for_status()?;
                     let bytes = read_cover_bounded(resp).await?;
-                    let _guard = NOTIFY_COVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    if !n.is_latest(generation) {
-                        anyhow::bail!("superseded notification");
-                    }
                     // A new name per song: Windows keeps showing an older picture by its path.
                     let _ = std::fs::remove_dir_all(&dir);
                     std::fs::create_dir_all(&dir)?;
@@ -210,32 +204,32 @@ impl App {
     /// half its length or 4 minutes (songs under 30 s don't count). Runs every frame, like
     /// Discord's.
     pub(super) fn sync_scrobbles(&mut self) {
-        let result = self.lastfm_result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let result = self.lastfm_result.lock().unwrap().take();
         if let Some(r) = result {
             match r {
                 Ok(name) => {
-                    self.toast(format!("Scrobbling to Last.fm as {name}"));
+                    self.toast(crate::tr!("settings-lastfm-connected", name = name.as_str()));
                     // Only when nothing was listening already, so this play isn't sent twice.
                     if self.listenbrainz_user.is_none() {
                         self.scrobble = None;
                     }
                     self.lastfm_user = Some(name);
                 }
-                Err(e) => self.toast(format!("Last.fm sign-in failed: {e}")),
+                Err(e) => self.toast(crate::tr!("backend-error", operation = "Last.fm", error = e.to_string())),
             }
         }
-        let result = self.listenbrainz_result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let result = self.listenbrainz_result.lock().unwrap().take();
         if let Some(r) = result {
             match r {
                 Ok(name) => {
-                    self.toast(format!("Sending listens to ListenBrainz as {name}"));
+                    self.toast(crate::tr!("settings-listenbrainz-connected", name = name.as_str()));
                     if self.lastfm_user.is_none() {
                         self.scrobble = None;
                     }
                     self.listenbrainz_user = Some(name);
                     self.listenbrainz_token.clear();
                 }
-                Err(e) => self.toast(format!("Couldn't connect ListenBrainz: {e}")),
+                Err(e) => self.toast(crate::tr!("backend-error", operation = "ListenBrainz", error = e.to_string())),
             }
         }
         let (lastfm, listenbrainz) = (self.lastfm_user.is_some(), self.listenbrainz_user.is_some());
@@ -246,7 +240,7 @@ impl App {
         let Some(t) = self.heard_song().filter(|_| self.playing() && !self.buffering) else { return };
         let pos = self.audio.status.position();
         let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let now = crate::unix_secs() as i64;
         let play = crate::lastfm::Scrobble {
             artist: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(),
             track: t.title.clone(),
@@ -270,22 +264,20 @@ impl App {
         if self.scrobble.is_none_or(|(g, _)| g != self.generation) {
             self.scrobble = Some((self.generation, false));
             if lastfm {
-                let (http, p) = (http.clone(), play.clone());
-                self.backend.spawn(async move { crate::lastfm::now_playing(&http, &p).await });
+                self.backend.spawn(crate::lastfm::now_playing(&http, &play));
             }
             if listenbrainz {
-                self.backend.spawn(async move { crate::listenbrainz::now_playing(&http, &listen).await });
+                self.backend.spawn(crate::listenbrainz::now_playing(&http, &listen));
             }
             return;
         }
         if dur >= Duration::from_secs(30) && pos >= (dur / 2).min(Duration::from_secs(240)) && self.scrobble.is_some_and(|(_, done)| !done) {
             self.scrobble = Some((self.generation, true));
             if lastfm {
-                let http = http.clone();
-                self.backend.spawn(async move { crate::lastfm::scrobble(&http, play).await });
+                self.backend.spawn(crate::lastfm::scrobble(&http, play));
             }
             if listenbrainz {
-                self.backend.spawn(async move { crate::listenbrainz::listen(&http, listen).await });
+                self.backend.spawn(crate::listenbrainz::listen(&http, listen));
             }
         }
     }
@@ -297,7 +289,7 @@ impl App {
         let (busy, result, http, backend) = (self.lastfm_busy.clone(), self.lastfm_result.clone(), self.backend.http(), self.backend.clone());
         self.backend.spawn(async move {
             let r = crate::lastfm::sign_in(&http).await.map_err(|e| format!("{e:#}"));
-            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            *result.lock().unwrap() = Some(r);
             busy.store(false, Ordering::Relaxed);
             backend.wake();
         });
@@ -320,7 +312,7 @@ impl App {
         let (busy, result, http, backend) = (self.listenbrainz_busy.clone(), self.listenbrainz_result.clone(), self.backend.http(), self.backend.clone());
         self.backend.spawn(async move {
             let r = crate::listenbrainz::connect(&http, &token).await.map_err(|e| format!("{e:#}"));
-            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            *result.lock().unwrap() = Some(r);
             busy.store(false, Ordering::Relaxed);
             backend.wake();
         });
@@ -339,7 +331,18 @@ impl App {
         if id == self.app_icon {
             return;
         }
-        self.reload_app_icon(ctx, id);
+        self.app_icon = id;
+        let v = crate::appicon::get(id);
+        crate::appicon::save(self.backend.data_dir(), id);
+        if cfg!(windows) {
+            crate::appicon::set_window_icon(v);
+        } else if let Some(icon) = v.icon_data() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+        }
+        crate::appicon::sync_shortcuts(id, self.backend.data_dir());
+        // `tray_window` makes it again with the new icon.
+        self.tray = None;
+        log::info!("app icon: {id}");
     }
 
     /// Apply (or re-apply after dropping a custom image) the icon for slot `id`.
@@ -366,17 +369,18 @@ impl App {
             self.updater = Some(Updater::new(self.backend.data_dir(), self.update_nightly, move || c.request_repaint()));
         }
         let Some(u) = self.updater.clone() else { return };
-        let due = match self.update_checked {
-            None => now > 8.0,
-            Some(t) => now - t > 6.0 * 3600.0 && !matches!(u.state(), State::Ready { .. }),
+        // After a check GitHub turned down for its rate limit (a manual one too), again when the limit ends.
+        let next = match u.state() {
+            State::RateLimited { until } => now + until.saturating_duration_since(std::time::Instant::now()).as_secs_f64(),
+            _ => self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0),
         };
+        let due = now >= next && !matches!(u.state(), State::Ready { .. });
         let enabled = self.auto_update && updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
         if enabled && due {
             self.update_checked = Some(now);
             u.check();
         } else if enabled && !matches!(u.state(), State::Ready { .. }) {
             // An idle app doesn't repaint on its own: wake up when the next check is due.
-            let next = self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0);
             ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.5) + 0.1));
         }
         match u.state() {
@@ -384,7 +388,7 @@ impl App {
                 self.update_announced = true;
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
             }
-            // The .deb: once per version, not every launch (the sidebar keeps saying so).
+            // A packaged copy (.deb, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
             State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
                 self.update_announced = true;
                 self.update_seen = Some(version.clone());
@@ -420,6 +424,26 @@ impl App {
     pub(super) fn restart(&mut self, ctx: &egui::Context) {
         self.restart_app = true;
         self.quit(ctx);
+    }
+
+    /// Settings › General › Open when you sign in. The system's entry is written again
+    /// for every choice but Off, so it starts this copy; how it opens is read at launch.
+    pub(super) fn set_autostart(&mut self, start: crate::autostart::Start) {
+        use crate::autostart::Start;
+        match crate::autostart::set(start != Start::Off) {
+            Ok(()) => {
+                self.autostart = start;
+                self.autostart_error = None;
+                // The tray is where it opens: × should keep it there too.
+                if start == Start::Tray {
+                    self.close_to_tray = true;
+                }
+            }
+            Err(e) => {
+                log::warn!("open when signing in: {e:#}");
+                self.autostart_error = Some(crate::tr!("settings-autostart-failed", error = format!("{e:#}")));
+            }
+        }
     }
 
     /// Close the app for real, even with "Close to tray" on.
@@ -462,6 +486,16 @@ impl App {
                 self.show_window(ctx);
             }
         }
+        // A launch at sign-in: into the tray once it's there, else minimized.
+        if let Some(start) = self.start_hidden.take() {
+            if start == crate::autostart::Start::Tray && self.tray.is_some() {
+                send_hide(ctx, is_wayland(frame));
+                self.in_tray = true;
+                self.tray_left_focus = false;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         if self.tray.is_none() {
             return;
         }
@@ -470,7 +504,7 @@ impl App {
             self.in_tray = false;
         }
         let hide = |app: &mut Self| {
-            ctx.send_viewport_cmd(hide_command(wayland));
+            send_hide(ctx, wayland);
             app.in_tray = true;
             app.tray_left_focus = false;
         };
@@ -483,14 +517,29 @@ impl App {
         let shown = |app: &Self| !app.in_tray && ctx.input(|i| i.viewport().minimized) != Some(true);
         for cmd in crate::tray::take() {
             match cmd {
-                crate::tray::Cmd::Show => show(self),
+                crate::tray::Cmd::Click if !self.tray_click_plays => show(self),
+                // Playing or pausing waits to see it isn't a double-click, which shows the window.
+                crate::tray::Cmd::Click if self.tray_click.take().is_some() => show(self),
+                crate::tray::Cmd::Click => {
+                    self.tray_click = Some(std::time::Instant::now());
+                    ctx.request_repaint_after(crate::tray::double_click_time());
+                }
                 crate::tray::Cmd::Toggle if shown(self) => hide(self),
                 crate::tray::Cmd::Toggle => show(self),
                 // As the media keys do.
                 crate::tray::Cmd::PlayPause => self.toggle(),
                 crate::tray::Cmd::Next => self.next(),
                 crate::tray::Cmd::Prev => self.prev(),
+                crate::tray::Cmd::Recognize => super::recognize::toggle(self),
                 crate::tray::Cmd::Quit => self.quit(ctx),
+            }
+        }
+        if self.tray_click.is_some_and(|at| at.elapsed() >= crate::tray::double_click_time()) {
+            self.tray_click = None;
+            if self.queue.index.is_some() {
+                self.toggle();
+            } else {
+                show(self);
             }
         }
         let shown = shown(self);
@@ -503,15 +552,6 @@ impl App {
         }
     }
 
-    /// Hide the main window into the system tray.
-    pub(super) fn hide_to_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let wayland = is_wayland(frame);
-        ctx.send_viewport_cmd(hide_command(wayland));
-        self.in_tray = true;
-        self.tray_left_focus = false;
-        ctx.request_repaint();
-    }
-
     /// The window back for the tray's Show or a later launch. Wayland ignores Visible,
     /// un-minimizing and Focus, so there it can only ask for attention (see `tray_window`).
     pub(super) fn bring_back(&mut self, ctx: &egui::Context, wayland: bool) {
@@ -520,6 +560,14 @@ impl App {
         } else {
             self.show_window(ctx);
         }
+    }
+
+    pub(super) fn hide_to_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let wayland = is_wayland(frame);
+        send_hide(ctx, wayland);
+        self.in_tray = true;
+        self.tray_left_focus = false;
+        ctx.request_repaint();
     }
 
     /// Bring the window back (from the tray, or minimized) and to the front.
@@ -532,19 +580,12 @@ impl App {
 
     /// Download the media controls' cover through our own client, into a file.
     pub(super) fn fetch_media_cover(&self, video_id: String, url: String) {
-        static MEDIA_COVER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static MEDIA_COVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let seq = MEDIA_COVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         let (slot, b) = (self.media_cover.clone(), self.backend.clone());
         let dir = self.backend.data_dir().join("media-cover");
         self.backend.spawn(async move {
             let res = async {
-                let resp = b.http().get(&url).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
+                let resp = b.http().get(&url).send().await?.error_for_status()?;
                 let bytes = read_cover_bounded(resp).await?;
-                let _guard = MEDIA_COVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if MEDIA_COVER_SEQ.load(Ordering::Relaxed) != seq {
-                    anyhow::bail!("superseded media cover");
-                }
                 // A new name per song, so Windows doesn't show a cached older cover.
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir)?;
@@ -555,10 +596,8 @@ impl App {
             .await;
             match res {
                 Ok(path) => {
-                    if MEDIA_COVER_SEQ.load(Ordering::Relaxed) == seq {
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((video_id, format!("file://{}", path.display())));
-                        b.wake();
-                    }
+                    *slot.lock().unwrap() = Some((video_id, format!("file://{}", path.display())));
+                    b.wake();
                 }
                 Err(e) => log::debug!("media cover: {e:#}"),
             }
@@ -567,6 +606,7 @@ impl App {
 }
 
 /// Reads a cover image HTTP response bounded to 16 MiB.
+#[allow(dead_code)]
 async fn read_cover_bounded(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
     const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
     if resp.content_length().is_some_and(|n| n > MAX_COVER_BYTES as u64) {
@@ -587,7 +627,7 @@ fn window_title(song: Option<(&str, String)>) -> String {
     match song {
         Some((title, artist)) if !artist.is_empty() => format!("{title} – {artist}"),
         Some((title, _)) if !title.is_empty() => title.to_owned(),
-        _ => "YouTube Music".to_owned(),
+        _ => "YT Music".to_owned(),
     }
 }
 
@@ -597,8 +637,26 @@ pub(super) fn is_wayland(frame: &eframe::Frame) -> bool {
 }
 
 /// `Visible(false)` does nothing on Wayland; minimizing is what's left.
+#[cfg(test)]
 fn hide_command(wayland: bool) -> egui::ViewportCommand {
-    if wayland { egui::ViewportCommand::Minimized(true) } else { egui::ViewportCommand::Visible(false) }
+    if wayland {
+        egui::ViewportCommand::Minimized(true)
+    } else {
+        egui::ViewportCommand::Visible(false)
+    }
+}
+
+fn send_hide(ctx: &egui::Context, wayland: bool) {
+    if wayland {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    } else {
+        // Minimize first so eframe/winit sees `minimized == true` and skips GPU
+        // rendering & SwapBuffers completely (0% background GPU and no driver RAM faults),
+        // then hide from the taskbar into the system tray.
+        #[cfg(windows)]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
 }
 
 /// Wayland doesn't say when a minimized window comes back (from the taskbar, say),
@@ -626,8 +684,8 @@ mod tests {
     fn window_title_is_the_song() {
         assert_eq!(window_title(Some(("Get Lucky", "Daft Punk".to_owned()))), "Get Lucky – Daft Punk");
         assert_eq!(window_title(Some(("Get Lucky", String::new()))), "Get Lucky");
-        assert_eq!(window_title(Some(("", String::new()))), "YouTube Music");
-        assert_eq!(window_title(None), "YouTube Music");
+        assert_eq!(window_title(Some(("", String::new()))), "YT Music");
+        assert_eq!(window_title(None), "YT Music");
     }
 
     #[test]

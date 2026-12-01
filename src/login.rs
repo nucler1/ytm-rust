@@ -4,7 +4,7 @@
 //! WKWebView on macOS, WebKitGTK on Linux), waits until the flow lands on the app's
 //! site, then hands the session cookies (HttpOnly ones included) to the app.
 //!
-//! The window runs in a child process (`youtube_music --login <dir>`): tao and winit crash
+//! The window runs in a child process (`ytm-rs --login <dir>`): tao and winit crash
 //! when both pump windows in one process (STATUS_FATAL_USER_CALLBACK_EXCEPTION), and a
 //! separate process also returns all webview memory to the OS once sign-in ends.
 
@@ -35,8 +35,8 @@ impl Site {
 
     fn title(self) -> &'static str {
         match self {
-            Site::Google => "Sign in to YouTube Music",
-            Site::Spotify => "Sign in to Spotify",
+            Site::Google => crate::tr!("login-youtube"),
+            Site::Spotify => crate::tr!("transfer-sign-in-spotify"),
         }
     }
 
@@ -81,9 +81,7 @@ pub const SPOTIFY_FLAG: &str = "--login-spotify";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
 pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
-    let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
-    let done_thread = done.clone();
-    let res = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("login".into())
         .spawn(move || {
             let res = std::env::current_exe().and_then(|exe| {
@@ -92,39 +90,29 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                 webkit_env(&mut cmd);
                 cmd.arg(site.flag())
                     .arg(&profile_dir)
+                    .arg(crate::i18n::current())
                     .stdin(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .output()
             });
-            let outcome = match res {
+            done(match res {
                 Err(e) => Outcome::Failed(format!("could not start sign-in window: {e}")),
                 Ok(out) => {
                     let text = String::from_utf8_lossy(&out.stdout);
-                    let line = text.lines().rev().find_map(|l| l.strip_prefix("YTM_LOGIN:"));
-                    if let Some(rest) = line {
-                        if let Some(c) = rest.strip_prefix("cookie ") {
-                            Outcome::Cookie(c.to_owned())
-                        } else if let Some(e) = rest.strip_prefix("failed ") {
-                            Outcome::Failed(e.to_owned())
-                        } else if rest == "cancelled" {
-                            Outcome::Cancelled
-                        } else {
-                            Outcome::Failed(format!("sign-in window unexpected protocol line ({rest})"))
-                        }
+                    let line = text.lines().last().unwrap_or_default();
+                    if let Some(c) = line.strip_prefix("cookie ") {
+                        Outcome::Cookie(c.to_owned())
+                    } else if let Some(e) = line.strip_prefix("failed ") {
+                        Outcome::Failed(e.to_owned())
+                    } else if line == "cancelled" {
+                        Outcome::Cancelled
                     } else {
                         Outcome::Failed(format!("sign-in window exited unexpectedly ({})", out.status))
                     }
                 }
-            };
-            if let Some(d) = done_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                d(outcome);
-            }
-        });
-    if let Err(e) = res
-        && let Some(d) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        d(Outcome::Failed(format!("failed to spawn login thread: {e}")));
-    }
+            })
+        })
+        .expect("spawn login thread");
 }
 
 /// For a webview window's process. WebKitGTK's DMA-BUF renderer draws nothing at all
@@ -140,40 +128,25 @@ pub fn webkit_env(cmd: &mut std::process::Command) {
 /// Entry point of the child process: run the window and report on stdout.
 pub fn child_main(site: Site, profile_dir: PathBuf) {
     match run(site, profile_dir) {
-        Ok(Outcome::Cookie(c)) => {
-            let clean = c.replace(['\r', '\n'], " ");
-            println!("YTM_LOGIN:cookie {clean}");
-        }
-        Ok(Outcome::Cancelled) => println!("YTM_LOGIN:cancelled"),
-        Ok(Outcome::Failed(e)) => {
-            let clean = e.replace(['\r', '\n'], " ");
-            println!("YTM_LOGIN:failed {clean}");
-        }
-        Err(e) => {
-            let clean = format!("{e:#}").replace(['\r', '\n'], " ");
-            println!("YTM_LOGIN:failed {clean}");
-        }
+        Ok(Outcome::Cookie(c)) => println!("cookie {c}"),
+        Ok(Outcome::Cancelled) => println!("cancelled"),
+        Ok(Outcome::Failed(e)) => println!("failed {e}"),
+        Err(e) => println!("failed {e:#}"),
     }
 }
 
 /// Put the webview in its window. On Linux it goes in the GTK box tao made for it:
 /// wry's plain `build` only works with an X11 window that already exists, and these
 /// start hidden (and Wayland has no such window at all).
-pub trait BuildIn<'a> {
-    fn build_in(self, window: &'a tao::window::Window) -> wry::Result<wry::WebView>;
-}
-
-impl<'a> BuildIn<'a> for WebViewBuilder<'a> {
-    fn build_in(self, window: &'a tao::window::Window) -> wry::Result<wry::WebView> {
-        #[cfg(target_os = "linux")]
-        {
-            use tao::platform::unix::WindowExtUnix;
-            use wry::WebViewBuilderExtUnix;
-            self.build_gtk(window.default_vbox().expect("tao makes a vbox by default"))
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.build(window)
+pub fn build_in<'a>(builder: WebViewBuilder<'a>, window: &'a tao::window::Window) -> wry::Result<wry::WebView> {
+    #[cfg(target_os = "linux")]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(window.default_vbox().expect("tao makes a vbox by default"))
     }
+    #[cfg(not(target_os = "linux"))]
+    builder.build(window)
 }
 
 /// The cookies the browser would send to `url`.
@@ -259,14 +232,16 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     // only that browser holds (`__Secure-1PSIDRTS`, renewed every 10 minutes), so the
     // copy the app takes stops working after some hours. Without them Google signs in
     // the way it does Firefox and Safari, and the copy lasts.
-    let webview = crate::proxy::webview(builder, matches!(site, Site::Google))
-        .with_url(site.start())
-        .with_on_page_load_handler(move |ev, url| {
-            if matches!(ev, PageLoadEvent::Finished) && url.starts_with(site.home()) {
-                let _ = proxy.send_event(());
-            }
-        })
-        .build_in(&window)?;
+    let webview = build_in(
+        crate::proxy::webview(builder, matches!(site, Site::Google))
+            .with_url(site.start())
+            .with_on_page_load_handler(move |ev, url| {
+                if matches!(ev, PageLoadEvent::Finished) && url.starts_with(site.home()) {
+                    let _ = proxy.send_event(());
+                }
+            }),
+        &window,
+    )?;
 
     let mut outcome = Outcome::Cancelled;
     event_loop.run_return(|event, _, flow| {

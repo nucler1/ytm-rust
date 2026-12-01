@@ -25,17 +25,10 @@ const FALLBACK_SECRET: (u32, &[u8]) = (
     61,
     &[44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102, 43, 69, 49, 120, 118, 80, 64, 78],
 );
-fn retry_after(resp: &reqwest::Response) -> Option<std::time::Duration> {
-    let secs = resp.headers().get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
-    Some(std::time::Duration::from_secs(secs.clamp(1, 60)))
-}
-
 /// The largest playlist page the pathfinder API serves.
 const PAGE: usize = 343;
 /// Liked Songs and the library come in smaller pages.
 const LIBRARY_PAGE: usize = 50;
-const MAX_LIBRARY_ITEMS: usize = 10_000;
-const MAX_PLAYLIST_ITEMS: usize = 50_000;
 const CDN: &str = "https://open.spotifycdn.com/cdn/build/web-player/";
 /// The persisted queries this reads, found in the web player's bundle.
 const OPERATIONS: [&str; 4] = ["fetchPlaylist", "fetchLibraryTracks", "libraryV3", "profileAttributes"];
@@ -65,7 +58,6 @@ impl Track {
 
 pub struct Playlist {
     pub name: String,
-    pub cover_url: Option<String>,
     pub tracks: Vec<Track>,
     /// Removed songs, podcast episodes and other items with no title or artist.
     pub skipped: usize,
@@ -83,38 +75,25 @@ impl Source {
     /// An open.spotify.com playlist link, a `spotify:playlist:` URI, or a bare id.
     pub fn parse(link: &str) -> Result<Self> {
         let link = link.trim();
-        if let Some((_, rest)) = link.split_once("://") {
-            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let host = host.split(':').next().unwrap_or(host);
-            if matches!(host, "open.spotify.com" | "www.open.spotify.com") {
-                let path = path.split(['?', '#']).next().unwrap_or("");
-                let clean_path = path.trim_end_matches('/');
-                if clean_path.ends_with("/collection/tracks") || clean_path == "collection/tracks" {
-                    return Ok(Self::Liked);
-                }
-            }
+        if link.ends_with("/collection/tracks") {
+            return Ok(Self::Liked);
         }
         let id = if let Some(rest) = link.strip_prefix("spotify:playlist:") {
             rest
         } else if let Some((_, rest)) = link.split_once("://") {
             let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let host = host.split(':').next().unwrap_or(host);
-            ensure!(matches!(host, "open.spotify.com" | "www.open.spotify.com"), "That isn't an open.spotify.com link");
+            ensure!(matches!(host, "open.spotify.com" | "www.open.spotify.com"), crate::tr!("transfer-error-not-spotify-link"));
             let path = path.split(['?', '#']).next().unwrap_or("");
             let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("intl-")).collect();
             match parts[..] {
                 ["playlist", id] => id,
-                _ => bail!("That isn't a playlist link"),
+                _ => bail!(crate::tr!("transfer-error-not-playlist-link")),
             }
         } else {
             link
         };
-        ensure!(Self::is_valid_id(id), "That isn't a Spotify playlist link");
+        ensure!(id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()), crate::tr!("transfer-error-not-spotify-playlist"));
         Ok(Self::Playlist(id.to_owned()))
-    }
-
-    pub fn is_valid_id(id: &str) -> bool {
-        id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
     }
 
     /// The key saved progress is filed under.
@@ -162,8 +141,8 @@ impl Client {
     pub async fn connect(sp_dc: Option<&str>, data_dir: &Path) -> Result<Self> {
         let http = crate::proxy::apply(reqwest::Client::builder())
             .user_agent(UA)
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(20))
             .build()?;
 
         let resp = http.get("https://open.spotify.com").send().await?.error_for_status()?;
@@ -186,23 +165,9 @@ impl Client {
             .to_owned();
 
         // The access token, client token and query hashes don't depend on each other.
-        let (token_res, hashes_res) = tokio::join!(access_token(&http, sp_dc, &device_id), query_hashes(&http, &bundle, data_dir));
-        let token = token_res?;
-        let hashes = match hashes_res {
-            Ok(h) => h,
-            Err(e) => {
-                log::warn!("spotify query hashes unavailable ({e:#}); falling back to Web API");
-                Hashes::default()
-            }
-        };
+        let (token, hashes) = tokio::try_join!(access_token(&http, sp_dc, &device_id), query_hashes(&http, &bundle, data_dir))?;
         let (access_token, client_id) = token;
-        let client_token = match client_token(&http, &client_version, &client_id, &device_id).await {
-            Ok(t) => t,
-            Err(e) => {
-                log::warn!("spotify clienttoken unavailable ({e:#}); falling back to Web API");
-                String::new()
-            }
-        };
+        let client_token = client_token(&http, &client_version, &client_id, &device_id).await?;
         Ok(Self { http, access_token, client_token, client_version, hashes })
     }
 
@@ -215,35 +180,21 @@ impl Client {
         let extensions = json!({"persistedQuery": {"version": 1, "sha256Hash": self.hash(operation)?}});
         let mut tries = 0;
         loop {
-            let mut req = self
+            let resp = self
                 .http
                 .post("https://api-partner.spotify.com/pathfinder/v1/query")
                 .query(&[("operationName", operation), ("variables", &variables.to_string()), ("extensions", &extensions.to_string())])
                 .bearer_auth(&self.access_token)
+                .header("Client-Token", &self.client_token)
                 .header("Spotify-App-Version", &self.client_version)
                 .header("Accept-Language", "en")
-                .header("Content-Length", "0");
-            if !self.client_token.is_empty() {
-                req = req.header("Client-Token", &self.client_token);
-            }
-            let resp = req.send().await;
+                .header("Content-Length", "0")
+                .send()
+                .await;
             tries += 1;
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    if tries < 3 && (status.is_server_error() || status.as_u16() == 429) {
-                        let wait = if status.as_u16() == 429 {
-                            retry_after(&r).unwrap_or_else(|| std::time::Duration::from_millis(500 * tries))
-                        } else {
-                            std::time::Duration::from_millis(500 * tries)
-                        };
-                        tokio::time::sleep(wait).await;
-                        continue;
-                    }
-                    let r = r.error_for_status().with_context(|| format!("Spotify's {operation} query failed"))?;
-                    return Ok(r.json().await?);
-                }
-                Err(_) if tries < 3 => {
+            match resp.and_then(|r| r.error_for_status()) {
+                Ok(r) => return Ok(r.json().await?),
+                Err(e) if tries < 3 && e.status().is_none_or(|s| s.is_server_error() || s.as_u16() == 429) => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
                 }
                 Err(e) => return Err(e).with_context(|| format!("Spotify's {operation} query failed")),
@@ -253,17 +204,8 @@ impl Client {
 
     /// The signed-in user's name and their playlists, Liked Songs first.
     pub async fn account(&self) -> Result<Account> {
-        let (profile, library) = if self.client_token.is_empty() {
-            (Err(anyhow!("no client token")), Err(anyhow!("no client token")))
-        } else {
-            tokio::join!(self.query("profileAttributes", json!({})), self.library())
-        };
-        let mut name = profile.ok().and_then(|p| p["data"]["me"]["profile"]["name"].as_str().map(str::to_owned)).unwrap_or_default();
-        if name.is_empty()
-            && let Ok(me) = self.web_api_get("https://api.spotify.com/v1/me").await
-        {
-            name = me["display_name"].as_str().unwrap_or_default().to_owned();
-        }
+        let (profile, library) = tokio::join!(self.query("profileAttributes", json!({})), self.library());
+        let name = profile.ok().and_then(|p| p["data"]["me"]["profile"]["name"].as_str().map(str::to_owned)).unwrap_or_default();
         // The Web API lists the same playlists if the library query ever changes shape.
         let mut library = match library {
             Ok(l) if !l.is_empty() => l,
@@ -281,162 +223,24 @@ impl Client {
             }
         };
         if !library.iter().any(|e| e.source == Source::Liked) {
-            let mut count = if self.client_token.is_empty() {
-                None
-            } else {
-                self.query("fetchLibraryTracks", json!({"offset": 0, "limit": 1}))
-                    .await
-                    .ok()
-                    .and_then(|b| b["data"]["me"]["library"]["tracks"]["totalCount"].as_u64())
-                    .map(|c| c as usize)
-            };
-            if count.is_none()
-                && let Ok(b) = self.web_api_get("https://api.spotify.com/v1/me/tracks?limit=1").await
-            {
-                count = b["total"].as_u64().map(|c| c as usize);
-            }
-            library.insert(0, Entry { source: Source::Liked, name: "Liked Songs".to_owned(), owner: String::new(), count, art: None });
+            let count = self
+                .query("fetchLibraryTracks", json!({"offset": 0, "limit": 1}))
+                .await
+                .ok()
+                .and_then(|b| b["data"]["me"]["library"]["tracks"]["totalCount"].as_u64())
+                .map(|c| c as usize);
+            library.insert(0, Entry { source: Source::Liked, name: crate::tr!("transfer-liked-songs").to_owned(), owner: String::new(), count, art: None });
         }
         Ok(Account { name, library })
     }
 
-    async fn web_api_get(&self, url: &str) -> Result<Value> {
-        ensure!(url.starts_with("https://api.spotify.com/"), "unexpected Spotify Web API URL");
-        let mut tries = 0u64;
-        loop {
-            let resp = self.http.get(url).bearer_auth(&self.access_token).send().await;
-            tries += 1;
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    if tries < 3 && (status.is_server_error() || status.as_u16() == 429) {
-                        let wait = if status.as_u16() == 429 {
-                            retry_after(&r).unwrap_or_else(|| std::time::Duration::from_millis(500 * tries))
-                        } else {
-                            std::time::Duration::from_millis(500 * tries)
-                        };
-                        tokio::time::sleep(wait).await;
-                        continue;
-                    }
-                    return Ok(r.error_for_status()?.json().await?);
-                }
-                Err(_) if tries < 3 => {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    async fn web_api_playlist_info(&self, id: &str) -> Result<Entry> {
-        let p = self.web_api_get(&format!("https://api.spotify.com/v1/playlists/{id}?fields=name,owner.display_name,images,tracks.total")).await?;
-        Ok(Entry {
-            source: Source::Playlist(id.to_owned()),
-            name: p["name"].as_str().unwrap_or_default().trim().to_owned(),
-            owner: p["owner"]["display_name"].as_str().unwrap_or_default().to_owned(),
-            count: p["tracks"]["total"].as_u64().map(|c| c as usize),
-            art: p["images"].as_array().and_then(|i| i.last()).and_then(|i| i["url"].as_str()).map(str::to_owned),
-        })
-    }
-
-    async fn web_api_liked(&self, on_progress: impl Fn(usize, usize)) -> Result<Playlist> {
-        let mut tracks = Vec::new();
-        let mut skipped = 0usize;
-        let mut url = Some("https://api.spotify.com/v1/me/tracks?limit=50".to_owned());
-        let mut total = 0usize;
-        while let Some(u) = url.take() {
-            let page = self.web_api_get(&u).await?;
-            if total == 0 {
-                total = (page["total"].as_u64().unwrap_or(0) as usize).min(MAX_PLAYLIST_ITEMS);
-            }
-            for item in page["items"].as_array().into_iter().flatten() {
-                if let Some(t) = web_api_track(&item["track"]) {
-                    tracks.push(t);
-                } else {
-                    skipped += 1;
-                }
-            }
-            on_progress(tracks.len() + skipped, total.max(tracks.len() + skipped));
-            if tracks.len() + skipped >= MAX_PLAYLIST_ITEMS {
-                break;
-            }
-            url = page["next"].as_str().map(str::to_owned);
-        }
-        Ok(Playlist { name: "Liked Songs".to_owned(), cover_url: None, tracks, skipped })
-    }
-
-    async fn web_api_playlist(&self, id: &str, on_progress: impl Fn(usize, usize)) -> Result<Playlist> {
-        let meta = self.web_api_get(&format!("https://api.spotify.com/v1/playlists/{id}?fields=name,images,tracks(total)")).await?;
-        let name = meta["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("Spotify returned no playlist name")?.to_owned();
-        let cover_url = meta["images"].as_array().and_then(|i| i.first()).and_then(|i| i["url"].as_str()).map(str::to_owned);
-        let mut total = (meta["tracks"]["total"].as_u64().unwrap_or(0) as usize).min(MAX_PLAYLIST_ITEMS);
-        let mut tracks = Vec::new();
-        let mut skipped = 0usize;
-        let mut url = Some(format!("https://api.spotify.com/v1/playlists/{id}/tracks?limit=100"));
-        while let Some(u) = url.take() {
-            let page = self.web_api_get(&u).await?;
-            if total == 0 {
-                total = (page["total"].as_u64().unwrap_or(0) as usize).min(MAX_PLAYLIST_ITEMS);
-            }
-            for item in page["items"].as_array().into_iter().flatten() {
-                if let Some(t) = web_api_track(&item["track"]) {
-                    tracks.push(t);
-                } else {
-                    skipped += 1;
-                }
-            }
-            on_progress(tracks.len() + skipped, total.max(tracks.len() + skipped));
-            if tracks.len() + skipped >= MAX_PLAYLIST_ITEMS {
-                break;
-            }
-            url = page["next"].as_str().map(str::to_owned);
-        }
-        Ok(Playlist { name, cover_url, tracks, skipped })
-    }
-
     async fn web_api_playlists(&self) -> Result<Vec<Entry>> {
-        const MAX_PAGES: usize = 200;
         let mut out = Vec::new();
         let mut url = Some("https://api.spotify.com/v1/me/playlists?limit=50".to_owned());
-        let mut pages = 0;
         while let Some(u) = url.take() {
-            ensure!(u.starts_with("https://api.spotify.com/"), "unexpected Spotify pagination URL");
-            if pages >= MAX_PAGES {
-                log::warn!("spotify /me/playlists: reached {MAX_PAGES} page limit");
-                break;
-            }
-            pages += 1;
-            let page: Value = {
-                let mut tries = 0u64;
-                loop {
-                    let resp = self.http.get(&u).bearer_auth(&self.access_token).send().await;
-                    tries += 1;
-                    match resp {
-                        Ok(r) => {
-                            let status = r.status();
-                            if tries < 3 && (status.is_server_error() || status.as_u16() == 429) {
-                                let wait = if status.as_u16() == 429 {
-                                    retry_after(&r).unwrap_or_else(|| std::time::Duration::from_millis(500 * tries))
-                                } else {
-                                    std::time::Duration::from_millis(500 * tries)
-                                };
-                                tokio::time::sleep(wait).await;
-                                continue;
-                            }
-                            break r.error_for_status()?.json().await?;
-                        }
-                        Err(_) if tries < 3 => {
-                            tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-            };
+            let page: Value = self.http.get(&u).bearer_auth(&self.access_token).send().await?.error_for_status()?.json().await?;
             for p in page["items"].as_array().into_iter().flatten() {
                 let (Some(id), Some(name)) = (p["id"].as_str(), p["name"].as_str()) else { continue };
-                if !Source::is_valid_id(id) {
-                    continue;
-                }
                 out.push(Entry {
                     source: Source::Playlist(id.to_owned()),
                     name: name.trim().to_owned(),
@@ -459,11 +263,11 @@ impl Client {
             });
             let body = self.query("libraryV3", variables).await?;
             let lib = body["data"]["me"]["libraryV3"].clone();
-            ensure!(lib.is_object(), "Spotify didn't return your library; sign in to Spotify again");
+            ensure!(lib.is_object(), crate::tr!("transfer-error-library-sign-in"));
             Ok::<_, anyhow::Error>(lib)
         };
         let first = page(0).await?;
-        let total = (first["totalCount"].as_u64().unwrap_or(0) as usize).min(MAX_LIBRARY_ITEMS);
+        let total = first["totalCount"].as_u64().unwrap_or(0) as usize;
         let mut items: Vec<Value> = first["items"].as_array().cloned().unwrap_or_default();
         let rest: Vec<Value> = stream::iter((LIBRARY_PAGE..total).step_by(LIBRARY_PAGE)).map(page).buffered(4).try_collect().await?;
         for mut p in rest {
@@ -479,23 +283,14 @@ impl Client {
         let body = self.query("fetchPlaylist", variables).await?;
         let playlist = &body["data"]["playlistV2"];
         if playlist.is_null() || playlist["__typename"] == "NotFound" {
-            bail!("Spotify couldn't find that playlist. If it's private, sign in to Spotify first");
+            bail!(crate::tr!("transfer-error-playlist-not-found"));
         }
         Ok(playlist.clone())
     }
 
     /// A playlist's name, owner, size and cover, from its first page.
     pub async fn playlist_info(&self, id: &str) -> Result<Entry> {
-        if self.client_token.is_empty() {
-            return self.web_api_playlist_info(id).await;
-        }
-        let p = match self.page(id, 0, 1).await {
-            Ok(p) => p,
-            Err(e) => {
-                log::warn!("spotify fetchPlaylist info failed ({e:#}); trying Web API");
-                return self.web_api_playlist_info(id).await;
-            }
-        };
+        let p = self.page(id, 0, 1).await?;
         let art = p["images"]["items"].as_array().and_then(|i| i.first()).and_then(|i| art(&i["sources"]));
         Ok(Entry {
             source: Source::Playlist(id.to_owned()),
@@ -508,24 +303,15 @@ impl Client {
 
     /// The signed-in user's Liked Songs: the first page for the total, then the rest at once.
     pub async fn liked(&self, on_progress: impl Fn(usize, usize)) -> Result<Playlist> {
-        if self.client_token.is_empty() {
-            return self.web_api_liked(on_progress).await;
-        }
         let page = |offset: usize| async move {
             let body = self.query("fetchLibraryTracks", json!({"offset": offset, "limit": LIBRARY_PAGE})).await?;
             let tracks = &body["data"]["me"]["library"]["tracks"];
-            ensure!(tracks.is_object(), "Spotify didn't return Liked Songs; sign in to Spotify again");
+            ensure!(tracks.is_object(), crate::tr!("transfer-error-liked-sign-in"));
             Ok::<_, anyhow::Error>((offset, tracks.clone()))
         };
-        let (_, first) = match page(0).await {
-            Ok(p) => p,
-            Err(e) => {
-                log::warn!("spotify fetchLibraryTracks failed ({e:#}); trying Web API");
-                return self.web_api_liked(on_progress).await;
-            }
-        };
+        let (_, first) = page(0).await?;
         let mut items: Vec<Value> = first["items"].as_array().cloned().unwrap_or_default();
-        let total = (first["totalCount"].as_u64().unwrap_or(0) as usize).max(items.len()).min(MAX_PLAYLIST_ITEMS);
+        let total = (first["totalCount"].as_u64().unwrap_or(0) as usize).max(items.len());
         let done = std::sync::atomic::AtomicUsize::new(items.len());
         on_progress(items.len(), total);
 
@@ -544,29 +330,21 @@ impl Client {
                 items.extend(page);
             }
         }
-        to_playlist("Liked Songs".to_owned(), None, &items)
+        to_playlist(crate::tr!("transfer-liked-songs").to_owned(), &items)
     }
 
     /// The whole playlist: one page for the name and total, then every other page at once.
     pub async fn playlist(&self, id: &str, on_progress: impl Fn(usize, usize)) -> Result<Playlist> {
-        if self.client_token.is_empty() {
-            return self.web_api_playlist(id, on_progress).await;
-        }
-        let first = match self.page(id, 0, PAGE).await {
-            Ok(f) => f,
-            Err(e) => {
-                log::warn!("spotify fetchPlaylist failed ({e:#}); trying Web API");
-                return self.web_api_playlist(id, on_progress).await;
-            }
-        };
+        let first = self.page(id, 0, PAGE).await?;
         let name = first["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("Spotify returned no playlist name")?.to_owned();
-        let cover_url = first["images"]["items"].as_array().and_then(|i| i.first()).and_then(|i| cover_art(&i["sources"]));
+        let total = first["content"]["totalCount"].as_u64().unwrap_or(0) as usize;
         let mut items: Vec<Value> = first["content"]["items"].as_array().cloned().unwrap_or_default();
-        let total = (first["content"]["totalCount"].as_u64().unwrap_or(0) as usize).max(items.len()).min(MAX_PLAYLIST_ITEMS);
+        let total = total.max(items.len());
         let done = std::sync::atomic::AtomicUsize::new(items.len());
         on_progress(items.len(), total);
 
-        let mut pages: Vec<(usize, Vec<Value>)> = stream::iter((PAGE..total).step_by(PAGE))
+        let offsets: Vec<usize> = (PAGE..total).step_by(PAGE).collect();
+        let mut pages: Vec<(usize, Vec<Value>)> = stream::iter(offsets)
             .map(|offset| async move {
                 let page = self.page(id, offset, PAGE).await?;
                 Ok::<_, anyhow::Error>((offset, page["content"]["items"].as_array().cloned().unwrap_or_default()))
@@ -577,7 +355,7 @@ impl Client {
             .await?;
         pages.sort_by_key(|(offset, _)| *offset);
         items.extend(pages.into_iter().flat_map(|(_, page)| page));
-        to_playlist(name, cover_url, &items)
+        to_playlist(name, &items)
     }
 }
 
@@ -586,17 +364,13 @@ fn library_entry(item: &Value) -> Option<Entry> {
     match data["__typename"].as_str()? {
         "PseudoPlaylist" if data["uri"].as_str().is_some_and(|u| u.ends_with(":collection")) || data["name"] == "Liked Songs" => Some(Entry {
             source: Source::Liked,
-            name: "Liked Songs".to_owned(),
+            name: crate::tr!("transfer-liked-songs").to_owned(),
             owner: String::new(),
             count: data["count"].as_u64().map(|c| c as usize),
             art: None,
         }),
         "Playlist" => {
-            let id = data["uri"].as_str()?.strip_prefix("spotify:playlist:")?;
-            if !Source::is_valid_id(id) {
-                return None;
-            }
-            let id = id.to_owned();
+            let id = data["uri"].as_str()?.strip_prefix("spotify:playlist:")?.to_owned();
             let name = data["name"].as_str()?.trim().to_owned();
             let owner = data["ownerV2"]["data"]["name"].as_str().unwrap_or_default().to_owned();
             let art = data["images"]["items"].as_array().and_then(|i| i.first()).and_then(|i| art(&i["sources"]));
@@ -618,17 +392,7 @@ fn art(sources: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The highest-resolution playlist cover image (for saving as the imported playlist's custom cover).
-fn cover_art(sources: &Value) -> Option<String> {
-    let list = sources.as_array()?;
-    list.iter()
-        .max_by_key(|s| s["width"].as_u64().unwrap_or(0))
-        .or_else(|| list.first())
-        .and_then(|s| s["url"].as_str())
-        .map(str::to_owned)
-}
-
-fn to_playlist(name: String, cover_url: Option<String>, items: &[Value]) -> Result<Playlist> {
+fn to_playlist(name: String, items: &[Value]) -> Result<Playlist> {
     let mut tracks = Vec::with_capacity(items.len());
     let mut skipped = 0;
     for item in items {
@@ -637,8 +401,8 @@ fn to_playlist(name: String, cover_url: Option<String>, items: &[Value]) -> Resu
             None => skipped += 1,
         }
     }
-    ensure!(!tracks.is_empty(), "That Spotify playlist has no songs");
-    Ok(Playlist { name, cover_url, tracks, skipped })
+    ensure!(!tracks.is_empty(), crate::tr!("transfer-error-no-songs"));
+    Ok(Playlist { name, tracks, skipped })
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
@@ -704,7 +468,7 @@ pub struct SignedOut;
 
 impl std::fmt::Display for SignedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Your Spotify sign-in has expired. Sign in to Spotify again")
+        f.write_str(crate::tr!("transfer-error-expired"))
     }
 }
 
@@ -713,8 +477,8 @@ impl std::error::Error for SignedOut {}
 /// The newest web-player TOTP secret, falling back to a known one.
 async fn totp_secret(http: &reqwest::Client) -> (u32, Vec<u8>) {
     let fetched = async {
-        let raw = read_text_limited(http.get(SECRETS_URL).timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?, 1024 * 1024).await?;
-        let secrets: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+        let secrets: serde_json::Map<String, Value> =
+            http.get(SECRETS_URL).timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
         let (version, list) = secrets
             .iter()
             .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_array()?)))
@@ -738,74 +502,24 @@ fn totp(secret: &[u8], unix: u64) -> String {
     format!("{:06}", code % 1_000_000)
 }
 
-fn web_api_track(t: &Value) -> Option<Track> {
-    if t.is_null() || t["type"].as_str().is_some_and(|ty| ty != "track") {
-        return None;
-    }
-    let name = t["name"].as_str()?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let artists: Vec<String> = t["artists"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned))
-        .collect();
-    if artists.is_empty() {
-        return None;
-    }
-    let local = t["is_local"].as_bool().unwrap_or(false);
-    let art = t["album"]["images"]
-        .as_array()
-        .and_then(|imgs| imgs.last())
-        .and_then(|i| i["url"].as_str())
-        .map(str::to_owned);
-    let duration = t["duration_ms"].as_u64().map(|ms| (ms / 1000) as u32).filter(|&d| d > 0);
-    Some(Track { name: name.to_owned(), artists, local, art, duration })
-}
-
 async fn client_token(http: &reqwest::Client, client_version: &str, client_id: &str, device_id: &str) -> Result<String> {
     let body = json!({"client_data": {
         "client_version": client_version,
         "client_id": client_id,
         "js_sdk_data": {"device_brand": "unknown", "device_model": "unknown", "os": "windows", "os_version": "NT 10.0", "device_id": device_id, "device_type": "computer"},
     }});
-    let mut last_err = None;
-    for attempt in 0..3u64 {
-        let h1;
-        let client = if attempt == 2 {
-            h1 = crate::proxy::apply(reqwest::Client::builder())
-                .user_agent(UA)
-                .http1_only()
-                .connect_timeout(std::time::Duration::from_secs(12))
-                .timeout(std::time::Duration::from_secs(20))
-                .build()?;
-            &h1
-        } else {
-            http
-        };
-        let sent = client
-            .post("https://clienttoken.spotify.com/v1/clienttoken")
-            .header("Accept", "application/json")
-            .header("Origin", "https://open.spotify.com")
-            .header("Referer", "https://open.spotify.com/")
-            .json(&body)
-            .send()
-            .await;
-        match sent {
-            Ok(r) => {
-                let resp: Value = r.error_for_status().context("Spotify refused a client token")?.json().await?;
-                ensure!(resp["response_type"] == "RESPONSE_GRANTED_TOKEN_RESPONSE", "Spotify refused a client token: {}", resp["response_type"]);
-                return Ok(resp["granted_token"]["token"].as_str().context("no client token")?.to_owned());
-            }
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt + 1))).await;
-            }
-        }
-    }
-    Err(last_err.map_or_else(|| anyhow!("clienttoken request failed"), Into::into))
+    let resp: Value = http
+        .post("https://clienttoken.spotify.com/v1/clienttoken")
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()
+        .context("Spotify refused a client token")?
+        .json()
+        .await?;
+    ensure!(resp["response_type"] == "RESPONSE_GRANTED_TOKEN_RESPONSE", "Spotify refused a client token: {}", resp["response_type"]);
+    Ok(resp["granted_token"]["token"].as_str().context("no client token")?.to_owned())
 }
 
 /// The persisted-query hashes, from the cache when the bundle hasn't changed. They live in
@@ -814,18 +528,11 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     let cache = data_dir.join(HASH_CACHE);
     if let Some(h) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Hashes>(&b).ok())
         && h.bundle == bundle
-        && OPERATIONS.iter().all(|op| h.ops.contains_key(*op))
+        && h.ops.contains_key("fetchPlaylist")
     {
         return Ok(h);
     }
-    let parsed_bundle = url::Url::parse(bundle)?;
-    ensure!(
-        parsed_bundle.scheme() == "https" && parsed_bundle.host_str().is_some_and(|h| h == "open.spotifycdn.com" || h.ends_with(".spotifycdn.com")),
-        "unexpected Spotify bundle host"
-    );
-    const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_CHUNKS: usize = 64;
-    let js = read_text_limited(http.get(bundle).send().await?.error_for_status()?, MAX_BUNDLE_BYTES).await?;
+    let js = http.get(bundle).send().await?.error_for_status()?.text().await?;
     let mut ops = std::collections::BTreeMap::new();
     let scan = |ops: &mut std::collections::BTreeMap<String, String>, text: &str| {
         for op in OPERATIONS {
@@ -838,12 +545,7 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     };
     scan(&mut ops, &js);
     if ops.len() < OPERATIONS.len() {
-        let mut chunks = stream::iter(chunk_urls(&js).into_iter().take(MAX_CHUNKS))
-            .map(|url| async move {
-                let resp = http.get(url).send().await.ok()?.error_for_status().ok()?;
-                read_text_limited(resp, MAX_BUNDLE_BYTES).await.ok()
-            })
-            .buffer_unordered(8);
+        let mut chunks = stream::iter(chunk_urls(&js)).map(|url| async move { http.get(url).send().await.ok()?.text().await.ok() }).buffer_unordered(8);
         while let Some(chunk) = chunks.next().await {
             if let Some(chunk) = chunk {
                 scan(&mut ops, &chunk);
@@ -855,30 +557,8 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     }
     ensure!(ops.contains_key("fetchPlaylist"), "couldn't find Spotify's fetchPlaylist query");
     let hashes = Hashes { bundle: bundle.to_owned(), ops };
-    if let Ok(json) = serde_json::to_vec(&hashes) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let tmp = cache.with_extension(format!("json.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &cache)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::write(&cache, &json);
-        }
-    }
+    let _ = std::fs::write(&cache, serde_json::to_vec(&hashes).unwrap_or_default());
     Ok(hashes)
-}
-
-async fn read_text_limited(mut resp: reqwest::Response, max: usize) -> Result<String> {
-    if resp.content_length().is_some_and(|n| n > max as u64) {
-        bail!("Spotify script exceeded size limit");
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max {
-            bail!("Spotify script exceeded size limit");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8(buf)?)
 }
 
 fn find_hash(js: &str, operation: &str) -> Option<String> {
@@ -912,12 +592,7 @@ fn parse_id_map(s: &str) -> Option<Vec<(&str, &str)>> {
     for entry in body.split(',') {
         let (id, value) = entry.split_once(':')?;
         let value = value.strip_prefix('"')?.strip_suffix('"')?;
-        if id.is_empty()
-            || !id.bytes().all(|b| b.is_ascii_digit())
-            || value.is_empty()
-            || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            || value.contains("..")
-        {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || value.is_empty() || value.contains('"') {
             return None;
         }
         out.push((id, value));
@@ -967,7 +642,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn spotify_live() {
-        let dir = std::env::temp_dir().join("youtube-music-spotify-test");
+        let dir = std::env::temp_dir().join("ytm-rs-spotify-test");
         std::fs::create_dir_all(&dir).unwrap();
         let c = Client::connect(None, &dir).await.unwrap();
         let p = c.playlist("37i9dQZF1DXcBWIGoYBM5M", |_, _| {}).await.unwrap();
@@ -984,7 +659,7 @@ mod library_live {
     #[tokio::test]
     #[ignore]
     async fn library_live() {
-        let dir = directories::ProjectDirs::from("", "", "YouTube Music").unwrap().data_dir().to_path_buf();
+        let dir = directories::ProjectDirs::from("", "", "ytm-rs").unwrap().data_dir().to_path_buf();
         let cookie = String::from_utf8(crate::vault::get("spotify sp_dc", &dir).expect("signed in")).unwrap();
         let c = super::Client::connect(Some(&cookie), &dir).await.unwrap();
         let body = c

@@ -46,13 +46,18 @@ pub static ALL: &[Variant] = &[
 ];
 
 /// Where the website serves the icons' badges (`site/badge`).
-const BADGE_BASE: &str = "local://badge/";
+const BADGE_BASE: &str = "https://grapedjuice.github.io/ytm-rs/badge/";
 
 pub fn get(id: &str) -> &'static Variant {
     ALL.iter().find(|v| v.id == id).unwrap_or(&ALL[0])
 }
 
 impl Variant {
+    #[allow(dead_code)]
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
     pub fn badge_url(&self) -> String {
         format!("{BADGE_BASE}{}.png", self.id)
     }
@@ -74,6 +79,7 @@ impl Variant {
     }
 
     /// Zero-copy `egui::load::Bytes` for `size` px (avoids per-frame PNG clones in Settings).
+    #[allow(dead_code)]
     pub fn png_egui_bytes(&self, size: u32) -> (egui::load::Bytes, usize) {
         if let Some(arc) = custom_png_arc(self.id) {
             let len = arc.len();
@@ -777,6 +783,7 @@ mod desktop {
 
 // ------------------------------------------------------------ custom icon slots & names
 
+#[allow(dead_code)]
 struct CustomIconRegistry {
     names: std::collections::HashMap<String, String>,
     pngs: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
@@ -819,16 +826,19 @@ pub fn has_custom_icon(id: &str) -> bool {
 }
 
 /// Whether slot `id` currently has a user-edited custom name.
+#[allow(dead_code)]
 pub fn has_custom_name(id: &str) -> bool {
     CUSTOM_ICONS.get().is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).names.contains_key(id))
 }
 
 /// Monotonic version counter for cache-busting egui textures when a slot's custom icon changes.
+#[allow(dead_code)]
 pub fn custom_version(id: &str) -> u64 {
     CUSTOM_ICONS.get().map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).versions.get(id).copied().unwrap_or(0))
 }
 
 /// Display name for slot `v` (user-renamed name if set, otherwise built-in name).
+#[allow(dead_code)]
 pub fn display_name(v: &Variant) -> String {
     if let Some(m) = CUSTOM_ICONS.get()
         && let Some(n) = m.lock().unwrap_or_else(|e| e.into_inner()).names.get(v.id)
@@ -840,11 +850,13 @@ pub fn display_name(v: &Variant) -> String {
 }
 
 /// Whether slot `id` is one of the 5 extra custom slots (`custom1`..`custom5`).
+#[allow(dead_code)]
 pub fn is_custom_slot(id: &str) -> bool {
     id.starts_with("custom")
 }
 
 /// Save or clear (`name` empty) a custom display name for slot `id`.
+#[allow(dead_code)]
 pub fn set_custom_name(data_dir: &Path, id: &str, raw_name: &str) {
     init_custom(data_dir);
     let Some(m) = CUSTOM_ICONS.get() else { return };
@@ -868,6 +880,7 @@ pub fn set_custom_name(data_dir: &Path, id: &str, raw_name: &str) {
 }
 
 /// Build a valid Windows `.ico` containing PNG-encoded frames at 16, 32, 48, and 256 px.
+#[allow(dead_code)]
 fn encode_multi_ico(square: &image::DynamicImage) -> anyhow::Result<Vec<u8>> {
     let sizes: [u32; 4] = [16, 32, 48, 256];
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
@@ -907,6 +920,7 @@ fn encode_multi_ico(square: &image::DynamicImage) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Import a user image (PNG, JPG, WebP, or PNG-embedded ICO) as the custom icon for slot `id`.
+#[allow(dead_code)]
 pub fn set_custom_icon(data_dir: &Path, id: &str, src_path: &Path) -> anyhow::Result<()> {
     init_custom(data_dir);
     let raw = std::fs::read(src_path)?;
@@ -964,6 +978,7 @@ pub fn set_custom_icon(data_dir: &Path, id: &str, src_path: &Path) -> anyhow::Re
 }
 
 /// Remove the custom icon image from slot `id`, reverting to its default icon.
+#[allow(dead_code)]
 pub fn clear_custom_icon(data_dir: &Path, id: &str) {
     init_custom(data_dir);
     let dir = data_dir.join("custom_icons");

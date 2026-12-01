@@ -10,85 +10,21 @@
 
 use serde_json::{Value, json};
 
+use crate::locale::ENGLISH;
+
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+pub const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
-pub struct Stream {
-    pub url: String,
-    pub size: u64,
-    pub duration_ms: u64,
-    /// dB above YouTube's -14 LUFS loudness target (positive = louder).
-    pub loudness_db: Option<f32>,
-    /// Opus in WebM; otherwise AAC in MP4.
-    pub opus: bool,
-}
-
-/// A stream's loudness in dB above YouTube's -14 LUFS target (positive = louder).
-///
-/// Prefer `trackAbsoluteLoudnessLkfs` (absolute LKFS, identical across clients and
-/// Song/Video), then `format.loudnessDb` / `audioConfig.loudnessDb` converted from the
-/// client's `loudnessTargetLkfs` (e.g. -7 on WEB_REMIX vs -14 on visionOS) to -14 LUFS,
-/// and finally `perceptualLoudnessDb` (already relative to -14 LUFS, not absolute LKFS).
-pub fn loudness(resp: &Value, format: &Value) -> Option<f32> {
-    const TARGET_LUFS: f64 = -14.0;
-    let a = &resp["playerConfig"]["audioConfig"];
-    if let Some(abs_lkfs) = a["trackAbsoluteLoudnessLkfs"].as_f64() {
-        return Some((abs_lkfs - TARGET_LUFS) as f32);
-    }
-    let client_target = a["loudnessTargetLkfs"].as_f64().unwrap_or(TARGET_LUFS);
-    if let Some(rel) = format["loudnessDb"].as_f64().or_else(|| a["loudnessDb"].as_f64()) {
-        return Some((rel + (client_target - TARGET_LUFS)) as f32);
-    }
-    a["perceptualLoudnessDb"].as_f64().map(|v| v as f32)
-}
-
-/// The Android VR client's queue for an album's playlist (`OLAK5uy_…`). Unlike the web
-/// clients, which list a track's music video when it has one, it lists the album's songs.
-/// Needs no sign-in or PO token. Mirrors Morphe's "Play albums songs" patch; update together.
-pub async fn album_queue(http: &reqwest::Client, playlist_id: &str) -> anyhow::Result<Value> {
-    const VERSION: &str = "1.73.21";
-    let body = json!({
-        "context": {"client": {
-            "clientName": "ANDROID_VR",
-            "clientVersion": VERSION,
-            "deviceMake": "Pico",
-            "deviceModel": "A8110",
-            "osName": "Android",
-            "osVersion": "10",
-            "androidSdkVersion": 29,
-            // English, so the playlist's title says "Album - …".
-            "hl": "en",
-            "gl": "US",
-        }},
-        "playlistId": playlist_id,
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-    });
-    Ok(http
-        .post("https://youtubei.googleapis.com/youtubei/v1/next?prettyPrint=false")
-        .header("User-Agent", format!("com.google.android.apps.youtube.vr.pico/{VERSION} (Linux; U; Android 10; A8110 Build/QKQ1) gzip"))
-        .header("X-YouTube-Client-Name", "28")
-        .header("X-YouTube-Client-Version", VERSION)
-        .timeout(std::time::Duration::from_secs(8))
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
-}
-
-/// Audio streaming quality tier (High / Normal / Low).
+/// The audio format a stream is picked in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AudioQuality {
-    /// ~48–70 kbps (Opus 249/250 or HE-AAC 139) — lowest data usage.
     Low,
-    /// ~128 kbps (Opus 251 or AAC-LC 140) — balanced quality and bandwidth.
     Normal,
-    /// Best available: up to ~256 kbps on Premium (Opus 774 / AAC 141), else ~128–160 kbps.
     #[default]
     High,
 }
 
+#[allow(dead_code)]
 impl AudioQuality {
     pub const ALL: [Self; 3] = [Self::High, Self::Normal, Self::Low];
 
@@ -145,30 +81,106 @@ impl AudioQuality {
     }
 }
 
-/// `opus`: Opus in WebM (251/250/249) when the song has it, else AAC (140/139).
-pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, opus: bool, quality: AudioQuality) -> anyhow::Result<Stream> {
-    let resp = player(http, video_id, visitor_data).await?;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// To play: whichever sounds best, Opus or AAC.
+    Play,
+    /// To play at low bitrate (data-saver).
+    PlayLow,
+    /// A download saved as .m4a: AAC only.
+    Aac,
+    /// A download saved as .opus: Opus first, AAC where the song has none.
+    Opus,
+}
+
+pub struct Stream {
+    pub url: String,
+    pub size: u64,
+    pub duration_ms: u64,
+    /// dB above YouTube's -14 LUFS loudness target (positive = louder).
+    pub loudness_db: Option<f32>,
+    /// Opus in WebM; otherwise AAC in MP4.
+    pub opus: bool,
+}
+
+/// A format's loudness relative to YouTube's target, falling back to the track-level
+/// figure in `playerConfig.audioConfig`.
+pub fn loudness(resp: &Value, format: &Value) -> Option<f32> {
+    format["loudnessDb"].as_f64().map(|v| v as f32).or_else(|| {
+        let a = &resp["playerConfig"]["audioConfig"];
+        let track = a["trackAbsoluteLoudnessLkfs"].as_f64().or_else(|| a["perceptualLoudnessDb"].as_f64())?;
+        Some((track - a["loudnessTargetLkfs"].as_f64().unwrap_or(-14.0)) as f32)
+    })
+}
+
+/// The Android VR client's queue for an album's playlist (`OLAK5uy_…`). Unlike the web
+/// clients, which list a track's music video when it has one, it lists the album's songs.
+/// Needs no sign-in or PO token. Mirrors Morphe's "Play albums songs" patch
+/// (github.com/MorpheApp/morphe-patches, `PlaylistRequest.java`); update together.
+pub async fn album_queue(http: &reqwest::Client, playlist_id: &str) -> anyhow::Result<Value> {
+    const VERSION: &str = "1.73.21";
+    let body = json!({
+        "context": {"client": {
+            "clientName": "ANDROID_VR",
+            "clientVersion": VERSION,
+            "deviceMake": "Pico",
+            "deviceModel": "A8110",
+            "osName": "Android",
+            "osVersion": "10",
+            "androidSdkVersion": 29,
+            // English whatever Settings › Song info says, so the playlist's title says
+            // "Album - …" (`album_songs` reads it).
+            "hl": ENGLISH.hl,
+            "gl": ENGLISH.gl,
+        }},
+        "playlistId": playlist_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    Ok(http
+        .post("https://youtubei.googleapis.com/youtubei/v1/next?prettyPrint=false")
+        .header("User-Agent", format!("com.google.android.apps.youtube.vr.pico/{VERSION} (Linux; U; Android 10; A8110 Build/QKQ1) gzip"))
+        .header("X-YouTube-Client-Name", "28")
+        .header("X-YouTube-Client-Version", VERSION)
+        .timeout(std::time::Duration::from_secs(8))
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+/// Opus (itag 251, about 130-160 kbps) when the song has it and `want` takes it, else AAC.
+pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, want: Want) -> anyhow::Result<Stream> {
+    let resp = player_with(http, video_id, visitor_data, &VISIONOS).await?;
+    pick_audio(&resp, video_id, want, "visionOS")
+}
+
+/// [`audio_stream`] as iOS Producer, for a Made for Kids song (see [`IOS_PRODUCER`]).
+pub async fn ios_producer_audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Stream> {
+    let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await?;
+    pick_audio(&resp, video_id, Want::Aac, "iOS Producer")
+}
+
+fn pick_audio(resp: &Value, video_id: &str, want: Want, client_label: &str) -> anyhow::Result<Stream> {
+    // Opus in WebM (251) when it's wanted; AAC-LC in MP4 (140), HE-AAC (139) as fallbacks.
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let itags: &[u64] = match (quality, opus) {
-        (AudioQuality::Low, true) => &[249, 250, 139, 140, 251],
-        (AudioQuality::Low, false) => &[139, 140],
-        (AudioQuality::Normal | AudioQuality::High, true) => &[251, 140, 250, 139, 249],
-        (AudioQuality::Normal | AudioQuality::High, false) => &[140, 139],
-    };
+    let itags: &[u64] = match want { Want::Aac => &[140, 139], Want::PlayLow => &[249, 250, 139, 140, 251], _ => &[251, 140, 139] };
     itags
         .iter()
         .find_map(|itag| {
             let f = formats.iter().find(|f| f["itag"] == *itag)?;
-            log::info!("visionOS: {video_id} itag {itag} ({} kbps)", f["averageBitrate"].as_u64().or(f["bitrate"].as_u64()).unwrap_or(0) / 1000);
+            log::info!("{client_label}: {video_id} itag {itag} ({} kbps)", f["averageBitrate"].as_u64().or(f["bitrate"].as_u64()).unwrap_or(0) / 1000);
             Some(Stream {
                 url: f["url"].as_str()?.to_owned(),
                 size: f["contentLength"].as_str()?.parse().ok()?,
                 duration_ms: f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0),
-                loudness_db: loudness(&resp, f),
-                opus: matches!(*itag, 774 | 251 | 250 | 249),
+                loudness_db: loudness(resp, f),
+                opus: *itag == 251,
             })
         })
-        .ok_or_else(|| anyhow::anyhow!("no audio stream in visionOS player response"))
+        .ok_or_else(|| anyhow::anyhow!("no audio stream in {client_label} player response"))
 }
 
 /// The AAC stream as HLS segments: what plays where YouTube cuts the visionOS player's
@@ -186,25 +198,8 @@ pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &st
     let resp = player(http, video_id, visitor_data).await?;
     let master_url = resp["streamingData"]["hlsManifestUrl"].as_str().ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS player response"))?;
     let get = |url: String| async move {
-        const MAX_HLS_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
-        let parsed = reqwest::Url::parse(&url)?;
-        anyhow::ensure!(
-            parsed.scheme() == "https"
-                && parsed.host_str().is_some_and(|h| h == "googlevideo.com" || h.ends_with(".googlevideo.com") || h == "youtube.com" || h.ends_with(".youtube.com")),
-            "untrusted HLS playlist URL"
-        );
-        let mut r = http.get(url).header("User-Agent", UA).timeout(std::time::Duration::from_secs(8)).send().await?.error_for_status()?;
-        if r.content_length().is_some_and(|n| n > MAX_HLS_PLAYLIST_BYTES as u64) {
-            anyhow::bail!("HLS playlist exceeds size limit");
-        }
-        let mut buf = Vec::new();
-        while let Some(chunk) = r.chunk().await? {
-            if buf.len().saturating_add(chunk.len()) > MAX_HLS_PLAYLIST_BYTES {
-                anyhow::bail!("HLS playlist exceeds size limit");
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        anyhow::Ok(String::from_utf8(buf)?)
+        let r = http.get(url).header("User-Agent", UA).timeout(std::time::Duration::from_secs(8)).send().await?.error_for_status()?;
+        anyhow::Ok(r.text().await?)
     };
     let master = get(master_url.to_owned()).await?;
     let media_url = hls_audio_playlist(&master, "234").ok_or_else(|| anyhow::anyhow!("no AAC audio (234) in the HLS manifest"))?;
@@ -212,8 +207,7 @@ pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &st
     anyhow::ensure!(!segments.is_empty(), "empty HLS audio playlist");
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
     let aac = formats.iter().find(|f| f["itag"] == 140);
-    let fallback_ms = if listed.is_finite() && listed >= 0.0 { (listed * 1000.0).min(u64::MAX as f64) as u64 } else { 0 };
-    let duration_ms = aac.and_then(|f| f["approxDurationMs"].as_str()?.parse().ok()).unwrap_or(fallback_ms);
+    let duration_ms = aac.and_then(|f| f["approxDurationMs"].as_str()?.parse().ok()).unwrap_or((listed * 1000.0) as u64);
     log::info!("visionOS: {video_id} HLS itag 234 ({} segments)", segments.len());
     Ok(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)) })
 }
@@ -233,7 +227,7 @@ fn hls_segments(media: &str) -> (Vec<(f64, String)>, f64) {
     let (mut out, mut at, mut dur) = (Vec::new(), 0.0, 0.0);
     for line in media.lines().map(str::trim) {
         if let Some(d) = line.strip_prefix("#EXTINF:") {
-            dur = d.split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+            dur = d.split(',').next().and_then(|d| d.trim().parse().ok()).unwrap_or(0.0);
         } else if !line.is_empty() && !line.starts_with('#') {
             out.push((at, line.to_owned()));
             at += dur;
@@ -263,65 +257,55 @@ fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
         .iter()
         .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
         .filter(|f| f["height"].as_u64().is_some_and(|h| h <= max_height))
-        .filter_map(|f| {
+        .max_by_key(|f| (f["height"].as_u64(), std::cmp::Reverse(f["fps"].as_u64())))
+        .and_then(|f| {
             let (_, init_end) = range(&f["initRange"])?;
-            let index = range(&f["indexRange"])?;
-            let stream = VideoStream {
-                url: f["url"].as_str()?.to_owned(),
-                width: f["width"].as_u64()? as u32,
-                height: f["height"].as_u64()? as u32,
-                init_end,
-                index,
-            };
-            let fps = f["fps"].as_u64().unwrap_or(u64::MAX);
-            Some((stream, fps))
+            Some(VideoStream { url: f["url"].as_str()?.to_owned(), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])? })
         })
-        .max_by_key(|(s, fps)| (s.height as u64, std::cmp::Reverse(*fps)))
-        .map(|(s, _)| s)
-}
-
-fn pick_lowest_video(formats: &[Value]) -> Option<VideoStream> {
-    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
-    formats
-        .iter()
-        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
-        .filter_map(|f| {
-            let (_, init_end) = range(&f["initRange"])?;
-            let index = range(&f["indexRange"])?;
-            let stream = VideoStream {
-                url: f["url"].as_str()?.to_owned(),
-                width: f["width"].as_u64()? as u32,
-                height: f["height"].as_u64()? as u32,
-                init_end,
-                index,
-            };
-            let fps = f["fps"].as_u64().unwrap_or(u64::MAX);
-            Some((stream, fps))
-        })
-        .min_by_key(|(s, fps)| (s.height as u64, *fps))
-        .map(|(s, _)| s)
 }
 
 pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64) -> anyhow::Result<VideoStream> {
     let resp = player(http, video_id, visitor_data).await?;
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    pick_video(formats, max_height)
-        .or_else(|| pick_lowest_video(formats))
-        .ok_or_else(|| anyhow::anyhow!("no H.264 video in visionOS player response"))
+    pick_video(formats, max_height).ok_or_else(|| anyhow::anyhow!("no H.264 video in visionOS player response"))
 }
 
+/// A client the player is asked as, with the profile yt-dlp uses for it
+/// (`yt_dlp/extractor/youtube/_base.py`).
+struct Client {
+    name: &'static str,
+    /// `X-YouTube-Client-Name`.
+    id: &'static str,
+    version: &'static str,
+    ua: &'static str,
+    model: &'static str,
+    os: &'static str,
+    os_version: &'static str,
+}
+
+const VISIONOS: Client = Client { name: "VISIONOS", id: "101", version: "1.02", ua: UA, model: "RealityDevice17,1", os: "visionOS", os_version: "26.5.23O471" };
+
+/// What plays Made for Kids songs, which visionOS says aren't available (#497): direct
+/// AAC files, with no PO token or cipher.
+const IOS_PRODUCER: Client = Client { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: IOS_PRODUCER_UA, model: "iPhone16,2", os: "iPhone", os_version: "18.3.2.22D82" };
+
 async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Value> {
+    player_with(http, video_id, visitor_data, &VISIONOS).await
+}
+
+async fn player_with(http: &reqwest::Client, video_id: &str, visitor_data: &str, client: &Client) -> anyhow::Result<Value> {
     let body = json!({
         "context": {"client": {
-            "clientName": "VISIONOS",
-            "clientVersion": "1.02",
+            "clientName": client.name,
+            "clientVersion": client.version,
             "deviceMake": "Apple",
-            "deviceModel": "RealityDevice17,1",
-            "userAgent": UA,
-            "osName": "visionOS",
-            "osVersion": "26.5.23O471",
-            "hl": "en",
-            "gl": "US",
+            "deviceModel": client.model,
+            "userAgent": client.ua,
+            "osName": client.os,
+            "osVersion": client.os_version,
+            // English: why a song can't play is matched as English text (`ui::responses`).
+            "hl": ENGLISH.hl,
+            "gl": ENGLISH.gl,
             "visitorData": visitor_data,
         }},
         "videoId": video_id,
@@ -330,9 +314,9 @@ async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> a
     });
     let resp: Value = http
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("User-Agent", UA)
-        .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", "1.02")
+        .header("User-Agent", client.ua)
+        .header("X-YouTube-Client-Name", client.id)
+        .header("X-YouTube-Client-Version", client.version)
         .header("X-Goog-Visitor-Id", visitor_data)
         .header("Origin", "https://www.youtube.com")
         .timeout(std::time::Duration::from_secs(8))
@@ -385,6 +369,9 @@ mod tests {
         assert_eq!(hls_audio_playlist(master, "140"), None);
         let media = "#EXTM3U\n#EXT-X-TARGETDURATION:7\n#EXTINF:7.0,\nhttps://s/0\n#EXTINF:7.0,\nhttps://s/1\n#EXTINF:5.04,\nhttps://s/2\n#EXT-X-ENDLIST\n";
         assert_eq!(hls_segments(media), (vec![(0.0, "https://s/0".to_owned()), (7.0, "https://s/1".to_owned()), (14.0, "https://s/2".to_owned())], 19.04));
+        // A duration that doesn't read counts as 0 s: the song still plays.
+        let odd = "#EXTM3U\n#EXTINF:7.0,\nhttps://s/0\n#EXTINF:abc,\nhttps://s/1\n#EXTINF:5.0,\nhttps://s/2\n#EXT-X-ENDLIST\n";
+        assert_eq!(hls_segments(odd), (vec![(0.0, "https://s/0".to_owned()), (7.0, "https://s/1".to_owned()), (7.0, "https://s/2".to_owned())], 12.0));
     }
 
     #[test]
@@ -407,19 +394,18 @@ mod tests {
     }
 
     #[test]
-    fn loudness_matches_song_and_video_across_clients() {
-        // 1. Absolute LKFS: identical across -14 and -7 client targets
-        let song_vision = json!({"playerConfig": {"audioConfig": {"trackAbsoluteLoudnessLkfs": -8.5, "loudnessTargetLkfs": -14.0}}});
-        let song_web = json!({"playerConfig": {"audioConfig": {"trackAbsoluteLoudnessLkfs": -8.5, "loudnessTargetLkfs": -7.0}}});
-        assert!((loudness(&song_vision, &Value::Null).unwrap() - 5.5).abs() < 0.001);
-        assert!((loudness(&song_web, &Value::Null).unwrap() - 5.5).abs() < 0.001);
-
-        // 2. Relative loudnessDb adjusted from WEB_REMIX (-7 LUFS) to -14 LUFS
-        let web_rel = json!({"playerConfig": {"audioConfig": {"loudnessDb": -5.0, "loudnessTargetLkfs": -7.0}}});
-        assert!((loudness(&web_rel, &Value::Null).unwrap() - 2.0).abs() < 0.001);
-
-        // 3. Music video with only perceptualLoudnessDb (already relative to -14 LUFS, must NOT subtract -14)
-        let video_perceptual = json!({"playerConfig": {"audioConfig": {"perceptualLoudnessDb": -1.0}}});
-        assert!((loudness(&video_perceptual, &Value::Null).unwrap() - (-1.0)).abs() < 0.001);
+    fn pick_audio_prefers_opus_then_aac() {
+        let resp = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"itag": 139, "url": "https://a/139", "contentLength": "1126625", "approxDurationMs": "182000"},
+                    {"itag": 251, "url": "https://a/251", "contentLength": "2200000", "approxDurationMs": "182000"}
+                ]
+            }
+        });
+        let opus = pick_audio(&resp, "seTbuUPzwFw", Want::Play, "visionOS").unwrap();
+        assert_eq!((opus.url.as_str(), opus.size, opus.opus), ("https://a/251", 2_200_000, true));
+        let aac = pick_audio(&resp, "seTbuUPzwFw", Want::Aac, "iOS Producer").unwrap();
+        assert_eq!((aac.url.as_str(), aac.size, aac.opus), ("https://a/139", 1_126_625, false));
     }
 }

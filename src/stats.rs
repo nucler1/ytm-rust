@@ -58,6 +58,7 @@ impl Stats {
 
     /// Record `delta_secs` of active playback on `id`. Counts a play once a track has
     /// been listened to for at least 30 seconds in the current session.
+    #[allow(dead_code)]
     pub fn record(&mut self, id: &str, title: &str, artist: &str, delta_secs: u64, track_secs: &mut u64, play_counted: &mut bool) {
         if id.is_empty() || delta_secs == 0 {
             return;
@@ -90,6 +91,38 @@ impl Stats {
         }
     }
 
+    /// Record `delta_secs` of active playback on `id` without requiring session tracking pointers.
+    pub fn record_tick(&mut self, id: &str, title: &str, artist: &str, delta_secs: u64, is_full_play: bool) {
+        if id.is_empty() || delta_secs == 0 {
+            return;
+        }
+        self.total_secs = self.total_secs.saturating_add(delta_secs);
+        if self.tracks.len() >= MAX_TRACKS
+            && !self.tracks.contains_key(id)
+            && let Some(drop_key) = self.tracks.iter().min_by_key(|(_, v)| v.secs).map(|(k, _)| k.clone())
+        {
+            self.tracks.remove(&drop_key);
+        }
+        let entry = self.tracks.entry(id.to_owned()).or_insert_with(|| TrackStat {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            plays: 0,
+            secs: 0,
+        });
+        if !title.is_empty() {
+            entry.title = title.to_owned();
+        }
+        if !artist.is_empty() {
+            entry.artist = artist.to_owned();
+        }
+        let prev_secs = entry.secs;
+        entry.secs = entry.secs.saturating_add(delta_secs);
+        if is_full_play || (prev_secs < 30 && entry.secs >= 30) {
+            entry.plays = entry.plays.saturating_add(1);
+            self.total_plays = self.total_plays.saturating_add(1);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn top_tracks(&self, limit: usize) -> Vec<(&str, &str, u64, u64)> {
         self.top_tracks_with_id(limit)
@@ -110,6 +143,7 @@ impl Stats {
         list
     }
 
+    #[allow(dead_code)]
     pub fn top_artists(&self, limit: usize) -> Vec<(String, u64, u64)> {
         let mut by_artist: HashMap<&str, (u64, u64)> = HashMap::new();
         for t in self.tracks.values() {
@@ -130,6 +164,7 @@ impl Stats {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_duration(secs: u64) -> String {
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;

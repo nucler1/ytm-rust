@@ -2,8 +2,6 @@
 //! other music players. Clicks arrive as WM_COMMAND on the app window, which a
 //! subclass turns into the same media events the system media keys send.
 
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
@@ -13,10 +11,10 @@ use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, Create
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
+    DefSubclassProc, ITaskbarList3, SetWindowSubclass, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IsWindowVisible, KillTimer, MSGFLT_ALLOW, RegisterWindowMessageW, SM_CXSMICON, SetTimer, WM_COMMAND, WM_NCDESTROY, WM_SHOWWINDOW, WM_TIMER,
+    ChangeWindowMessageFilterEx, CreateIconIndirect, HICON, ICONINFO, IsWindowVisible, MSGFLT_ALLOW, KillTimer, RegisterWindowMessageW, SM_CXSMICON, SetTimer, WM_COMMAND, WM_SHOWWINDOW, WM_TIMER,
 };
 use windows::core::w;
 
@@ -34,19 +32,6 @@ pub struct ThumbBar {
     prev: HICON,
     next: HICON,
     playing: bool,
-    progress_state: u8,
-    progress_last: (u64, u64),
-}
-
-impl Drop for ThumbBar {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyIcon(self.play);
-            let _ = DestroyIcon(self.pause);
-            let _ = DestroyIcon(self.prev);
-            let _ = DestroyIcon(self.next);
-        }
-    }
 }
 
 /// What the subclass needs to forward a click.
@@ -54,7 +39,7 @@ struct Hook {
     tx: Sender<MediaControlEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     created: u32,
-    bar: Weak<RefCell<Option<ThumbBar>>>,
+    bar: *const std::cell::RefCell<Option<ThumbBar>>,
 }
 
 impl ThumbBar {
@@ -64,7 +49,7 @@ impl ThumbBar {
         hwnd: *mut std::ffi::c_void,
         tx: Sender<MediaControlEvent>,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<Rc<RefCell<Option<ThumbBar>>>> {
+    ) -> Option<Box<std::cell::RefCell<Option<ThumbBar>>>> {
         let hwnd = HWND(hwnd);
         unsafe {
             let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)
@@ -72,51 +57,29 @@ impl ThumbBar {
                 .ok()?;
             taskbar.HrInit().ok()?;
             let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd)).max(16);
-            struct IconGuard(HICON);
-            impl Drop for IconGuard {
-                fn drop(&mut self) {
-                    if !self.0.is_invalid() {
-                        unsafe { let _ = DestroyIcon(self.0); };
-                    }
-                }
-            }
-            impl IconGuard {
-                fn take(mut self) -> HICON {
-                    let h = self.0;
-                    self.0 = HICON::default();
-                    h
-                }
-            }
-            let play = IconGuard(icon(px, Glyph::Play)?);
-            let pause = IconGuard(icon(px, Glyph::Pause)?);
-            let prev = IconGuard(icon(px, Glyph::Prev)?);
-            let next = IconGuard(icon(px, Glyph::Next)?);
             let bar = ThumbBar {
                 hwnd,
                 taskbar,
-                play: play.take(),
-                pause: pause.take(),
-                prev: prev.take(),
-                next: next.take(),
+                play: icon(px, Glyph::Play)?,
+                pause: icon(px, Glyph::Pause)?,
+                prev: icon(px, Glyph::Prev)?,
+                next: icon(px, Glyph::Next)?,
                 playing: false,
-                progress_state: 0,
-                progress_last: (0, 0),
             };
             // The taskbar button exists only once the window shows (eframe shows it
             // after the first frame), and buttons added before then never appear.
             if IsWindowVisible(hwnd).as_bool() {
                 bar.add();
             }
-            let cell = Rc::new(RefCell::new(Some(bar)));
+            let cell = Box::new(std::cell::RefCell::new(Some(bar)));
             let created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
             // When the app runs elevated, Windows drops these messages from Explorer unless allowed.
             for m in [created, WM_COMMAND] {
                 let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
             }
-            let hook = Box::into_raw(Box::new(Hook { tx, wake, created, bar: Rc::downgrade(&cell) }));
-            if !SetWindowSubclass(hwnd, Some(subclass), 0x7974_6d62, hook as usize).as_bool() {
+            let hook = Box::new(Hook { tx, wake, created, bar: &*cell });
+            if !SetWindowSubclass(hwnd, Some(subclass), 0x7974_6d62, Box::into_raw(hook) as usize).as_bool() {
                 log::warn!("taskbar buttons: couldn't subclass the window");
-                let _ = Box::from_raw(hook);
                 return None;
             }
             Some(cell)
@@ -124,8 +87,8 @@ impl ThumbBar {
     }
 
     fn buttons(&self) -> [THUMBBUTTON; 3] {
-        let (toggle, tip) = if self.playing { (self.pause, "Pause") } else { (self.play, "Play") };
-        [button(PREV, self.prev, "Previous"), button(TOGGLE, toggle, tip), button(NEXT, self.next, "Next")]
+        let (toggle, tip) = if self.playing { (self.pause, crate::tr!("ui-pause")) } else { (self.play, crate::tr!("ui-play")) };
+        [button(PREV, self.prev, crate::tr!("ui-previous")), button(TOGGLE, toggle, tip), button(NEXT, self.next, crate::tr!("ui-next"))]
     }
 
     fn add(&self) {
@@ -138,32 +101,21 @@ impl ThumbBar {
         }
     }
 
+    pub fn set_progress(&mut self, enabled: bool, pos_ms: u64, dur_ms: u64, playing: bool) {
+            if !enabled || dur_ms == 0 {
+                let _ = unsafe { self.taskbar.SetProgressState(self.hwnd, TBPF_NOPROGRESS) };
+                return;
+            }
+            let flag = if playing { TBPF_NORMAL } else { TBPF_PAUSED };
+            let _ = unsafe { self.taskbar.SetProgressState(self.hwnd, flag) };
+            let clamped = pos_ms.min(dur_ms);
+            let _ = unsafe { self.taskbar.SetProgressValue(self.hwnd, clamped, dur_ms) };
+        }
+
     pub fn set_playing(&mut self, playing: bool) {
         if self.playing != playing {
             self.playing = playing;
             let _ = unsafe { self.taskbar.ThumbBarUpdateButtons(self.hwnd, &self.buttons()) };
-        }
-    }
-
-    pub fn set_progress(&mut self, enabled: bool, pos_ms: u64, dur_ms: u64, playing: bool) {
-        if !enabled || dur_ms == 0 {
-            if self.progress_state != 0 {
-                self.progress_state = 0;
-                self.progress_last = (0, 0);
-                let _ = unsafe { self.taskbar.SetProgressState(self.hwnd, TBPF_NOPROGRESS) };
-            }
-            return;
-        }
-        let desired = if playing { 1 } else { 2 };
-        if self.progress_state != desired {
-            self.progress_state = desired;
-            let flag = if playing { TBPF_NORMAL } else { TBPF_PAUSED };
-            let _ = unsafe { self.taskbar.SetProgressState(self.hwnd, flag) };
-        }
-        let clamped = pos_ms.min(dur_ms);
-        if clamped / 500 != self.progress_last.0 / 500 || dur_ms != self.progress_last.1 {
-            self.progress_last = (clamped, dur_ms);
-            let _ = unsafe { self.taskbar.SetProgressValue(self.hwnd, clamped, dur_ms) };
         }
     }
 }
@@ -177,14 +129,6 @@ fn button(id: u32, icon: HICON, tip: &str) -> THUMBBUTTON {
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
-    if msg == WM_NCDESTROY {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), SHOWN_TIMER);
-            let _ = RemoveWindowSubclass(hwnd, Some(subclass), 0x7974_6d62);
-            drop(Box::from_raw(data as *mut Hook));
-        }
-        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
-    }
     let hook = unsafe { &*(data as *const Hook) };
     if msg == WM_COMMAND && (wp.0 >> 16) as u32 == THBN_CLICKED {
         let ev = match (wp.0 & 0xffff) as u32 {
@@ -207,10 +151,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
     if shown {
         let _ = unsafe { KillTimer(Some(hwnd), SHOWN_TIMER) };
     }
-    if shown || (hook.created != 0 && msg == hook.created) {
+    if shown || msg == hook.created {
         // The window showed, or Explorer (re)created the taskbar button.
-        if let Some(cell) = hook.bar.upgrade()
-            && let Ok(bar) = cell.try_borrow()
+        if let Ok(bar) = unsafe { &*hook.bar }.try_borrow()
             && let Some(bar) = bar.as_ref()
         {
             bar.add();
@@ -295,19 +238,11 @@ fn icon(px: i32, g: Glyph) -> Option<HICON> {
         };
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        if bits.is_null() {
-            let _ = DeleteObject(color.into());
-            return None;
-        }
         let dst = std::slice::from_raw_parts_mut(bits as *mut u32, alpha.len());
         for (d, a) in dst.iter_mut().zip(&alpha) {
             *d = (*a as u32) << 24 | 0x00ff_ffff;
         }
         let mask = CreateBitmap(px, px, 1, 1, None);
-        if mask.is_invalid() {
-            let _ = DeleteObject(color.into());
-            return None;
-        }
         let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color }).ok();
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());

@@ -1,4 +1,4 @@
-//! Settings › Network › Proxy. Everything YouTube Music fetches goes through one setting:
+//! Settings › Network › Proxy. Everything ytm-rs fetches goes through one setting:
 //! the API and song streams, lyrics, translation, updates, the Spotify transfer,
 //! yt-dlp, the sign-in windows and Listen together.
 //!
@@ -32,10 +32,10 @@ pub enum Setting {
 impl Setting {
     pub fn label(&self) -> &'static str {
         match self {
-            Setting::System if cfg!(windows) => "Use Windows settings",
-            Setting::System => "Use system settings",
-            Setting::Off => "No proxy",
-            Setting::Custom(_) => "Custom",
+            Setting::System if cfg!(windows) => crate::tr!("settings-proxy-use-system"),
+            Setting::System => crate::tr!("settings-proxy-use-system-system"),
+            Setting::Off => crate::tr!("settings-proxy-off"),
+            Setting::Custom(_) => crate::tr!("settings-custom"),
         }
     }
 
@@ -64,7 +64,10 @@ pub fn init(data_dir: &Path) {
         Err(_) => load(data_dir),
     };
     if let Some(p) = s.resolve() {
-        log::info!("proxy: {} ({})", s.label(), redact(&p));
+        // Not `label`: the language isn't picked yet, and a message looked up now would
+        // pick English for the whole run.
+        let mode = if matches!(s, Setting::Custom(_)) { "custom" } else { "system" };
+        log::info!("proxy: {mode} ({})", redact(&p));
     }
     let _ = ACTIVE.set(s);
 }
@@ -72,6 +75,15 @@ pub fn init(data_dir: &Path) {
 /// The setting in effect for this run.
 pub fn active() -> &'static Setting {
     ACTIVE.get_or_init(Setting::default)
+}
+
+/// Whether requests go through a proxy this run: one set here, or the system's.
+pub fn in_use() -> bool {
+    match active() {
+        Setting::Custom(_) => true,
+        Setting::System => system().is_some(),
+        Setting::Off => false,
+    }
 }
 
 pub fn load(data_dir: &Path) -> Setting {
@@ -95,7 +107,6 @@ pub fn save(data_dir: &Path, s: &Setting) -> anyhow::Result<()> {
     if !matches!(s, Setting::Custom(_)) {
         crate::vault::delete(VAULT, data_dir);
     }
-    std::fs::create_dir_all(data_dir)?;
     std::fs::write(data_dir.join("proxy"), mode)?;
     Ok(())
 }
@@ -105,12 +116,36 @@ pub fn parse(s: &str) -> anyhow::Result<url::Url> {
     let s = s.trim();
     // "host:port" alone means an HTTP proxy, as Windows writes it.
     let full = if s.contains("://") { s.to_owned() } else { format!("http://{s}") };
-    let u = url::Url::parse(&full).map_err(|_| anyhow::anyhow!("that isn't a proxy address, like http://127.0.0.1:8080"))?;
-    anyhow::ensure!(matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h"), "use an http:// or socks5:// address");
-    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), "the address needs a host");
-    anyhow::ensure!(u.port_or_known_default().is_some(), "the address needs a port, like :8080");
+    let u = url::Url::parse(&full).map_err(|_| BadAddress::NotOne)?;
+    anyhow::ensure!(matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h"), BadAddress::Scheme);
+    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), BadAddress::NoHost);
+    anyhow::ensure!(u.port_or_known_default().is_some(), BadAddress::NoPort);
     Ok(u)
 }
+
+/// Why an address isn't a proxy's, said in the app's language only once it's shown:
+/// `parse` also runs at launch (`init`, and the environment's proxy), before the language
+/// is picked, and a message looked up then would pick English for the whole run.
+#[derive(Debug, PartialEq)]
+pub enum BadAddress {
+    NotOne,
+    Scheme,
+    NoHost,
+    NoPort,
+}
+
+impl std::fmt::Display for BadAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotOne => crate::tr!("settings-proxy-not-an-address"),
+            Self::Scheme => crate::tr!("settings-proxy-scheme"),
+            Self::NoHost => crate::tr!("settings-proxy-no-host"),
+            Self::NoPort => crate::tr!("settings-proxy-no-port"),
+        })
+    }
+}
+
+impl std::error::Error for BadAddress {}
 
 /// The URL with any password hidden, for logs and the settings page.
 pub fn redact(u: &url::Url) -> String {
@@ -137,10 +172,10 @@ static HTTP: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new
 /// The client for YouTube Music and its streams. It's rebuilt when `new_circuit`
 /// picks another exit: pooled connections would otherwise stay on the old one.
 pub fn http() -> reqwest::Client {
-    if let Some(c) = HTTP.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(c) = HTTP.read().unwrap().as_ref() {
         return c.clone();
     }
-    HTTP.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed))).clone()
+    HTTP.write().unwrap().get_or_insert_with(|| build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed))).clone()
 }
 
 fn build_for(n: u32) -> reqwest::Client {
@@ -190,7 +225,7 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
         if let Ok(((n, c), _)) = futures_util::future::select_ok(tries.map(Box::pin)).await {
             log::info!("proxy: switched to another exit (circuit {n})");
             CIRCUIT.store(n, Relaxed);
-            *HTTP.write().unwrap_or_else(|e| e.into_inner()) = Some(c);
+            *HTTP.write().unwrap() = Some(c);
             return true;
         }
     }
@@ -237,7 +272,7 @@ pub fn needs_relay() -> bool {
         _ if cfg!(target_os = "linux") => webkit_proxy(),
         _ => None,
     };
-    p.is_some_and(|p| has_login(&p) || p.scheme().starts_with("socks"))
+    p.is_some_and(|p| !p.username().is_empty() || p.scheme().starts_with("socks") || p.scheme() == "https")
 }
 
 /// The proxy a WebKitGTK window is told. A system one that's `https://`, or that
@@ -261,19 +296,10 @@ fn no_proxy(host: &str) -> bool {
 pub async fn start_relay() -> anyhow::Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     tokio::spawn(async move {
         loop {
-            let (mut client, _) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let Ok(permit) = sem.clone().acquire_owned().await else { break };
+            let Ok((mut client, _)) = listener.accept().await else { continue };
             tokio::spawn(async move {
-                let _permit = permit;
                 if let Err(e) = relay_one(&mut client).await {
                     log::debug!("proxy relay: {e:#}");
                 }
@@ -285,54 +311,12 @@ pub async fn start_relay() -> anyhow::Result<u16> {
     Ok(port)
 }
 
-const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Domains the sign-in and Turnstile webviews need to reach through the local relay.
-const RELAY_ALLOWED_DOMAINS: &[&str] = &[
-    "youtube.com",
-    "ytimg.com",
-    "googlevideo.com",
-    "ggpht.com",
-    "google.com",
-    "googleapis.com",
-    "gstatic.com",
-    "googleusercontent.com",
-    "recaptcha.net",
-    "spotify.com",
-    "scdn.co",
-    "spotifycdn.com",
-    "last.fm",
-    "audioscrobbler.com",
-    "lyrics.api.dacubeking.com",
-    "challenges.cloudflare.com",
-    "cloudflare.com",
-];
-
-fn relay_host_allowed(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    !h.is_empty() && RELAY_ALLOWED_DOMAINS.iter().any(|&d| h == d || h.ends_with(&format!(".{d}")))
-}
-
-fn valid_connect_host(host: &str) -> bool {
-    !host.is_empty() && !host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-}
-
-async fn read_http_head(stream: &mut TcpStream, oversized_msg: &str) -> anyhow::Result<Vec<u8>> {
-    let mut head = Vec::new();
-    tokio::time::timeout(HEADER_TIMEOUT, async {
-        while !head.ends_with(b"\r\n\r\n") {
-            anyhow::ensure!(head.len() < 8192, "{oversized_msg}");
-            head.push(stream.read_u8().await?);
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("timed out reading HTTP headers"))??;
-    Ok(head)
-}
-
 async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
-    let head = read_http_head(client, "oversized request").await?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(head.len() < 8192, "oversized request");
+        head.push(client.read_u8().await?);
+    }
     let text = String::from_utf8_lossy(&head);
     let mut first = text.lines().next().unwrap_or_default().split_whitespace();
     let (method, target) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
@@ -341,13 +325,7 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
         anyhow::bail!("{method} isn't CONNECT");
     }
     let (host, port) = target.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("bad target {target}"))?;
-    let host = host.trim_matches(['[', ']']);
-    let port: u16 = port.parse()?;
-    if !valid_connect_host(host) || port != 443 || !relay_host_allowed(host) {
-        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await?;
-        anyhow::bail!("relay blocked target {host}:{port}");
-    }
-    let mut upstream = match connect(host, port).await {
+    let mut upstream = match connect(host, port.parse()?).await {
         Ok(s) => s,
         Err(e) => {
             client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await?;
@@ -355,7 +333,7 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
         }
     };
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    let _ = tokio::time::timeout(Duration::from_secs(300), tokio::io::copy_bidirectional(client, &mut upstream)).await?;
+    tokio::io::copy_bidirectional(client, &mut upstream).await?;
     Ok(())
 }
 
@@ -421,21 +399,13 @@ fn has_login(p: &url::Url) -> bool {
 /// A TCP connection to `host:port`, through the active proxy when there is one.
 /// Used for Listen together's WebSocket, which reqwest doesn't carry.
 pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
-    let host = host.trim_matches(['[', ']']);
-    anyhow::ensure!(valid_connect_host(host), "invalid proxy target host");
     let Some(p) = active().resolve().or_else(env_proxy) else {
-        return Ok(tokio::time::timeout(HEADER_TIMEOUT, TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out connecting to {host}:{port}"))??);
+        return Ok(TcpStream::connect((host, port)).await?);
     };
-    let (ph, pp) = (p.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned(), p.port_or_known_default().unwrap_or(8080));
-    let mut s = tokio::time::timeout(HEADER_TIMEOUT, TcpStream::connect((ph.as_str(), pp)))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out connecting to proxy {ph}:{pp}"))??;
+    let (ph, pp) = (p.host_str().unwrap_or_default().to_owned(), p.port_or_known_default().unwrap_or(8080));
+    let mut s = TcpStream::connect((ph.as_str(), pp)).await?;
     match p.scheme() {
-        "socks5" | "socks5h" => tokio::time::timeout(HEADER_TIMEOUT, socks5(&mut s, &p, host, port))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out during SOCKS5 handshake"))??,
+        "socks5" | "socks5h" => socks5(&mut s, &p, host, port).await?,
         "http" => http_connect(&mut s, &p, host, port).await?,
         other => anyhow::bail!("can't tunnel through a {other}:// proxy"),
     }
@@ -443,11 +413,8 @@ pub async fn connect(host: &str, port: u16) -> anyhow::Result<TcpStream> {
 }
 
 async fn http_connect(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyhow::Result<()> {
-    let host = host.trim_matches(['[', ']']);
-    anyhow::ensure!(valid_connect_host(host), "invalid proxy target host");
-    let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if has_login(p) {
+    let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if !p.username().is_empty() {
         use base64::Engine;
         let user = percent(p.username());
         let pass = percent(p.password().unwrap_or_default());
@@ -456,7 +423,11 @@ async fn http_connect(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) ->
     req += "\r\n";
     s.write_all(req.as_bytes()).await?;
     // Read the response head byte by byte, so nothing past it is consumed.
-    let head = read_http_head(s, "proxy sent an oversized response").await?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(head.len() < 8192, "proxy sent an oversized response");
+        head.push(s.read_u8().await?);
+    }
     let status = String::from_utf8_lossy(&head);
     let line = status.lines().next().unwrap_or_default();
     anyhow::ensure!(line.split_whitespace().nth(1) == Some("200"), "proxy refused the connection: {line}");
@@ -464,44 +435,28 @@ async fn http_connect(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) ->
 }
 
 async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyhow::Result<()> {
-    let auth = has_login(p);
+    let auth = !p.username().is_empty();
     s.write_all(if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?;
     let mut reply = [0u8; 2];
     s.read_exact(&mut reply).await?;
     match reply {
         [5, 0] => {}
-        [5, 2] if auth => {
+        [5, 2] => {
             let (user, pass) = (percent(p.username()), percent(p.password().unwrap_or_default()));
-            anyhow::ensure!(user.len() <= 255 && pass.len() <= 255, "username or password too long for SOCKS5");
             let mut msg = vec![1, user.len() as u8];
             msg.extend(user.as_bytes());
             msg.push(pass.len() as u8);
             msg.extend(pass.as_bytes());
             s.write_all(&msg).await?;
             s.read_exact(&mut reply).await?;
-            anyhow::ensure!(reply[0] == 1 && reply[1] == 0, "the SOCKS proxy rejected the username or password");
+            anyhow::ensure!(reply[1] == 0, "the SOCKS proxy rejected the username or password");
         }
-        _ => anyhow::bail!("the SOCKS proxy wants a sign-in YouTube Music doesn't support"),
+        _ => anyhow::bail!("the SOCKS proxy wants a sign-in ytm-rs doesn't support"),
     }
-    let mut req = vec![5, 1, 0];
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        req.push(1);
-        req.extend(ip.octets());
-    } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
-        req.push(4);
-        req.extend(ip.octets());
-    } else {
-        let h = host.trim_matches(['[', ']']);
-        anyhow::ensure!(h.len() <= 255, "host name too long for SOCKS5");
-        req.push(3);
-        req.push(h.len() as u8);
-        req.extend(h.as_bytes());
-    }
-    req.extend(port.to_be_bytes());
-    s.write_all(&req).await?;
+    s.write_all(&socks5_connect(host, port)).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
-    anyhow::ensure!(head[0] == 5 && head[1] == 0, "the SOCKS proxy couldn't connect (ver {}, code {})", head[0], head[1]);
+    anyhow::ensure!(head[1] == 0, "the SOCKS proxy couldn't connect (code {})", head[1]);
     // Skip the bound address it reports.
     let skip = match head[3] {
         1 => 4,
@@ -514,23 +469,30 @@ async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyho
     Ok(())
 }
 
-fn percent(s: &str) -> String {
-    let raw = s.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let (Some(d1), Some(d2)) = ((raw[i + 1] as char).to_digit(16), (raw[i + 2] as char).to_digit(16))
-        {
-            bytes.push(((d1 as u8) << 4) | (d2 as u8));
-            i += 3;
-            continue;
+/// The SOCKS5 CONNECT request for `host:port`: an IP address as one (IPv4 or IPv6, with or
+/// without its brackets), anything else as a name for the proxy to resolve.
+fn socks5_connect(host: &str, port: u16) -> Vec<u8> {
+    let mut req = vec![5, 1, 0];
+    match host.trim_start_matches('[').trim_end_matches(']').parse() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            req.push(1);
+            req.extend(ip.octets());
         }
-        bytes.push(raw[i]);
-        i += 1;
+        Ok(std::net::IpAddr::V6(ip)) => {
+            req.push(4);
+            req.extend(ip.octets());
+        }
+        Err(_) => {
+            req.extend([3, host.len() as u8]);
+            req.extend(host.as_bytes());
+        }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    req.extend(port.to_be_bytes());
+    req
+}
+
+fn percent(s: &str) -> String {
+    url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
 /// `HTTPS_PROXY`/`HTTP_PROXY`, which reqwest honours by itself; Listen together reads them here.
@@ -621,13 +583,13 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
     let chain = chain.to_lowercase();
     let at = proxy.map(|p| format!("{}:{}", p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(0))).unwrap_or_default();
     if chain.contains("10061") || chain.contains("refused") {
-        format!("nothing is answering at {at}. Is the proxy running?")
+        crate::tr!("settings-proxy-not-answering", address = at)
     } else if e.is_timeout() || chain.contains("timed out") {
-        "the proxy didn't answer in time.".to_owned()
+        crate::tr!("settings-proxy-timed-out").to_owned()
     } else if chain.contains("407") || chain.contains("authentication") || chain.contains("auth") {
-        "the proxy didn't accept the username or password.".to_owned()
+        crate::tr!("settings-proxy-sign-in-refused").to_owned()
     } else if chain.contains("dns") || chain.contains("resolve") || chain.contains("11001") {
-        "couldn't find that proxy's address.".to_owned()
+        crate::tr!("settings-proxy-not-found").to_owned()
     } else {
         e.to_string()
     }
@@ -641,10 +603,24 @@ mod tests {
     fn parses_proxy_addresses() {
         assert_eq!(parse("127.0.0.1:8080").unwrap().as_str(), "http://127.0.0.1:8080/");
         assert_eq!(parse("socks5://u:p@10.0.0.2:1080").unwrap().username(), "u");
-        assert!(parse("ftp://x:1").is_err());
-        assert!(parse("http://").is_err());
-        assert!(parse("not a url at all").is_err());
+        let why = |s: &str| parse(s).unwrap_err().downcast::<BadAddress>().unwrap();
+        assert_eq!(why("ftp://x:1"), BadAddress::Scheme);
+        assert_eq!(why("http://"), BadAddress::NotOne);
+        assert_eq!(why("not a url at all"), BadAddress::NotOne);
+        assert_eq!(why("socks5://"), BadAddress::NoHost);
         let u = parse("http://me:secret@host:3128").unwrap();
         assert_eq!(redact(&u), "http://me:•••@host:3128");
+    }
+
+    #[test]
+    fn socks5_sends_ip_addresses_as_addresses() {
+        assert_eq!(socks5_connect("10.0.0.2", 443), [5, 1, 0, 1, 10, 0, 0, 2, 1, 187]);
+        let v6 = [5, 1, 0, 4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187];
+        assert_eq!(socks5_connect("2001:db8::1", 443), v6);
+        assert_eq!(socks5_connect("[2001:db8::1]", 443), v6);
+        let mut name = vec![5, 1, 0, 3, 11];
+        name.extend(b"example.com");
+        name.extend([1, 187]);
+        assert_eq!(socks5_connect("example.com", 443), name);
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -16,10 +16,6 @@ use crate::model::Track;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const DAY: u64 = 86_400;
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
 
 // ---------------------------------------------------------------------------- matching
 
@@ -93,9 +89,9 @@ fn jwt_expiry(jwt: &str) -> Option<u64> {
 
 /// The token Apple Music's web player sends, from its own script.
 async fn apple_token(http: &reqwest::Client) -> Option<String> {
-    let now = now_secs();
+    let now = crate::unix_secs();
     {
-        let t = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = TOKEN.lock().unwrap();
         if let Some(j) = t.jwt.as_ref().filter(|_| now + 60 < t.expires) {
             return Some(j.clone());
         }
@@ -104,11 +100,11 @@ async fn apple_token(http: &reqwest::Client) -> Option<String> {
         }
     }
     let found = async {
-        let html = http.get("https://music.apple.com/us/browse").timeout(Duration::from_secs(10)).header("User-Agent", UA).send().await.ok()?.text().await.ok()?;
+        let html = http.get("https://music.apple.com/us/browse").header("User-Agent", UA).send().await.ok()?.text().await.ok()?;
         let mut scripts: Vec<&str> = html.match_indices("/assets/index").filter_map(|(at, _)| html[at..].split(['"', '\'']).next()).filter(|p| p.ends_with(".js")).collect();
         scripts.dedup();
         for path in scripts {
-            let Ok(js) = async { http.get(format!("https://music.apple.com{path}")).timeout(Duration::from_secs(10)).header("User-Agent", UA).send().await?.text().await }.await else { continue };
+            let Ok(js) = async { http.get(format!("https://music.apple.com{path}")).header("User-Agent", UA).send().await?.text().await }.await else { continue };
             let pick = js.match_indices("eyJ").find_map(|(at, _)| {
                 let jwt: String = js[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
                 (jwt.split('.').count() == 3).then_some(())?;
@@ -121,7 +117,7 @@ async fn apple_token(http: &reqwest::Client) -> Option<String> {
         None
     }
     .await;
-    let mut t = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = TOKEN.lock().unwrap();
     match found {
         Some((jwt, expires)) => {
             *t = Token { jwt: Some(jwt.clone()), expires, retry_after: 0 };
@@ -208,7 +204,7 @@ struct Index {
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
 
 fn with_index<R>(data_dir: &Path, f: impl FnOnce(&mut Index) -> R) -> R {
-    let mut g = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = INDEX.lock().unwrap();
     let index = g.get_or_insert_with(|| {
         let path = data_dir.join("animated_covers.json");
         let songs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -223,13 +219,13 @@ pub async fn find(http: &reqwest::Client, data_dir: &Path, track: &Track) -> Opt
     if let Ok(url) = std::env::var("YTM_CANVAS") {
         return Some(url);
     }
-    let now = now_secs();
+    let now = crate::unix_secs();
     if let Some(e) = with_index(data_dir, |i| i.songs.get(&track.id).filter(|e| e.fresh(now)).cloned()) {
         return e.clip;
     }
     let clip = apple(http, track).await;
     log::info!("animated cover of {}: {}", track.id, if clip.is_some() { "found" } else { "none" });
-    with_index(data_dir, |i| {
+    let snapshot = with_index(data_dir, |i| {
         // Offline or a hiccup: the clip already known stays.
         if clip.is_some() || i.songs.get(&track.id).is_none_or(|e| e.clip.is_none()) {
             i.songs.insert(track.id.clone(), Entry { clip: clip.clone(), at: now });
@@ -241,21 +237,14 @@ pub async fn find(http: &reqwest::Client, data_dir: &Path, track: &Track) -> Opt
                 i.songs.remove(&k);
             }
         }
+        serde_json::to_vec(&i.songs).ok().map(|b| (i.path.clone(), b))
     });
-    let dir = data_dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        static WRITE_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = with_index(&dir, |i| serde_json::to_vec(&i.songs).ok().map(|b| (i.path.clone(), b)));
-        if let Some((path, bytes)) = snapshot {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(&path, &bytes);
-            }
+    if let Some((path, bytes)) = snapshot {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
-    })
-    .await;
+    }
     clip.or_else(|| with_index(data_dir, |i| i.songs.get(&track.id).and_then(|e| e.clip.clone())))
 }
 
@@ -332,13 +321,11 @@ fn media(playlist: &str) -> Option<(String, Vec<String>)> {
 fn head_len(file: &[u8]) -> usize {
     let mut at = 0;
     while let Some(size) = file.get(at..at + 8).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize) {
-        let Some(end) = at.checked_add(size) else { break };
-        if size < 8 || end > file.len() {
+        if size < 8 || at + size > file.len() {
             break;
         }
-        let kind = &file[at + 4..at + 8];
-        at = end;
-        if kind == b"moov" {
+        at += size;
+        if &file[at - size + 4..at - size + 8] == b"moov" {
             return at;
         }
     }
@@ -348,73 +335,44 @@ fn head_len(file: &[u8]) -> usize {
 /// The last clip loaded: an album's songs often share one, and it needn't be fetched again.
 static LAST: Mutex<Option<(String, u32, Arc<Clip>)>> = Mutex::new(None);
 
-/// Drops the cached animated cover clip to reclaim memory while idle or hidden.
-pub fn clear_cache() {
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
 /// Fetches the clip at `url` (an HLS playlist), in the rendition for `side` px.
 pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Result<Arc<Clip>> {
-    if let Some((_, _, clip)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(u, s, _)| u == url && *s == side) {
+    if let Some((_, _, clip)) = LAST.lock().unwrap().as_ref().filter(|(u, s, _)| u == url && *s == side) {
         return Ok(clip.clone());
     }
-    const MAX_PLAYLIST_BYTES: usize = 1024 * 1024;
-    const MAX_CLIP_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_CLIP_FILES: usize = 64;
-    let ensure_https = |u: &url::Url| -> anyhow::Result<()> {
-        anyhow::ensure!(u.scheme() == "https", "animated cover URL must use https");
-        Ok(())
-    };
-    let fetch_limited = |u: url::Url, timeout: Duration, limit: usize| async move {
-        ensure_https(&u)?;
-        let mut resp = http.get(u).header("User-Agent", UA).timeout(timeout).send().await?.error_for_status()?;
-        ensure_https(resp.url())?;
-        if resp.content_length().is_some_and(|n| n > limit as u64) {
-            anyhow::bail!("animated cover response exceeded size limit");
-        }
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            if buf.len().saturating_add(chunk.len()) > limit {
-                anyhow::bail!("animated cover response exceeded size limit");
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        anyhow::Ok(buf)
-    };
     let base = url::Url::parse(url)?;
-    ensure_https(&base)?;
+    let text = |u: url::Url| async move { anyhow::Ok(http.get(u).header("User-Agent", UA).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.text().await?) };
+    let bytes = |u: url::Url| async move { anyhow::Ok(http.get(u).header("User-Agent", UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.bytes().await?.to_vec()) };
     let mut playlist_url = base.clone();
-    let mut playlist = String::from_utf8(fetch_limited(base.clone(), Duration::from_secs(20), MAX_PLAYLIST_BYTES).await?)?;
+    let mut playlist = text(base.clone()).await?;
     let all = variants(&playlist);
     if !all.is_empty() {
         let v = pick(&all, side).ok_or_else(|| anyhow::anyhow!("no H.264 rendition"))?;
         log::info!("animated cover: {}px rendition of {} for {side}px", v.side, all.len());
         playlist_url = base.join(&v.uri)?;
-        ensure_https(&playlist_url)?;
-        playlist = String::from_utf8(fetch_limited(playlist_url.clone(), Duration::from_secs(20), MAX_PLAYLIST_BYTES).await?)?;
+        playlist = text(playlist_url.clone()).await?;
     }
     let (init, files) = media(&playlist).ok_or_else(|| anyhow::anyhow!("not fragmented MP4"))?;
-    anyhow::ensure!(files.len() <= MAX_CLIP_FILES, "animated cover has too many segments");
     let mut out = Vec::with_capacity(files.len());
-    let mut total_bytes = 0usize;
     for f in &files {
-        let remain = MAX_CLIP_BYTES.saturating_sub(total_bytes);
-        let seg = fetch_limited(playlist_url.join(f)?, Duration::from_secs(30), remain).await?;
-        total_bytes = total_bytes.saturating_add(seg.len());
-        out.push(seg);
+        out.push(bytes(playlist_url.join(f)?).await?);
     }
     // In one of those files, the init segment is at its start: only that much of it again.
     let init = match files.iter().position(|f| *f == init) {
         Some(i) => out[i][..head_len(&out[i])].to_vec(),
-        None => {
-            let remain = MAX_CLIP_BYTES.saturating_sub(total_bytes);
-            fetch_limited(playlist_url.join(&init)?, Duration::from_secs(30), remain).await?
-        }
+        None => bytes(playlist_url.join(&init)?).await?,
     };
     log::info!("animated cover: {} file(s), {} KB", files.len(), out.iter().map(Vec::len).sum::<usize>() / 1024);
     let clip = Arc::new(Clip { init, segments: out });
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_owned(), side, clip.clone()));
+    *LAST.lock().unwrap() = Some((url.to_owned(), side, clip.clone()));
     Ok(clip)
+}
+
+/// Evict the cached animated cover clip to free memory when idling or minimizing to tray.
+pub fn clear_cache() {
+    if let Ok(mut last) = LAST.lock() {
+        *last = None;
+    }
 }
 
 #[cfg(test)]

@@ -70,15 +70,13 @@ impl Limiter {
     /// One sample in (channel `channel` of the frame), the one from `LOOKAHEAD_MS`
     /// earlier out.
     pub fn process(&mut self, s: f32, channel: usize) -> f32 {
-        let s = if s.is_finite() { s } else { 0.0 };
         let out = std::mem::replace(&mut self.delay[self.at], s);
         self.at = (self.at + 1) % self.delay.len();
         self.peak = self.peak.max(s.abs());
-        let gain = self.gain;
         if channel + 1 >= self.channels {
             self.end_frame();
         }
-        (out * gain).clamp(-1.0, 1.0)
+        (out * self.gain).clamp(-1.0, 1.0)
     }
 
     fn end_frame(&mut self) {

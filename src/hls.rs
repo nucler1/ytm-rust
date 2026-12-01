@@ -1,10 +1,14 @@
-//! HLS audio: YouTube's itag 234, the AAC of itag 140 cut into ~7 s segments, each
-//! an ID3 tag (its start time) and then ADTS frames (Apple's "packed audio").
+//! HLS audio comes as Apple's packed audio (an ID3 timestamp followed by ADTS
+//! frames) or as AAC multiplexed into Safari's MPEG-TS video segments.
 //!
 //! The visionOS player's progressive URLs are refused past 1 MiB where YouTube asks
 //! that client for a PO token (an experiment some networks get, Oct 2026); its HLS
 //! segments aren't. The segments are the buffer's blocks (`stream::Shared::segmented`),
 //! and this reads their frames in order and decodes them with Symphonia's AAC decoder.
+
+mod transport;
+
+pub(crate) use transport::unpack_audio;
 
 use std::num::NonZero;
 use std::ops::Range;
@@ -18,6 +22,49 @@ use symphonia::core::formats::Packet;
 use symphonia::default::codecs::AacDecoder;
 
 use crate::stream::StreamReader;
+
+pub(crate) struct MediaPlaylist {
+    pub segments: Vec<(f64, String)>,
+    pub duration: f64,
+}
+
+pub(crate) fn media_playlist(base: &reqwest::Url, text: &str) -> anyhow::Result<MediaPlaylist> {
+    let mut segments = Vec::new();
+    let mut duration = 0.0;
+    let mut pending = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("#EXTINF:") {
+            anyhow::ensure!(pending.is_none(), "HLS duration has no segment");
+            let seconds = value.split(',').next().unwrap_or_default().trim().parse::<f64>()?;
+            anyhow::ensure!(seconds.is_finite() && seconds >= 0.0, "invalid HLS segment duration");
+            pending = Some(seconds);
+        } else if !line.starts_with('#') && !line.is_empty() {
+            let seconds = pending.take().ok_or_else(|| anyhow::anyhow!("HLS segment has no duration"))?;
+            let url = base.join(line)?;
+            anyhow::ensure!(matches!(url.scheme(), "http" | "https"), "unsupported HLS segment URL");
+            segments.push((duration, url.into()));
+            duration += seconds;
+        }
+    }
+    anyhow::ensure!(pending.is_none(), "HLS duration has no segment");
+    anyhow::ensure!(duration.is_finite() && duration > 0.0, "empty HLS audio playlist");
+    Ok(MediaPlaylist { segments, duration })
+}
+
+pub(crate) async fn safari_playlist(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::Result<(Vec<(f64, String)>, u64)> {
+    let response = http.get(url).header("User-Agent", ua).timeout(Duration::from_secs(8))
+        .send().await.and_then(reqwest::Response::error_for_status).map_err(reqwest::Error::without_url)?;
+    let base = response.url().clone();
+    let text = response.text().await.map_err(reqwest::Error::without_url)?;
+    anyhow::ensure!(text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST"), "Safari returned an unfinished HLS playlist");
+    anyhow::ensure!(!text.lines().map(str::trim).any(|line| {
+        line.starts_with("#EXT-X-MAP:") || line.starts_with("#EXT-X-BYTERANGE:")
+            || line.strip_prefix("#EXT-X-KEY:").is_some_and(|key| key != "METHOD=NONE")
+    }), "unsupported Safari HLS playlist");
+    let playlist = media_playlist(&base, &text)?;
+    let duration_ms = (playlist.duration * 1000.0).round() as u64;
+    Ok((playlist.segments, duration_ms))
+}
 
 /// AAC's sample rates, by ADTS index.
 const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
@@ -38,7 +85,7 @@ struct Adts {
 
 /// The ADTS frame at `off` in `data`, if one starts there and fits.
 fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
-    let h = data.get(off..off.checked_add(7)?)?;
+    let h = data.get(off..off + 7)?;
     // Sync word, then layer 0.
     if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
         return None;
@@ -49,11 +96,10 @@ fn adts_at(data: &[u8], off: usize) -> Option<Adts> {
     let channels = (((h[2] & 1) << 2) | (h[3] >> 6)) as u16;
     let len = (((h[3] & 3) as usize) << 11) | ((h[4] as usize) << 3) | ((h[5] as usize) >> 5);
     // One AAC frame per ADTS frame, as YouTube writes them.
-    let end = off.checked_add(len)?;
-    if len < header || end > data.len() || h[6] & 3 != 0 {
+    if len < header || off + len > data.len() || h[6] & 3 != 0 {
         return None;
     }
-    Some(Adts { payload: off + header..end, rate, channels, next: end })
+    Some(Adts { payload: off + header..off + len, rate, channels, next: off + len })
 }
 
 /// Where a segment's frames start (after its ID3 tag), and the start time the tag gives.
@@ -63,7 +109,7 @@ fn id3(data: &[u8]) -> (usize, Option<f64>) {
     }
     let size = data[6..10].iter().fold(0usize, |n, &b| (n << 7) | (b & 0x7F) as usize);
     let footer = if data[5] & 0x10 != 0 { 10 } else { 0 };
-    let end = 10usize.saturating_add(size).saturating_add(footer).min(data.len());
+    let end = (10 + size + footer).min(data.len());
     let tag = &data[10..end];
     let ts = tag.windows(TIMESTAMP_OWNER.len()).position(|w| w == TIMESTAMP_OWNER).and_then(|i| {
         let b = tag.get(i + TIMESTAMP_OWNER.len()..i + TIMESTAMP_OWNER.len() + 8)?;
@@ -105,10 +151,9 @@ pub struct HlsSource {
 impl HlsSource {
     /// Reads the first segment for the stream's format, so it opens once that's here.
     pub fn new(mut reader: StreamReader, starts: Arc<[f64]>, duration_ms: u64) -> anyhow::Result<Self> {
-        anyhow::ensure!(!starts.is_empty(), "empty HLS playlist");
         let data = reader.block_at(0)?;
         let (off, base) = id3(&data);
-        let first = (off..data.len().min(off.saturating_add(4096))).find_map(|o| adts_at(&data, o)).ok_or_else(|| anyhow::anyhow!("no AAC frames in the first HLS segment"))?;
+        let first = (off..data.len().min(off + 4096)).find_map(|o| adts_at(&data, o)).ok_or_else(|| anyhow::anyhow!("no AAC frames in the first HLS segment"))?;
         let (rate, channels) = (first.rate, first.channels);
         anyhow::ensure!(matches!(channels, 1 | 2), "{channels}-channel AAC isn't supported");
         let mut params = CodecParameters::new();
@@ -142,16 +187,8 @@ impl HlsSource {
         let (off, ts) = id3(&self.data);
         self.off = off;
         Some(match (ts, self.base) {
-            (Some(t), Some(b)) => {
-                // 33-bit 90 kHz MPEG timestamps wrap every ~26.5 hours.
-                const WRAP: f64 = (1u64 << 33) as f64 / 90_000.0;
-                let mut dt = t - b;
-                if dt < -WRAP / 2.0 {
-                    dt += WRAP;
-                }
-                dt
-            }
-            _ => *self.starts.get(k)?,
+            (Some(t), Some(b)) => t - b,
+            _ => self.starts[k],
         })
     }
 
@@ -159,10 +196,6 @@ impl HlsSource {
     fn next_payload(&mut self) -> Option<Bytes> {
         loop {
             if let Some(f) = adts_at(&self.data, self.off) {
-                if f.channels != self.channels {
-                    self.off = f.next;
-                    continue;
-                }
                 self.off = f.next;
                 return Some(self.data.slice(f.payload));
             }
@@ -188,9 +221,6 @@ impl HlsSource {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let (spec, cap) = (*decoded.spec(), decoded.capacity() as u64);
-                    if spec.channels.count() != self.channels as usize {
-                        continue;
-                    }
                     let sb = match &mut self.samples {
                         Some(sb) if sb.capacity() >= cap as usize * spec.channels.count() => sb,
                         slot => slot.insert(SampleBuffer::new(cap, spec)),
@@ -227,7 +257,7 @@ impl Iterator for HlsSource {
 impl rodio::Source for HlsSource {
     /// A span per decoded frame, as `OpusSource` does (see there for why it ends).
     fn current_span_len(&self) -> Option<usize> {
-        Some(self.buf.len().saturating_sub(self.pos).max(self.channels as usize))
+        Some((self.buf.len() - self.pos).max(self.channels as usize))
     }
     fn channels(&self) -> rodio::ChannelCount {
         NonZero::new(self.channels).unwrap_or(NonZero::<u16>::MIN)
@@ -253,7 +283,7 @@ impl rodio::Source for HlsSource {
         self.decoder.reset();
         self.buf.clear();
         self.pos = 0;
-        self.skip = (((t - start).max(0.0) * self.rate as f64) as usize).saturating_mul(self.channels as usize);
+        self.skip = ((t - start).max(0.0) * self.rate as f64) as usize * self.channels as usize;
         Ok(())
     }
 }
@@ -311,13 +341,72 @@ mod tests {
         assert_eq!(id3(&frame(10)), (0, None));
     }
 
+    #[test]
+    fn playlist_segments_resolve_against_the_playlist() {
+        let base = reqwest::Url::parse("https://s/index.m3u8").unwrap();
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:7\n#EXTINF:7.0,\nhttps://s/0\n#EXTINF:7.0,\n1\n#EXTINF:5.04,\n/2\n#EXT-X-ENDLIST\n";
+        let playlist = media_playlist(&base, media).unwrap();
+        assert_eq!(playlist.segments, vec![(0.0, "https://s/0".to_owned()), (7.0, "https://s/1".to_owned()), (14.0, "https://s/2".to_owned())]);
+        assert_eq!(playlist.duration, 19.04);
+    }
+
+    #[test]
+    fn playlist_rejects_durations_without_segments() {
+        let base = reqwest::Url::parse("https://example.com/index.m3u8").unwrap();
+        for playlist in [
+            "#EXTM3U\n#EXTINF:7,\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST",
+            "#EXTM3U\n#EXTINF:7,\na.ts\n#EXTINF:2,\n#EXT-X-ENDLIST",
+        ] {
+            assert!(media_playlist(&base, playlist).is_err());
+        }
+    }
+
+    /// With a signed-in profile, exercise the Safari stream used when a bot check
+    /// blocks the main player. Both tracks must play past 1:00 and reach the end.
+    /// `YTM_DATA_DIR=<profile> cargo test -- --ignored safari_hls_stream_live --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn safari_hls_stream_live() {
+        use crate::{proxy, stream, webmusic, ytdlp};
+        use rodio::Source;
+
+        let dir = std::path::PathBuf::from(std::env::var_os("YTM_DATA_DIR").expect("a signed-in test profile"));
+        proxy::init(&dir);
+        let session = webmusic::Session::load(&dir).expect("a saved YouTube session");
+        let http = proxy::http();
+        for video_id in ["at-CzwFMJ7Y", "piSqk_okurY"] {
+            let meta = ytdlp::resolve(&http, &dir, &session.cookie, video_id, ytdlp::Format::SafariHls).await.unwrap();
+            let (segments, duration_ms) = safari_playlist(&http, &meta.url, &meta.user_agent).await.unwrap();
+            let (starts, urls) = segments.into_iter().unzip();
+            let shared = stream::Shared::segmented(starts, duration_ms, None, false);
+            stream::download(http.clone(), stream::Media::TransportStream(urls), meta.user_agent, shared.clone(), None).await;
+            assert!(shared.error().is_none(), "{video_id}: {:?}", shared.error());
+            assert!(shared.is_complete(), "{video_id}: incomplete audio");
+
+            let mut source = stream::decoder(shared.clone(), true).unwrap();
+            let samples_per_second = f64::from(source.channels().get()) * f64::from(source.sample_rate().get());
+            let (count, energy) = source.by_ref().fold((0, 0.0), |(count, energy), sample| (count + 1, energy + f64::from(sample).powi(2)));
+            let decoded_secs = f64::from(count) / samples_per_second;
+            println!("{video_id}: {decoded_secs:.3} s decoded of {duration_ms} ms");
+            assert!((decoded_secs - duration_ms as f64 / 1000.0).abs() < 0.25);
+            assert!(energy / f64::from(count) > 0.0001);
+            drop(source);
+
+            let mut source = stream::decoder(shared, true).unwrap();
+            source.try_seek(Duration::from_secs(80)).unwrap();
+            let remaining = source.count() as f64 / samples_per_second;
+            println!("{video_id}: {remaining:.3} s decoded after seeking to 80 s");
+            assert!((remaining - (decoded_secs - 80.0)).abs() < 0.25);
+        }
+    }
+
     /// Signed out: plays a song's HLS audio end to end, and seeks in it.
     /// `cargo test --release -- --ignored hls_stream_live --nocapture`
     #[tokio::test]
     #[ignore]
     async fn hls_stream_live() {
         use rodio::Source;
-        let api = crate::ytmapi::Api::new(&std::env::temp_dir().join("youtube-music-hls-test"));
+        let api = crate::ytmapi::Api::new(&std::env::temp_dir().join("ytm-rs-hls-test"));
         let vd = api.visitor_data(false).await.unwrap();
         let http = reqwest::Client::new();
         let s = crate::innertube::hls_audio(&http, "4RzTAS6njw4", &vd).await.unwrap();

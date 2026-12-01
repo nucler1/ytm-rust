@@ -23,7 +23,6 @@ pub(super) const MIN_UNLIKE_MS: f32 = 200.0;
 pub(super) const MAX_UNLIKE_MS: f32 = 3000.0;
 pub(super) const DEFAULT_UNLIKE_MS: f32 = 600.0;
 const UNLIKE_MS: &str = "ratings_unlike_hold_ms";
-const UNLIKE_HINT: &str = "Hold to remove like";
 
 pub(super) struct Settings {
     pub player_button: bool,
@@ -135,7 +134,7 @@ impl UnlikeHold {
                 self.phase = HoldPhase::Returning { since: now, from: 1.0 };
             }
             HoldPhase::Returning { since, from } => {
-                self.progress = from * (1.0 - (now - since).clamp(0.0, 1.0) as f32);
+                self.progress = from * (1.0 - ((now - since) / theme::secs(1.0)).clamp(0.0, 1.0) as f32);
                 if clicked {
                     self.hint_until = now + 3.0;
                 }
@@ -259,7 +258,7 @@ pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
     let anchor = ctx.layer_transform_to_global(response.layer_id).map_or(response.rect, |transform| transform * response.rect);
     let screen = ctx.content_rect();
     let text = theme::text();
-    let g = painter.layout_no_wrap(UNLIKE_HINT.to_owned(), theme::semibold(12.0), text);
+    let g = painter.layout_no_wrap(crate::tr!("settings-ratings-hold-to-remove").to_owned(), theme::semibold(12.0), text);
     let size = g.size() + vec2(16.0, 8.0);
     let left = (anchor.center().x - size.x / 2.0).min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
     let top = (anchor.top() - size.y - 4.0).max(screen.top() + 4.0);
@@ -302,13 +301,15 @@ impl Ratings {
         self.playing = None;
     }
 
-    /// Back in the window: ratings changed on another device show, but asked for again
-    /// at most every [`REFRESH_AFTER`], not on every switch back.
-    pub fn refresh_if_stale(&mut self, now: f64) {
+    /// When the window regains focus, refresh both rating sources at most every
+    /// [`REFRESH_AFTER`]. The caller reloads Liked Music when this returns true.
+    pub fn refresh_if_stale(&mut self, now: f64) -> bool {
         if now - self.refreshed_at >= REFRESH_AFTER {
             self.refresh();
             self.refreshed_at = now;
+            return true;
         }
+        false
     }
 
     pub fn invalidate(&mut self, id: &str) {
@@ -444,7 +445,7 @@ pub(super) fn row(ui: &Ui, track: &Track, liked: bool, hovered: bool) -> (Option
 
 pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, size: f32, visible: bool) {
     let disliked = app.ratings.get(&track.id) == Some(SongRating::Dislike);
-    let name = if disliked { "Remove dislike" } else { "Dislike song" };
+    let name = if disliked { crate::tr!("ui-remove-dislike") } else { crate::tr!("ui-dislike-song") };
     let resp = widgets::named(ui.interact(rect, ui.scope_id().with("dislike"), Sense::click()), name)
         .on_hover_text(name)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -639,11 +640,20 @@ mod tests {
     #[test]
     fn coming_back_to_the_window_asks_again_only_after_a_while() {
         let mut ratings = Ratings::default();
-        ratings.refresh_if_stale(REFRESH_AFTER);
+        let mut focused = false;
+        let mut refresh = |ratings: &mut Ratings, now, is_focused| {
+            super::super::window_refocused(&mut focused, is_focused) && ratings.refresh_if_stale(now)
+        };
+        assert!(!refresh(&mut ratings, 0.0, true));
+        assert!(!refresh(&mut ratings, REFRESH_AFTER - 1.0, false));
+        assert!(refresh(&mut ratings, REFRESH_AFTER, true));
         ratings.confirm("song", SongRating::Dislike);
-        ratings.refresh_if_stale(REFRESH_AFTER + 5.0);
+        assert!(!refresh(&mut ratings, REFRESH_AFTER + 4.0, false));
+        assert!(!refresh(&mut ratings, REFRESH_AFTER + 5.0, true));
         assert_eq!(ratings.get("song"), Some(SongRating::Dislike));
-        ratings.refresh_if_stale(2.0 * REFRESH_AFTER);
+        assert!(!refresh(&mut ratings, 2.0 * REFRESH_AFTER, true));
+        assert!(!refresh(&mut ratings, 2.0 * REFRESH_AFTER, false));
+        assert!(refresh(&mut ratings, 2.0 * REFRESH_AFTER, true));
         assert_eq!(ratings.get("song"), None);
     }
 
@@ -664,7 +674,7 @@ mod tests {
         use SongRating::*;
 
         let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
-        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added_by: None, pick: false, selected: None, remove: None, queue_remove: None };
+        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
         let look = &crate::preset::active().app.row_look;
         // The neutral rating is only known after the account's reply.
         for (rating, icons) in [(None, true), (Some(Indifferent), true), (Some(Like), true), (Some(Dislike), true), (Some(Indifferent), false)] {
@@ -687,8 +697,11 @@ mod tests {
                     played = widgets::track_row(ui, &track, &opts, &mut acts).clicked();
                 });
                 output.textures_delta.clear();
+                // The heart is a texture of its own, the thumbs-down another.
+                let textures = ctx.tex_manager();
                 let heart = output.shapes.iter().any(|s| {
-                    matches!(&s.shape, Shape::LineSegment { points, .. } if points.iter().all(|p| p.distance(slot) < 10.0))
+                    matches!(&s.shape, Shape::Mesh(m) if m.calc_bounds().center().distance(slot) < 1.0
+                        && textures.read().meta(m.texture_id).is_some_and(|m| m.name.starts_with("icon-heart")))
                 });
                 (slot, row_middle, heart, played, acts)
             };

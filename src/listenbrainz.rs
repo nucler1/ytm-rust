@@ -7,8 +7,10 @@
 //! next one.
 
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+
+use crate::scrobble_store::{Credentials, QueueFile, Vault};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,8 +19,6 @@ const ROOT: &str = "https://api.listenbrainz.org/1/";
 const VAULT: &str = "listenbrainz";
 /// ListenBrainz takes up to 1000 listens per request; this keeps each one small.
 const BATCH: usize = 100;
-/// Cap on offline listens kept on disk so a long outage doesn't grow unbounded.
-const MAX_QUEUE: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Listen {
@@ -38,151 +38,209 @@ struct Session {
 }
 
 struct State {
-    session: Option<Session>,
+    session: Option<Arc<Session>>,
     data_dir: PathBuf,
     queue: Vec<Listen>,
+    credentials: Arc<dyn Credentials>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { session: None, data_dir: PathBuf::new(), queue: Vec::new() }));
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { session: None, data_dir: PathBuf::new(), queue: Vec::new(), credentials: Arc::new(Vault) }));
 /// One send at a time, so a queued listen never goes out twice.
 static SENDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Load the saved token and any listens still waiting to be sent.
 pub fn init(data_dir: &Path) {
-    let session = crate::vault::get(VAULT, data_dir).and_then(|b| {
+    *STATE.lock().unwrap() = load_state(data_dir, Arc::new(Vault));
+}
+
+fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
+    let session = credentials.get(VAULT, data_dir).and_then(|b| {
         let s = String::from_utf8(b).ok()?;
         let (name, token) = s.split_once('\n')?;
-        Some(Session { name: name.to_owned(), token: token.to_owned() })
+        if name.trim().is_empty() || token.trim().is_empty() {
+            return None;
+        }
+        Some(Arc::new(Session { name: name.to_owned(), token: token.to_owned() }))
     });
-    let mut queue: Vec<Listen> = std::fs::read(data_dir.join("listenbrainz_queue.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if queue.len() > MAX_QUEUE {
-        let drop_n = queue.len() - MAX_QUEUE;
-        queue.drain(..drop_n);
-    }
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = State { session, data_dir: data_dir.to_owned(), queue };
+    let queue = match QueueFile(data_dir.join("listenbrainz_queue.json")).restore(session.as_ref().map(|s| s.name.as_str())) {
+        Ok(queue) => queue,
+        Err(e) => {
+            log::warn!("listenbrainz: couldn't restore queued plays: {e:#}");
+            Vec::new()
+        }
+    };
+    State { session, data_dir: data_dir.to_owned(), queue, credentials }
 }
 
 /// The connected ListenBrainz user.
 pub fn user() -> Option<String> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).session.as_ref().map(|s| s.name.clone())
+    STATE.lock().unwrap().session.as_ref().map(|s| s.name.clone())
 }
 
 pub fn sign_out() {
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.session = None;
+    disconnect(&mut STATE.lock().unwrap());
+}
+
+fn disconnect(st: &mut State) {
     st.queue.clear();
-    save_queue(&st);
-    crate::vault::delete(VAULT, &st.data_dir);
+    persist_queue(st);
+    st.session = None;
+    st.credentials.delete(VAULT, &st.data_dir);
+}
+
+/// Save a new login and return its queue. Runs without `STATE` held, since the keyring
+/// can wait on an unlock prompt.
+fn save_session(data_dir: &Path, credentials: &dyn Credentials, session: &Session) -> anyhow::Result<Vec<Listen>> {
+    anyhow::ensure!(!session.name.trim().is_empty() && !session.token.trim().is_empty(), "listenbrainz: incomplete session");
+    // Drop any ownerless queue before startup could recover it with the new credentials.
+    let queue = QueueFile(data_dir.join("listenbrainz_queue.json")).prepare(&session.name)?;
+    credentials.set(VAULT, data_dir, format!("{}\n{}", session.name, session.token).as_bytes())?;
+    Ok(queue)
+}
+
+fn use_session(st: &mut State, session: Session, queue: Vec<Listen>) {
+    // A same-account reconnect keeps the live queue, including unsaved changes.
+    if st.session.as_ref().is_none_or(|old| old.name != session.name) {
+        st.queue = queue;
+    }
+    st.session = Some(Arc::new(session));
+}
+
+fn is_current(st: &State, session: &Arc<Session>) -> bool {
+    st.session.as_ref().is_some_and(|current| Arc::ptr_eq(current, session))
 }
 
 /// Check the user token with ListenBrainz and keep it. Returns the account name.
 pub async fn connect(http: &reqwest::Client, token: &str) -> anyhow::Result<String> {
     let token = token.trim();
-    anyhow::ensure!(!token.is_empty(), "paste your user token first");
-    let resp = http.get(format!("{ROOT}validate-token")).header("Authorization", format!("Token {token}")).timeout(Duration::from_secs(20)).send().await?;
-    let resp = if resp.status().is_server_error() { resp.error_for_status()? } else { resp };
-    let mut resp = resp;
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        anyhow::ensure!(buf.len().saturating_add(chunk.len()) <= 1024 * 1024, "ListenBrainz reply too large");
-        buf.extend_from_slice(&chunk);
-    }
-    let v: Value = serde_json::from_slice(&buf)?;
+    anyhow::ensure!(!token.is_empty(), crate::tr!("settings-listenbrainz-token-missing"));
+    let v: Value = http.get(format!("{ROOT}validate-token")).header("Authorization", format!("Token {token}")).timeout(Duration::from_secs(20)).send().await?.json().await?;
     if !v["valid"].as_bool().unwrap_or(false) {
-        anyhow::bail!("ListenBrainz didn't accept that token");
+        anyhow::bail!(crate::tr!("settings-listenbrainz-token-refused"));
     }
     let name = v["user_name"].as_str().unwrap_or_default().to_owned();
-    let data_dir = STATE.lock().unwrap_or_else(|e| e.into_inner()).data_dir.clone();
-    crate::vault::set(VAULT, &data_dir, format!("{name}\n{token}").as_bytes())?;
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).session = Some(Session { name: name.clone(), token: token.to_owned() });
+    let session = Session { name: name.clone(), token: token.to_owned() };
+    let (data_dir, credentials) = {
+        let st = STATE.lock().unwrap();
+        (st.data_dir.clone(), st.credentials.clone())
+    };
+    let queue = save_session(&data_dir, credentials.as_ref(), &session)?;
+    use_session(&mut STATE.lock().unwrap(), session, queue);
     log::info!("listenbrainz: connected as {name}");
     Ok(name)
 }
 
-pub async fn now_playing(http: &reqwest::Client, l: &Listen) {
-    let Some(token) = token() else { return };
-    let body = json!({ "listen_type": "playing_now", "payload": [{ "track_metadata": metadata(l) }] });
-    match submit(http, &token, &body).await {
-        Ok(()) => log::debug!("listenbrainz: playing now {} - {}", l.artist, l.track),
-        Err(e) => log::warn!("listenbrainz: playing now failed: {e:#}"),
+pub fn now_playing(http: &reqwest::Client, s: &Listen) -> impl Future<Output = ()> + Send + 'static {
+    let (http, s) = (http.clone(), s.clone());
+    now_playing_with(&STATE, move |session| async move { send_now_playing(&http, &s, &session).await })
+}
+
+fn now_playing_with<F: Future<Output = anyhow::Result<()>> + Send>(state: &Mutex<State>, send: impl FnOnce(Arc<Session>) -> F + Send) -> impl Future<Output = ()> + Send {
+    let session = state.lock().unwrap().session.clone();
+    async move {
+        let Some(session) = session else { return };
+        if !is_current(&state.lock().unwrap(), &session) {
+            log::debug!("listenbrainz: skipping now playing from a replaced session");
+            return;
+        }
+        match send(session).await {
+            Ok(()) => log::debug!("listenbrainz: now playing sent"),
+            Err(e) => log::warn!("listenbrainz: now playing failed: {e:#}"),
+        }
     }
+}
+
+async fn send_now_playing(http: &reqwest::Client, s: &Listen, session: &Session) -> anyhow::Result<()> {
+    let body = json!({ "listen_type": "playing_now", "payload": [{ "track_metadata": metadata(s) }] });
+    submit(http, &session.token, &body).await
 }
 
 /// Submit `l`, along with any earlier listens still waiting.
-pub async fn listen(http: &reqwest::Client, l: Listen) {
-    let _sending = SENDING.lock().await;
-    let token = {
-        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(token) = st.session.as_ref().map(|s| s.token.clone()) else { return };
-        st.queue.push(l);
-        if st.queue.len() > MAX_QUEUE {
-            let drop_n = st.queue.len() - MAX_QUEUE;
-            st.queue.drain(..drop_n);
+pub fn listen(http: &reqwest::Client, l: Listen) -> impl Future<Output = ()> + Send + 'static {
+    let http = http.clone();
+    listen_with(&STATE, &SENDING, l, move |batch, session| {
+        let http = http.clone();
+        async move { submit(&http, &session.token, &listens_body(&batch)).await }
+    })
+}
+
+/// Capture the session now, before the returned future is spawned or waits its turn.
+fn listen_with<F: Future<Output = anyhow::Result<()>> + Send>(
+    state: &Mutex<State>,
+    sending: &tokio::sync::Mutex<()>,
+    l: Listen,
+    mut send: impl FnMut(Vec<Listen>, Arc<Session>) -> F + Send,
+) -> impl Future<Output = ()> + Send {
+    let session = state.lock().unwrap().session.clone();
+    async move {
+        let Some(session) = session else { return };
+        {
+            let mut st = state.lock().unwrap();
+            if !is_current(&st, &session) {
+                log::debug!("listenbrainz: ignoring work from a replaced session");
+                return;
+            }
+            st.queue.push(l);
+            persist_queue(&st);
         }
-        token
-    };
-    loop {
-        let batch: Vec<Listen> = STATE.lock().unwrap_or_else(|e| e.into_inner()).queue.iter().take(BATCH).cloned().collect();
-        if batch.is_empty() {
-            break;
-        }
-        match submit(http, &token, &listens_body(&batch)).await {
-            Ok(()) => log::info!("listenbrainz: submitted {} listen(s)", batch.len()),
-            Err(e) => match e.downcast_ref::<ApiError>().map(|e| e.0) {
-                // The token was reset on listenbrainz.org.
-                Some(401) => {
-                    if self::token().as_deref() == Some(token.as_str()) {
+        // Persist even while another request owns the transport lock.
+        let _sending = sending.lock().await;
+        loop {
+            let batch: Vec<Listen> = {
+                let st = state.lock().unwrap();
+                if !is_current(&st, &session) {
+                    log::debug!("listenbrainz: skipping queued work from a replaced session");
+                    return;
+                }
+                st.queue.iter().take(BATCH).cloned().collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let count = batch.len();
+            let result = send(batch, session.clone()).await;
+            let mut st = state.lock().unwrap();
+            // Check and apply the result under one lock, including revoked tokens.
+            if !is_current(&st, &session) {
+                log::debug!("listenbrainz: ignoring a response from a replaced session");
+                return;
+            }
+            match result {
+                Ok(()) => log::info!("listenbrainz: submitted {count} listen(s)"),
+                Err(e) => match e.downcast_ref::<ApiError>().map(|e| e.0) {
+                    // The token was reset on listenbrainz.org.
+                    Some(401) => {
                         log::warn!("listenbrainz: token no longer valid; disconnecting");
-                        sign_out();
+                        disconnect(&mut st);
+                        break;
                     }
-                    break;
-                }
-                // ListenBrainz will never take these: don't let them hold up the rest.
-                Some(400) => log::warn!("listenbrainz: dropping {} rejected listen(s): {e:#}", batch.len()),
-                // Offline, rate limited or ListenBrainz trouble: keep them for next time.
-                _ => {
-                    log::warn!("listenbrainz: submit failed, keeping {} for later: {e:#}", batch.len());
-                    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.session.as_ref().map(|s| s.token.as_str()) == Some(token.as_str()) {
-                        save_queue(&st);
+                    // ListenBrainz will never take these: don't let them hold up the rest.
+                    Some(400) => log::warn!("listenbrainz: dropping {count} rejected listen(s): {e:#}"),
+                    // Offline, rate limited or ListenBrainz trouble: keep them for next time.
+                    _ => {
+                        log::warn!("listenbrainz: submit failed, keeping {count} for later: {e:#}");
+                        break;
                     }
-                    break;
-                }
-            },
+                },
+            }
+            st.queue.drain(..count);
+            persist_queue(&st);
         }
-        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if st.session.as_ref().map(|s| s.token.as_str()) != Some(token.as_str()) {
-            break;
-        }
-        let n = batch.len().min(st.queue.len());
-        st.queue.drain(..n);
-        save_queue(&st);
     }
 }
 
-fn token() -> Option<String> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).session.as_ref().map(|s| s.token.clone())
-}
-
-fn save_queue(st: &State) {
-    let path = st.data_dir.join("listenbrainz_queue.json");
-    if st.queue.is_empty() {
-        let _ = std::fs::remove_file(path);
-    } else if let Ok(json) = serde_json::to_vec(&st.queue) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::write(&path, &json);
-        }
+fn persist_queue(st: &State) {
+    if let Some(session) = &st.session
+        && let Err(e) = QueueFile(st.data_dir.join("listenbrainz_queue.json")).save(&session.name, &st.queue)
+    {
+        log::warn!("listenbrainz: couldn't save queued plays: {e:#}");
     }
 }
 
 fn metadata(l: &Listen) -> Value {
     let mut info = json!({
-        "media_player": "YouTube Music",
-        "submission_client": "YouTube Music",
+        "media_player": "ytm-rs",
+        "submission_client": "ytm-rs",
         "submission_client_version": env!("CARGO_PKG_VERSION"),
         "music_service": "music.youtube.com",
         "music_service_name": "YouTube Music",
@@ -221,17 +279,15 @@ async fn submit(http: &reqwest::Client, token: &str, body: &Value) -> anyhow::Re
     if status.is_success() {
         return Ok(());
     }
-    let mut resp = resp;
-    let mut raw = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let take = chunk.len().min(65_536usize.saturating_sub(raw.len()));
-        raw.extend_from_slice(&chunk[..take]);
-        if raw.len() >= 65_536 {
-            break;
-        }
-    }
-    let v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let v: Value = resp.json().await.unwrap_or_default();
     Err(ApiError(status.as_u16(), v["error"].as_str().unwrap_or(status.canonical_reason().unwrap_or_default()).to_owned()).into())
+}
+
+#[cfg(test)]
+mod race_tests {
+    crate::scrobble_tests::service_tests!(listen_with, token, "listenbrainz_queue.json", 401, (), true,
+        Listen { video_id: "test".into(), }
+    );
 }
 
 #[cfg(test)]

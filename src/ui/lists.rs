@@ -10,6 +10,8 @@ use crate::model::Track;
 
 /// Liked Music's playlist id.
 pub const LIKED_MUSIC: &str = "LM";
+/// Library › Songs: every song saved to the library, kept as a list like Liked Music.
+pub const LIBRARY_SONGS: &str = crate::ytm::LIBRARY_SONGS;
 
 /// Going back to a kept album or playlist reloads it when it's older than this. Edits
 /// made here show at once anyway, and a Spotify transfer reloads Liked Music when done.
@@ -53,8 +55,8 @@ pub struct Opened {
     pub c: Collection,
     /// The load it came from; only that load's next pages are added.
     pub load: u64,
-    /// When that load came in.
-    at: Instant,
+    /// When that load came in; `None` once it's outdated (Settings › Song info changed).
+    at: Option<Instant>,
     /// All of it came. A load that failed partway keeps what came, which isn't the whole
     /// playlist: "the end" of it isn't the playlist's.
     pub complete: bool,
@@ -224,7 +226,7 @@ impl Lists {
     /// Opening an album or playlist page: loaded unless a copy from the last few minutes is kept.
     pub fn visit(&mut self, id: &str, album: bool, now: Instant) -> Option<Start> {
         // One that didn't all come in is tried again right away.
-        match self.get(id).filter(|o| o.complete).map(|o| now.saturating_duration_since(o.at)) {
+        match self.get(id).filter(|o| o.complete).and_then(|o| o.at).map(|at| now.saturating_duration_since(at)) {
             Some(age) if age <= REFRESH_EVERY => {
                 log::debug!("list {id}: kept copy is {age:?} old, not reloading");
                 None
@@ -247,7 +249,7 @@ impl Lists {
         }
         let id = c.id.clone();
         log::debug!("list {id}: load {load} in, {sent} songs sent, {} after local edits, more={more}", c.tracks.len());
-        let at = Instant::now();
+        let at = Some(Instant::now());
         let complete = !more;
         match self.opened.iter_mut().find(|o| o.c.id == id) {
             Some(o) => *o = Opened { c, load, at, complete },
@@ -426,6 +428,11 @@ impl Lists {
         self.opened.retain(|o| o.c.id != id);
         self.running.remove(id);
         self.moves.remove(id);
+    }
+
+    /// Settings › Song info changed: each kept copy is loaded again, in the new language, when it's next opened.
+    pub fn outdate(&mut self) {
+        self.opened.iter_mut().for_each(|o| o.at = None);
     }
 
     /// Another account: everything goes but the edits.
@@ -760,6 +767,34 @@ mod tests {
         let items: Vec<(String, String)> = gone.iter().map(|t| (t.track.id.clone(), t.set_id.clone().unwrap())).collect();
         lists.edits.remove(id, &items);
         gone
+    }
+
+    #[test]
+    fn liking_a_guests_queue_entry_keeps_only_the_song() {
+        use super::super::queue::{Entry, Queue, Repeat};
+        use crate::jam::QueueEntry;
+
+        let song = track("guest-song");
+        let mut queue = Queue::new(Repeat::Off);
+        queue.enqueue(Entry::new(song.clone(), Some(QueueEntry::new("guest".into(), Some("Alice".into())))));
+
+        let mut lists = Lists::default();
+        let load = start(&mut lists, LIKED_MUSIC);
+        lists.arrived(load, collection(LIKED_MUSIC, &[]), false, &[]).unwrap();
+        lists.set_liked(std::slice::from_ref(queue.current().unwrap()), true);
+        let liked = &lists.get(LIKED_MUSIC).unwrap().c.tracks;
+        assert_eq!(liked.as_slice(), std::slice::from_ref(&song));
+
+        let (saved, index) = queue.saved().unwrap();
+        assert_eq!(saved, *liked);
+        assert_eq!(queue.songs_once(), *liked);
+        let saved = serde_json::to_string(&saved).unwrap();
+        assert_eq!(saved, serde_json::to_string(&[song]).unwrap());
+
+        queue.adopt(serde_json::from_str(&saved).unwrap(), index, None);
+        assert!(queue.current_entry().unwrap().jam.is_none());
+        assert!(queue.replace(liked.clone(), 0, None));
+        assert!(queue.current_entry().unwrap().jam.is_none());
     }
 
     #[test]

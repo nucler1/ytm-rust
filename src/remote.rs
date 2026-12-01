@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
@@ -24,7 +24,6 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 pub const PORT: u16 = 26540;
 
 const MAX_MESSAGE: usize = 4096;
-const MAX_PENDING_CMDS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,7 +94,7 @@ pub struct Remote {
 
 impl Remote {
     pub fn new() -> Self {
-        let (cmd_tx, cmds) = bounded(MAX_PENDING_CMDS);
+        let (cmd_tx, cmds) = unbounded();
         let (state, rx) = watch::channel(Snapshot::default());
         drop(rx);
         Self {
@@ -218,9 +217,10 @@ fn socket_config() -> WebSocketConfig {
 #[allow(clippy::result_large_err)]
 fn reject_browser_origin(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
     if request.headers().contains_key(http::header::ORIGIN) {
-        let mut resp = http::Response::new(Some("browser origins are not allowed".into()));
-        *resp.status_mut() = http::StatusCode::FORBIDDEN;
-        return Err(resp);
+        return Err(http::Response::builder()
+            .status(http::StatusCode::FORBIDDEN)
+            .body(Some("browser origins are not allowed".into()))
+            .expect("403 response"));
     }
     Ok(response)
 }
@@ -231,29 +231,14 @@ async fn accept_loop(
     cmds: Sender<Cmd>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => {
-                log::warn!("remote listener accept error: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        let permit = match sem.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                log::warn!("remote listener: connection limit reached");
-                drop(stream);
-                continue;
-            }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
         };
         let state = state.clone();
         let cmds = cmds.clone();
         let wake = wake.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             if let Err(e) = handle(stream, state, cmds, wake).await {
                 log::debug!("remote client: {e}");
             }
@@ -267,25 +252,15 @@ async fn handle(
     cmds: Sender<Cmd>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let ws = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
-            reject_browser_origin,
-            Some(socket_config()),
-        ),
+    let ws = tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        reject_browser_origin,
+        Some(socket_config()),
     )
-    .await
-    {
-        Ok(res) => res?,
-        Err(_) => return Err(tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake timed out"))),
-    };
+    .await?;
     let (mut write, mut read) = ws.split();
     let snap = state.borrow_and_update().clone();
-    tokio::time::timeout(std::time::Duration::from_secs(5), write.send(Message::text(snapshot_json(&snap))))
-        .await
-        .map_err(|_| tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")))?
-        ?;
+    write.send(Message::text(snapshot_json(&snap))).await?;
     loop {
         tokio::select! {
             changed = state.changed() => {
@@ -293,24 +268,18 @@ async fn handle(
                     return Ok(());
                 }
                 let snap = state.borrow_and_update().clone();
-                tokio::time::timeout(std::time::Duration::from_secs(5), write.send(Message::text(snapshot_json(&snap))))
-                    .await
-                    .map_err(|_| tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")))?
-                    ?;
+                write.send(Message::text(snapshot_json(&snap))).await?;
             }
             msg = read.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         match parse_cmd(&text) {
                             Some(cmd) => {
-                                let _ = cmds.try_send(cmd);
+                                let _ = cmds.send(cmd);
                                 wake();
                             }
                             None => log::debug!("remote: ignored {}", preview(&text)),
                         }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), write.send(Message::Pong(data))).await;
                     }
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     Some(Ok(_)) => {}
@@ -346,11 +315,10 @@ fn parse_cmd(text: &str) -> Option<Cmd> {
         "volume_down" => Cmd::VolumeDown,
         "set_volume" => {
             let n = value?.as_f64()?;
-            let val = n as f32;
-            if !val.is_finite() {
+            if !n.is_finite() {
                 return None;
             }
-            Cmd::SetVolume(val.clamp(0.0, 1.0))
+            Cmd::SetVolume(n as f32)
         }
         "like" => Cmd::Like(match value {
             None => None,
@@ -448,7 +416,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_tx, rx) = watch::channel(Snapshot::default());
-        let (cmd_tx, _cmd_rx) = bounded(MAX_PENDING_CMDS);
+        let (cmd_tx, _cmd_rx) = unbounded();
         tokio::spawn(accept_loop(listener, rx, cmd_tx, Arc::new(|| {})));
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -473,7 +441,7 @@ mod tests {
             title: "Song".into(),
             ..Snapshot::default()
         });
-        let (cmd_tx, cmd_rx) = bounded(MAX_PENDING_CMDS);
+        let (cmd_tx, cmd_rx) = unbounded();
         tokio::spawn(accept_loop(listener, rx, cmd_tx, Arc::new(|| {})));
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))

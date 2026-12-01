@@ -3,7 +3,16 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon/icon.ico");
     theme_covers();
     theme_presets();
+    // Recognize song's Core Audio tap is macOS 14.2 on: weakly, so the app still starts on
+    // older macOS, which it checks before tapping.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // Export `RTSSHooksCompatibility` from the executable so RTSS can read it.
+            println!("cargo:rustc-link-arg=/EXPORT:RTSSHooksCompatibility,DATA");
+        }
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon/icon.ico");
         res.set_manifest(MANIFEST);
@@ -57,7 +66,6 @@ fn theme_covers() {
     entries.sort();
     let mut out = String::from("&[\n");
     for p in entries {
-        println!("cargo:rerun-if-changed={}", p.display());
         let id = p.file_stem().unwrap().to_string_lossy();
         out += &format!("    ({id:?}, include_bytes!({:?}).as_slice()),\n", p.display().to_string());
     }

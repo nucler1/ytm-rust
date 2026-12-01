@@ -20,7 +20,7 @@ impl Backdrop {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None",
+            Self::None => crate::tr!("ui-none"),
             Self::Mica => "Mica",
             Self::MicaAlt => "Mica Alt",
             Self::Acrylic => "Acrylic",
@@ -70,6 +70,12 @@ pub fn shows() -> bool {
 /// Windows 11 22H2 or later, where `DWMWA_SYSTEMBACKDROP_TYPE` exists.
 #[cfg(windows)]
 pub fn supported() -> bool {
+    windows_build().is_some_and(|build| build >= 22621)
+}
+
+/// The Windows build this runs on (22000 and up is Windows 11), as the registry says.
+#[cfg(windows)]
+pub fn windows_build() -> Option<u32> {
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::w;
     let mut buf = [0u16; 16];
@@ -77,16 +83,16 @@ pub fn supported() -> bool {
     // SAFETY: an out-buffer of the size passed; the strings are static.
     let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    read.is_ok() && String::from_utf16_lossy(&buf[..len]).parse::<u32>().is_ok_and(|build| build >= 22621)
+    if read.is_err() {
+        return None;
+    }
+    String::from_utf16_lossy(&buf[..len]).parse().ok()
 }
 
 #[cfg(not(windows))]
 pub fn supported() -> bool {
     false
 }
-
-#[cfg(windows)]
-const SUBCLASS_ID: usize = 0x7974_6264;
 
 /// Note the window for `follow`, when this run has a material.
 #[cfg(windows)]
@@ -97,7 +103,7 @@ pub fn prepare(hwnd: *mut std::ffi::c_void) {
         WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the app's own window, on the thread that made it; the subclass lives as
         // long as the window.
-        if !unsafe { SetWindowSubclass(HWND(hwnd), Some(settings_changed), SUBCLASS_ID, 0) }.as_bool() {
+        if !unsafe { SetWindowSubclass(HWND(hwnd), Some(settings_changed), 0, 0) }.as_bool() {
             log::warn!("backdrop: couldn't subclass the window");
         }
     }
@@ -141,23 +147,10 @@ pub fn follow(show: bool, light: bool) {
 /// winit sets the system's light or dark on the window at every settings change, and
 /// Windows sends one for many settings: put ours back straight away, drawing or not.
 #[cfg(windows)]
-unsafe extern "system" fn settings_changed(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-    id: usize,
-    _: usize,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE};
-    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    if msg == WM_NCDESTROY {
-        unsafe { let _ = RemoveWindowSubclass(hwnd, Some(settings_changed), id); };
-        WINDOW.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
-        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    }
+unsafe extern "system" fn settings_changed(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
     // SAFETY: the window's own message, passed on as it came.
-    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    let result = unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) };
     let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
     if msg == WM_SETTINGCHANGE && last != u8::MAX {
         apply(hwnd, last);

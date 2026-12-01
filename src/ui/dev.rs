@@ -15,7 +15,7 @@ impl App {
         // When the current song started playing, and how many songs have been skipped.
         static STATE: Mutex<(Option<f64>, usize)> = Mutex::new((None, 0));
         ctx.request_repaint_after(Duration::from_millis(500));
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = STATE.lock().unwrap();
         if !self.playing() || self.buffering {
             return;
         }
@@ -91,15 +91,15 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
             REQUESTED.fetch_add(1, Ordering::Relaxed);
             let c = ctx.clone();
             ctx.request_screenshot(move |img| {
-                FRAMES.lock().unwrap_or_else(|e| e.into_inner()).push((now, img));
+                FRAMES.lock().unwrap().push((now, img));
                 c.request_repaint();
             });
             ctx.request_repaint();
         } else if now < at {
             ctx.request_repaint_after(Duration::from_secs_f64(at - now));
-        } else if FRAMES.lock().unwrap_or_else(|e| e.into_inner()).len() == n {
+        } else if FRAMES.lock().unwrap().len() == n {
             let path = std::path::PathBuf::from(path);
-            let shots = std::mem::take(&mut *FRAMES.lock().unwrap_or_else(|e| e.into_inner()));
+            let shots = std::mem::take(&mut *FRAMES.lock().unwrap());
             DONE.store(true, Ordering::Relaxed);
             std::thread::spawn(move || {
                 let t0 = shots[0].0;
@@ -134,13 +134,13 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
     enum Step {
         Move(egui::Pos2),
-        Press(egui::Pos2, bool),
+        Press(egui::Pos2, egui::PointerButton, bool),
         Resize(egui::Pos2),
         Text(&'static str),
         Key(egui::Key),
@@ -155,6 +155,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let steps = STEPS.get_or_init(|| {
         let point = |v: &str| v.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)));
+        let button = |kind: &str| if kind.starts_with('m') { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
         let mut steps = Vec::new();
         for step in script.split(';') {
             let mut parts = step.splitn(3, ':');
@@ -162,10 +163,10 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
             let value = parts.next().unwrap_or("");
             match (kind, point(value)) {
                 ("m", Some(p)) => steps.push((at, Step::Move(p))),
-                ("c", Some(p)) => steps.extend([(at, Step::Move(p)), (at + 0.2, Step::Press(p, true)), (at + 0.3, Step::Press(p, false))]),
+                ("c", Some(p)) => steps.extend([(at, Step::Move(p)), (at + 0.2, Step::Press(p, egui::PointerButton::Primary, true)), (at + 0.3, Step::Press(p, egui::PointerButton::Primary, false))]),
                 // Press and let go as two steps, with moves between them: a drag.
-                ("d", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, true))]),
-                ("u", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, false))]),
+                ("d" | "md", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), true))]),
+                ("u" | "mu", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), false))]),
                 ("r", Some(p)) => steps.push((at, Step::Resize(p))),
                 ("t", _) => steps.push((at, Step::Text(value))),
                 ("k", _) if egui::Key::from_name(&value.to_uppercase()).is_some() || value == "esc" => {
@@ -194,7 +195,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         next += 1;
         match step {
             Step::Move(p) => raw.events.push(egui::Event::PointerMoved(*p)),
-            Step::Press(p, pressed) => raw.events.push(egui::Event::PointerButton { pos: *p, button: egui::PointerButton::Primary, pressed: *pressed, modifiers: egui::Modifiers::NONE }),
+            Step::Press(p, button, pressed) => raw.events.push(egui::Event::PointerButton { pos: *p, button: *button, pressed: *pressed, modifiers: egui::Modifiers::NONE }),
             Step::Resize(p) => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(p.to_vec2())),
             Step::Text(text) => raw.events.push(egui::Event::Text((*text).to_owned())),
             // Positive scrolls down, in lines.
@@ -206,7 +207,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 }
             }
             Step::Shot(name) => {
-                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(format!("{name}.png"));
+                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -234,6 +235,11 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     }
 }
 
+/// `YTM_SCRIPT`'s `s:<name>`, as a file: `.png` added unless it's there already (#362).
+fn shot_file(name: &str) -> String {
+    if name.ends_with(".png") { name.to_owned() } else { format!("{name}.png") }
+}
+
 /// A `YTM_*` dev hook, read once: several are checked every frame.
 pub(super) fn dev_var(name: &str) -> Option<&'static str> {
     static VARS: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
@@ -255,7 +261,7 @@ pub(super) fn dev_probe(ctx: &egui::Context) {
     static LAST: Mutex<Option<egui::Pos2>> = Mutex::new(None);
     let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock().unwrap();
         if *last == Some(p) {
             return;
         }
@@ -276,7 +282,7 @@ pub(super) fn dev_memory(ctx: &egui::Context, now: f64) {
     let Some(every) = dev_var("YTM_MEM").and_then(|v| v.parse::<f64>().ok()) else { return };
     static LAST: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock().unwrap();
         if now - *last < every {
             ctx.request_repaint_after(Duration::from_secs_f64(every - (now - *last)));
             return;

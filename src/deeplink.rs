@@ -1,4 +1,4 @@
-//! Jam deep links: `youtube-music://jam/CODE`.
+//! Jam deep links: `ytm-rs://jam/CODE` and `https://grapedjuice.github.io/ytm-rs/jam/?c=CODE`.
 //!
 //! Clicking a link launches a new process with the URL as its argument. If another
 //! instance is already running, the new one hands the code over a named pipe (a Unix
@@ -15,17 +15,20 @@ static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// What a plain later launch sends instead of a code.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 const SHOW_MSG: &str = "show";
+/// What a launch at sign-in sends: the app is running already, so this one only leaves.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+const HERE_MSG: &str = "here";
 /// Older versions' updater relaunches with this: the old copy may still be exiting, so
 /// don't hand over to it. (Relaunches now wait for it to exit: see `update::wait_for_predecessor`.)
 const RELAUNCH_FLAG: &str = "--relaunch";
 
 /// The room code in a launch argument, if it is a jam link:
-/// `youtube-music://jam/CODE[/]` (any case) or with `?c=CODE`.
+/// `ytm-rs://jam/CODE[/]` (any case) or the https share link with `?c=CODE`.
 pub fn parse(arg: &str) -> Option<String> {
     let arg = arg.trim().trim_matches('"');
     let (scheme, rest) = arg.split_once("://")?;
     let rest = rest.split('#').next().unwrap_or("");
-    if scheme.eq_ignore_ascii_case("ytm-rs") || scheme.eq_ignore_ascii_case("youtube-music") || scheme.eq_ignore_ascii_case("ytmusic") {
+    if scheme.eq_ignore_ascii_case("ytm-rs") {
         // `jam/CODE`, `jam/CODE/`, or `jam/?c=CODE`.
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path = path.trim_end_matches('/');
@@ -35,6 +38,15 @@ pub fn parse(arg: &str) -> Option<String> {
         }
         if !code.is_empty() {
             return normalize(code);
+        }
+        return query_param(query, "c").and_then(normalize);
+    }
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        let (path, query) = rest.split_once('?')?;
+        let lower = path.to_ascii_lowercase();
+        let path = lower.trim_end_matches('/').trim_end_matches("/index.html");
+        if path != "grapedjuice.github.io/ytm-rs/jam" {
+            return None;
         }
         return query_param(query, "c").and_then(normalize);
     }
@@ -55,12 +67,12 @@ pub fn from_args() -> Option<String> {
 
 /// Queue a code for the UI (e.g. from the launch arguments).
 pub fn push(code: String) {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(code);
+    PENDING.lock().unwrap().push(code);
 }
 
 /// Codes received since the last call, oldest first.
 pub fn take() -> Vec<String> {
-    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *PENDING.lock().unwrap())
 }
 
 /// Whether a later launch asked for the window since the last call.
@@ -71,7 +83,7 @@ pub fn take_show() -> bool {
 /// A plain launch while another copy runs: bring that one's window up instead, so only
 /// one copy uses (and refreshes) the Google session. Two copies refreshing it apart
 /// leave one with old cookies, which Google treats as stolen and signs out. True if
-/// a running copy took it.
+/// a running copy took it. A launch at sign-in only leaves: the app's open already.
 pub fn forward_show() -> bool {
     if std::env::args_os().any(|a| a == RELAUNCH_FLAG) {
         return false;
@@ -83,7 +95,7 @@ pub fn forward_show() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    forward_to_running(SHOW_MSG)
+    forward_to_running(if crate::autostart::launched() { HERE_MSG } else { SHOW_MSG })
 }
 
 /// Per-user pipe name. A dev profile (`YTM_DATA_DIR`) gets its own, so test runs
@@ -95,7 +107,7 @@ fn pipe_name() -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    format!(r"\\.\pipe\youtube-music-jam-{user}{}", profile_suffix())
+    format!(r"\\.\pipe\ytm-rs-jam-{user}{}", profile_suffix())
 }
 
 /// Empty, or `-HASH` of a dev profile's `YTM_DATA_DIR`.
@@ -119,7 +131,7 @@ fn profile_suffix() -> String {
 fn runtime_dir(xdg: Option<std::ffi::OsString>, tmp: &std::path::Path, uid: u32) -> std::path::PathBuf {
     match xdg.map(std::path::PathBuf::from) {
         Some(dir) if dir.has_root() => dir,
-        _ => tmp.join(format!("youtube-music-{uid}")),
+        _ => tmp.join(format!("ytm-rs-{uid}")),
     }
 }
 
@@ -139,6 +151,9 @@ pub fn listen(_wake: impl Fn() + Send + 'static) {}
 
 #[cfg(not(windows))]
 pub fn register_protocol() {}
+
+#[cfg(not(windows))]
+pub fn register_protocol_for(_: &std::path::Path) {}
 
 /// The Linux version of the pipe: a Unix socket in a directory only this user can use.
 #[cfg(target_os = "linux")]
@@ -178,7 +193,7 @@ mod unix {
 
     /// The socket and its lock file in `dir`.
     pub(super) fn paths(dir: &Path) -> (PathBuf, PathBuf) {
-        let name = format!("youtube-music-jam{}", super::profile_suffix());
+        let name = format!("ytm-rs-jam{}", super::profile_suffix());
         (dir.join(format!("{name}.sock")), dir.join(format!("{name}.lock")))
     }
 
@@ -258,6 +273,9 @@ mod unix {
                 continue;
             }
             let msg = msg.trim();
+            if msg == super::HERE_MSG {
+                continue;
+            }
             if msg == super::SHOW_MSG {
                 log::info!("another launch asked for the window");
                 super::SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -280,18 +298,14 @@ mod unix {
 mod win {
     use std::io::Write;
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0};
-    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile};
-    use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
         PIPE_WAIT,
     };
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
-    use windows::core::{w, HSTRING};
+    use windows::core::HSTRING;
 
     use super::{normalize, pipe_name, push};
 
@@ -329,46 +343,16 @@ mod win {
     /// second launch) does nothing here.
     pub fn listen(wake: impl Fn() + Send + 'static) {
         let name = pipe_name();
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        if let Err(e) = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;;GA;;;OW)"),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )
-        } {
-            log::warn!("jam link pipe: couldn't build owner-only security descriptor: {e}");
-            return;
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: false.into(),
-        };
-
-        struct SdGuard(PSECURITY_DESCRIPTOR);
-        impl Drop for SdGuard {
-            fn drop(&mut self) {
-                if !self.0 .0.is_null() {
-                    unsafe {
-                        let _ = LocalFree(Some(HLOCAL(self.0 .0)));
-                    }
-                }
-            }
-        }
-        let _sd_guard = SdGuard(sd);
-
         let handle = unsafe {
             CreateNamedPipeW(
                 &HSTRING::from(name.as_str()),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 0,
                 512,
                 0,
-                Some(&sa as *const _),
+                None,
             )
         };
         if handle.is_invalid() {
@@ -384,48 +368,11 @@ mod win {
     }
 
     fn serve(pipe: Pipe, wake: impl Fn()) {
-        let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-            log::warn!("jam link event creation failed");
-            return;
-        };
-        struct AutoHandle(HANDLE);
-        impl Drop for AutoHandle {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-        let _event_guard = AutoHandle(event);
-
         loop {
-            let mut connect_overlapped = OVERLAPPED { hEvent: event, ..Default::default() };
-            let connected = unsafe {
-                let _ = ResetEvent(event);
-                ConnectNamedPipe(pipe.0, Some(&mut connect_overlapped))
-            };
+            let connected = unsafe { ConnectNamedPipe(pipe.0, None) };
             if let Err(e) = connected {
-                if e.code() == ERROR_PIPE_CONNECTED.to_hresult() {
-                    // Client already connected before call.
-                } else if e.code() == ERROR_IO_PENDING.to_hresult() {
-                    let wait = unsafe { WaitForSingleObject(event, INFINITE) };
-                    let mut n = 0u32;
-                    let ok = if wait == WAIT_OBJECT_0 {
-                        unsafe { GetOverlappedResult(pipe.0, &connect_overlapped, &mut n, false).is_ok() }
-                    } else {
-                        unsafe {
-                            let _ = CancelIo(pipe.0);
-                            let _ = GetOverlappedResult(pipe.0, &connect_overlapped, &mut n, true);
-                        }
-                        false
-                    };
-                    if !ok {
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe.0);
-                        }
-                        continue;
-                    }
-                } else {
+                // A client that connected between create/disconnect and this call.
+                if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
                     log::warn!("jam link pipe: {e}");
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     continue;
@@ -434,30 +381,10 @@ mod win {
             let mut msg = Vec::new();
             let mut buf = [0u8; 64];
             loop {
-                let mut read_overlapped = OVERLAPPED { hEvent: event, ..Default::default() };
                 let mut n = 0u32;
-                let ok = unsafe {
-                    let _ = ResetEvent(event);
-                    ReadFile(pipe.0, Some(&mut buf), None, Some(&mut read_overlapped))
-                };
-                let ok = match ok {
-                    Ok(()) => unsafe { GetOverlappedResult(pipe.0, &read_overlapped, &mut n, true).is_ok() },
-                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                        let wait = unsafe { WaitForSingleObject(event, 2000) };
-                        if wait == WAIT_OBJECT_0 {
-                            unsafe { GetOverlappedResult(pipe.0, &read_overlapped, &mut n, false).is_ok() }
-                        } else {
-                            unsafe {
-                                let _ = CancelIo(pipe.0);
-                                let _ = GetOverlappedResult(pipe.0, &read_overlapped, &mut n, true);
-                            }
-                            false
-                        }
-                    }
-                    Err(_) => false,
-                };
-                if !ok || n == 0 {
-                    break; // Client closed or read timed out.
+                let ok = unsafe { ReadFile(pipe.0, Some(&mut buf), Some(&mut n), None) };
+                if ok.is_err() || n == 0 {
+                    break; // ERROR_BROKEN_PIPE: the client wrote and closed.
                 }
                 msg.extend_from_slice(&buf[..n as usize]);
                 if msg.len() > 256 {
@@ -466,6 +393,9 @@ mod win {
             }
             unsafe {
                 let _ = DisconnectNamedPipe(pipe.0);
+            }
+            if String::from_utf8_lossy(&msg).trim() == super::HERE_MSG {
+                continue;
             }
             if String::from_utf8_lossy(&msg).trim() == super::SHOW_MSG {
                 log::info!("another launch asked for the window");
@@ -484,19 +414,22 @@ mod win {
         }
     }
 
-    /// Register the `youtube-music:` URL protocol for this user, pointing at `exe`.
-    pub fn register_protocol_for(exe: &std::path::Path) {
-        if let Err(e) = register_at(HKEY_CURRENT_USER, r"Software\Classes\youtube-music", &exe.to_string_lossy()) {
-            log::warn!("registering the youtube-music: protocol: {e}");
-        }
-    }
-
-    /// Register the `youtube-music:` URL protocol for this user, pointing at this exe.
+    /// Register the `ytm-rs:` URL protocol for this user, pointing at this exe.
     /// Call only from an installed copy, so dev builds don't take the protocol over.
     pub fn register_protocol() {
         match std::env::current_exe() {
-            Ok(exe) => register_protocol_for(&exe),
-            Err(e) => log::warn!("registering the youtube-music: protocol: {e}"),
+            Ok(exe) => {
+                if let Err(e) = register_at(HKEY_CURRENT_USER, r"Software\Classes\ytm-rs", &exe.to_string_lossy()) {
+                    log::warn!("registering the ytm-rs: protocol: {e}");
+                }
+            }
+            Err(e) => log::warn!("registering the ytm-rs: protocol: {e}"),
+        }
+    }
+
+    pub fn register_protocol_for(exe: &std::path::Path) {
+        if let Err(e) = register_at(HKEY_CURRENT_USER, r"Software\Classes\ytm-rs", &exe.to_string_lossy()) {
+            log::warn!("registering the ytm-rs: protocol: {e}");
         }
     }
 
@@ -517,7 +450,7 @@ mod win {
             }
             .ok()
         };
-        set("", "", "URL:YouTube Music Protocol")?;
+        set("", "", "URL:ytm-rs Protocol")?;
         set("", "URL Protocol", "")?;
         set("DefaultIcon", "", &format!("\"{exe}\",0"))?;
         set(r"shell\open\command", "", &format!("\"{exe}\" \"%1\""))
@@ -539,8 +472,9 @@ mod tests {
 
     #[test]
     fn share_link() {
-        assert_eq!(parse("youtube-music://jam/ABC234").as_deref(), Some("ABC234"));
-        assert_eq!(parse("ytmusic://jam/abc234").as_deref(), Some("ABC234"));
+        assert_eq!(parse("https://grapedjuice.github.io/ytm-rs/jam/?c=ABC234").as_deref(), Some("ABC234"));
+        assert_eq!(parse("https://grapedjuice.github.io/ytm-rs/jam?c=abc234").as_deref(), Some("ABC234"));
+        assert_eq!(parse("https://grapedjuice.github.io/ytm-rs/jam/index.html?x=1&c=abc234#top").as_deref(), Some("ABC234"));
     }
 
     #[test]
@@ -555,6 +489,9 @@ mod tests {
             "ytm-rs://jam/ABC0I1",     // 0, I, 1 are not in the alphabet
             "ytm-rs://jam/ABC234/xyz", // extra path
             "ytm-rs://room/ABC234",
+            "https://example.com/ytm-rs/jam/?c=ABC234",
+            "https://grapedjuice.github.io/ytm-rs/?c=ABC234",
+            "https://grapedjuice.github.io/ytm-rs/jam/",
             "--login",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
@@ -575,7 +512,7 @@ mod tests {
         assert_eq!(runtime_dir(Some("/run/user/1000".into()), tmp, 1000), std::path::Path::new("/run/user/1000"));
         // Unset, empty or relative: our own directory in the temp dir, never the working one.
         for xdg in [None, Some("".into()), Some("run".into())] {
-            assert_eq!(runtime_dir(xdg, tmp, 1000), tmp.join("youtube-music-1000"));
+            assert_eq!(runtime_dir(xdg, tmp, 1000), std::path::Path::new("/tmp/ytm-rs-1000"));
         }
     }
 
@@ -650,7 +587,7 @@ mod tests {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str()));
             let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str()));
         }
-        assert_eq!(results.0, "URL:YouTube Music Protocol");
+        assert_eq!(results.0, "URL:ytm-rs Protocol");
         assert_eq!(results.1, "");
         assert_eq!(results.2, r#""C:\x\ytm-rs.exe",0"#);
         assert_eq!(results.3, r#""C:\x\ytm-rs.exe" "%1""#);

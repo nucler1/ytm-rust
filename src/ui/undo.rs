@@ -4,7 +4,7 @@
 //! the toast goes, the next one comes or the app closes: until then it's all here, and
 //! Undo just puts it back as it was.
 
-use crate::backend::Req;
+use crate::backend::{Req, UnlikeVersions};
 use crate::model::{Card, Target, Track};
 
 use super::lists::{LIKED_MUSIC, Taken, Unliked};
@@ -27,10 +27,7 @@ impl Undo {
             Undo::Queue(_) => None,
             Undo::Unlike { send, .. } => Some(*send),
             Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
-            Undo::Delete { id, .. } => {
-                let _ = crate::images::remove_playlist_cover(&id);
-                Some(Req::DeletePlaylist(id))
-            }
+            Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
         }
     }
 }
@@ -52,10 +49,6 @@ impl App {
         let undo = self.undo.take()?;
         if let Undo::Unlike { targets, .. } = &undo {
             self.confirm_unliked(targets);
-        } else if let Undo::Delete { id, .. } = &undo {
-            self.pinned.retain(|p| p != id);
-            self.playlist_order.retain(|p| p != id);
-            self.home_pins.retain(|c| !matches!(&c.target, crate::model::Target::Playlist(pid) if pid == id));
         }
         undo.into_req()
     }
@@ -86,8 +79,8 @@ impl App {
     /// the Undo is gone.
     pub(super) fn unlike_soon(&mut self, tracks: Vec<Track>, send: Req) {
         let mut targets: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
-        if let Req::LikeMany { stand_ins, .. } = &send {
-            targets.extend(stand_ins.values().cloned());
+        if let Req::LikeMany { versions, .. } = &send {
+            targets.extend(versions.stand_ins.values().cloned());
         }
         if targets.iter().all(|id| self.unliking_soon(id)) {
             return;
@@ -104,7 +97,7 @@ impl App {
         self.set_liked(&tracks, false);
         let msg = match send {
             Req::LikeMany { .. } => tr!("likes-removed", count = tracks.len()),
-            _ => "Removed from liked songs".to_owned(),
+            _ => crate::tr!("status-removed-liked").to_owned(),
         };
         self.toast_undo(msg, Undo::Unlike { targets, liked, was, send: Box::new(send) });
     }
@@ -134,52 +127,16 @@ impl App {
         if !self.pending_unlikes().iter().any(|id| rated(id)) {
             return;
         }
-        let Some(Undo::Unlike { send, .. }) = self.undo.take() else { return };
+        let Some(Undo::Unlike { targets, .. }) = self.undo.take() else { return };
         // Its toast's Undo has nothing left to take back.
         self.toast = None;
-        match *send {
-            Req::LikeMany { video_ids, like, mut stand_ins } => {
-                let mut rest_ids = Vec::new();
-                let mut confirm = Vec::new();
-                for id in video_ids {
-                    let stand_in = stand_ins.remove(&id);
-                    let cancelled = rated(&id) || stand_in.as_deref().is_some_and(&rated);
-                    if !cancelled {
-                        confirm.push(id.clone());
-                        if let Some(s) = stand_in {
-                            confirm.push(s.clone());
-                            stand_ins.insert(id.clone(), s);
-                        }
-                        rest_ids.push(id);
-                    }
-                }
-                if !rest_ids.is_empty() {
-                    self.confirm_unliked(&confirm);
-                    self.backend.request(Req::LikeMany { video_ids: rest_ids, like, stand_ins });
-                }
-            }
-            Req::UnlikeBoth { song, video } => {
-                let remaining = match (rated(&song), rated(&video)) {
-                    (false, false) => {
-                        self.confirm_unliked(&[song.clone(), video.clone()]);
-                        Some(Req::UnlikeBoth { song, video })
-                    }
-                    (false, true) => {
-                        self.confirm_unliked(std::slice::from_ref(&song));
-                        Some(Req::Like { video_id: song, like: false })
-                    }
-                    (true, false) => {
-                        self.confirm_unliked(std::slice::from_ref(&video));
-                        Some(Req::Like { video_id: video, like: false })
-                    }
-                    (true, true) => None,
-                };
-                if let Some(req) = remaining {
-                    self.backend.request(req);
-                }
-            }
-            _ => {}
+        let (keep, rest): (Vec<_>, Vec<_>) = targets.into_iter().partition(|id| rated(id));
+        if rest.is_empty() {
+            return;
         }
+        self.confirm_unliked(&rest);
+        let versions = UnlikeVersions { keep: keep.into_iter().collect(), ..Default::default() };
+        self.backend.request(Req::LikeMany { video_ids: rest, like: false, versions });
     }
 
     /// Gone from here at once, and from YouTube Music once the Undo is: it can't bring
@@ -190,7 +147,7 @@ impl App {
             Some((i, cards.remove(i)))
         });
         self.leave_playlist(&id);
-        self.toast_undo("Playlist deleted", Undo::Delete { id, card });
+        self.toast_undo(crate::tr!("status-playlist-deleted"), Undo::Delete { id, card });
     }
 
     /// Off a deleted playlist's page, and Back and Forward skip it.
@@ -229,17 +186,18 @@ impl App {
     pub(super) fn undo(&mut self) {
         let Some(undo) = self.undo.take() else { return };
         match undo {
-            Undo::Queue(_) if self.jam.guest() => self.toast("Only the host can change the jam's queue"),
+            Undo::Queue(_) if self.jam.guest() => self.toast(crate::tr!("jam-host-only-queue")),
             Undo::Queue(saved) => {
                 let source = &self.queue_source;
                 let Some(go_on) = self.queue.restore(saved, |id| matches!(source, Some(Target::Playlist(p)) if p == id)) else {
-                    return self.toast("The queue changed since, so that can't be undone");
+                    return self.toast(crate::tr!("status-queue-changed"));
                 };
                 // Its load ended or gave way to another meanwhile: nothing more comes.
                 let live = self.queue.fill.as_ref().is_some_and(|f| self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load));
                 if !live {
                     self.queue.fill = None;
                 }
+                super::jam::queue_came_back(self);
                 self.toast = None;
                 if go_on {
                     self.next();

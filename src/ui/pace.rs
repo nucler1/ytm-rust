@@ -28,18 +28,18 @@ struct Pace {
 /// Dev hooks: YTM_FPS=<hz> holds each frame to exactly 1/<hz> s instead, as vsync does
 /// on a visible window of that refresh rate (test windows sit off-screen, where Windows
 /// gives them ~21 fps); YTM_FPS_LOG logs the rate reached every 5 s.
-pub(super) fn frame(ctx: &egui::Context, max_fps: Option<f64>) {
+pub(super) fn frame(ctx: &egui::Context) {
     // A second pass in the same frame is no new frame.
     if ctx.current_pass_index() > 0 {
         return;
     }
     static DEV_HZ: OnceLock<Option<f64>> = OnceLock::new();
-    let dev_hz = *DEV_HZ.get_or_init(|| std::env::var("YTM_FPS").ok().and_then(|v| v.parse().ok()).filter(|hz: &f64| hz.is_finite() && *hz > 0.0));
+    let dev_hz = *DEV_HZ.get_or_init(|| std::env::var("YTM_FPS").ok().and_then(|v| v.parse().ok()));
     let gap = || match dev_hz {
         Some(hz) => Some(Duration::from_secs_f64(1.0 / hz)),
         None => crate::fullscreen::refresh_rate().map(|hz| Duration::from_secs_f64(0.9 / hz)),
     };
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = STATE.lock().unwrap();
     let now = Instant::now();
     let p = st.get_or_insert_with(|| Pace { last: now, gap: gap(), gap_checked: now, window: now, frames: 0, worst: Duration::ZERO });
     // The window may have moved to a screen with another refresh rate.
@@ -47,23 +47,7 @@ pub(super) fn frame(ctx: &egui::Context, max_fps: Option<f64>) {
         p.gap = gap();
         p.gap_checked = now;
     }
-    let acting = ctx.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::PointerButton { .. }
-                    | egui::Event::MouseWheel { .. }
-                    | egui::Event::Key { .. }
-                    | egui::Event::Text(_)
-            )
-        })
-    });
-    let cap_gap = (!acting).then_some(max_fps).flatten().filter(|&hz| hz > 0.0).map(|hz| Duration::from_secs_f64(1.0 / hz));
-    let effective_gap = match (p.gap, cap_gap) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    if let Some(next) = effective_gap.map(|g| p.last + g)
+    if let Some(next) = p.gap.map(|g| p.last + g)
         && next > now
     {
         std::thread::sleep(next - now);
@@ -87,6 +71,6 @@ pub(super) fn frame(ctx: &egui::Context, max_fps: Option<f64>) {
 /// the moment it's asked, partway through the frame, so a whole frame's work and the
 /// drawing would add to it and miss the screen's refresh.
 pub(super) fn repaint_after(ctx: &egui::Context, gap: Duration) {
-    let began = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Instant::now, |p| p.last);
+    let began = STATE.lock().unwrap().as_ref().map_or_else(Instant::now, |p| p.last);
     ctx.request_repaint_after(gap.saturating_sub(began.elapsed()));
 }

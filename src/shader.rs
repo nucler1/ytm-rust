@@ -372,20 +372,34 @@ impl Background {
 
     pub fn new(gl: &glow::Context) -> anyhow::Result<Self> {
         let version = eframe::egui_glow::ShaderVersion::get(gl);
-        anyhow::ensure!(version.is_new_shader_interface(), "legacy GL interfaces are not supported");
         let header = format!(
-            "{}\n#define NEW_SHADER_INTERFACE 1\n#define IN in\n#define OUT out\n",
-            version.version_declaration()
+            "{}\n#define NEW_SHADER_INTERFACE {}\n{}\n",
+            version.version_declaration(),
+            version.is_new_shader_interface() as i32,
+            if version.is_new_shader_interface() {
+                "#define IN in\n#define OUT out"
+            } else {
+                "#define IN varying\n#define OUT varying"
+            }
         );
         unsafe {
-            let program = compile_program(gl, &format!("{header}{VERTEX}"), &format!("{header}{FRAGMENT}"), "")?;
-            let vao = match gl.create_vertex_array().map_err(anyhow::Error::msg) {
-                Ok(v) => v,
-                Err(e) => {
-                    gl.delete_program(program);
-                    return Err(e);
-                }
-            };
+            let program = gl.create_program().map_err(anyhow::Error::msg)?;
+            let mut shaders = Vec::new();
+            for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+                let s = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
+                gl.shader_source(s, &format!("{header}{src}"));
+                gl.compile_shader(s);
+                anyhow::ensure!(gl.get_shader_compile_status(s), "shader: {}", gl.get_shader_info_log(s));
+                gl.attach_shader(program, s);
+                shaders.push(s);
+            }
+            gl.link_program(program);
+            anyhow::ensure!(gl.get_program_link_status(program), "link: {}", gl.get_program_info_log(program));
+            for s in shaders {
+                gl.detach_shader(program, s);
+                gl.delete_shader(s);
+            }
+            let vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
             let mk = || -> anyhow::Result<glow::Texture> {
                 let t = gl.create_texture().map_err(anyhow::Error::msg)?;
                 gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -397,26 +411,11 @@ impl Background {
                 ] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                 }
+                // Its storage, made once: new art only overwrites it (`upload`).
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE as i32, SIZE as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
                 Ok(t)
             };
-            let t0 = match mk() {
-                Ok(t) => t,
-                Err(e) => {
-                    gl.delete_vertex_array(vao);
-                    gl.delete_program(program);
-                    return Err(e);
-                }
-            };
-            let t1 = match mk() {
-                Ok(t) => t,
-                Err(e) => {
-                    gl.delete_texture(t0);
-                    gl.delete_vertex_array(vao);
-                    gl.delete_program(program);
-                    return Err(e);
-                }
-            };
-            let tex = [t0, t1];
+            let tex = [mk()?, mk()?];
             let loc = UNIFORMS.map(|n| gl.get_uniform_location(program, n));
             let this = Self {
                 gl: Arc::new(Mutex::new(Some(Gl { program, vao, tex, cur: 0, loc }))),
@@ -435,12 +434,12 @@ impl Background {
 
     /// Queue new art; it is uploaded on the GL thread at the next paint.
     pub fn set_art(&self, art: Art) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(art);
+        *self.pending.lock().unwrap() = Some(art);
     }
 
     /// Show this in place of the current art right away (a video's picture).
     pub fn set_live(&self, art: Art) {
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(art);
+        *self.live.lock().unwrap() = Some(art);
     }
 
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, p: Params) {
@@ -451,15 +450,15 @@ impl Background {
         let (gl_state, pending, live) = (self.gl.clone(), self.pending.clone(), self.live.clone());
         let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
-            let mut guard = gl_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = gl_state.lock().unwrap();
             let Some(s) = guard.as_mut() else { return };
             unsafe {
-                if let Some(art) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(art) = pending.lock().unwrap().take() {
                     // New art goes into the other slot; the app animates `blend` 0→1.
                     s.cur ^= 1;
                     upload(gl, s.tex[s.cur], &art);
                 }
-                if let Some(art) = live.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(art) = live.lock().unwrap().take() {
                     upload(gl, s.tex[s.cur], &art);
                 }
                 gl.use_program(Some(s.program));
@@ -491,7 +490,7 @@ impl Background {
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
-        if let Some(s) = self.gl.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(s) = self.gl.lock().unwrap().take() {
             unsafe {
                 gl.delete_program(s.program);
                 gl.delete_vertex_array(s.vao);
@@ -522,12 +521,12 @@ impl eframe::egui_wgpu::CallbackTrait for WgpuPaint {
         resources: &mut eframe::egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(s) = resources.get_mut::<Wgpu>() else { return Vec::new() };
-        if let Some(art) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(art) = self.pending.lock().unwrap().take() {
             // New art goes into the other slot; the app animates `blend` 0→1.
             s.cur ^= 1;
             upload_wgpu(queue, &s.tex[s.cur], &art);
         }
-        if let Some(art) = self.live.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(art) = self.live.lock().unwrap().take() {
             upload_wgpu(queue, &s.tex[s.cur], &art);
         }
         let p = &self.p;
@@ -558,53 +557,13 @@ fn upload_wgpu(queue: &wgpu::Queue, tex: &wgpu::Texture, art: &Art) {
     );
 }
 
-unsafe fn compile_program(gl: &glow::Context, vert: &str, frag: &str, prefix: &str) -> anyhow::Result<glow::Program> {
-    unsafe {
-        let program = gl.create_program().map_err(anyhow::Error::msg)?;
-        let mut shaders = Vec::new();
-        let res = (|| -> anyhow::Result<()> {
-            for (kind, src) in [(glow::VERTEX_SHADER, vert), (glow::FRAGMENT_SHADER, frag)] {
-                let s = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
-                gl.shader_source(s, src);
-                gl.compile_shader(s);
-                if !gl.get_shader_compile_status(s) {
-                    let log = gl.get_shader_info_log(s);
-                    gl.delete_shader(s);
-                    anyhow::bail!("{prefix}shader: {log}");
-                }
-                gl.attach_shader(program, s);
-                shaders.push(s);
-            }
-            gl.link_program(program);
-            anyhow::ensure!(gl.get_program_link_status(program), "{prefix}link: {}", gl.get_program_info_log(program));
-            Ok(())
-        })();
-        for s in shaders {
-            gl.detach_shader(program, s);
-            gl.delete_shader(s);
-        }
-        if let Err(e) = res {
-            gl.delete_program(program);
-            return Err(e);
-        }
-        Ok(program)
-    }
-}
-
+/// Into the texture's existing storage. Making it anew for each cover (and each frame of
+/// a music video's picture) has drivers keep the old storage while frames still in flight
+/// use it, which NVIDIA's on Linux may not give back (#107).
 unsafe fn upload(gl: &glow::Context, tex: glow::Texture, art: &Art) {
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            SIZE as i32,
-            SIZE as i32,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&art.rgba)),
-        );
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, SIZE as i32, SIZE as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&art.rgba)));
     }
 }
 
@@ -727,7 +686,7 @@ pub fn set_glass_on(on: bool) {
 /// Whether panels are really frosted now. If not, they stay opaque enough to read over
 /// what's behind them.
 pub fn glass_ready() -> bool {
-    GLASS_ON.load(Ordering::Relaxed) && GLASS.get().is_some_and(|g| g.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    GLASS_ON.load(Ordering::Relaxed) && GLASS.get().is_some_and(|g| g.lock().unwrap().is_some())
 }
 
 /// Make the programs. Failing only leaves panels with their plain tint.
@@ -744,7 +703,7 @@ pub fn install_glass(gl: &glow::Context) {
 }
 
 pub fn destroy_glass(gl: &glow::Context) {
-    if let Some(g) = GLASS.get().and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+    if let Some(g) = GLASS.get().and_then(|g| g.lock().unwrap().take()) {
         unsafe {
             gl.delete_program(g.down.program);
             gl.delete_program(g.up.program);
@@ -762,57 +721,40 @@ fn make_glass(gl: &glow::Context) -> anyhow::Result<GlassGl> {
     let version = eframe::egui_glow::ShaderVersion::get(gl);
     anyhow::ensure!(version.is_new_shader_interface(), "needs a newer OpenGL");
     let header = format!("{}\n#define IN in\n#define OUT out\n", version.version_declaration());
-    struct Guard<'a> {
-        gl: &'a glow::Context,
-        programs: Vec<glow::Program>,
-        vao: Option<glow::VertexArray>,
-        fbo: Option<glow::Framebuffer>,
-        tex: Vec<glow::Texture>,
-    }
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            unsafe {
-                for p in self.programs.drain(..) {
-                    self.gl.delete_program(p);
-                }
-                if let Some(vao) = self.vao.take() {
-                    self.gl.delete_vertex_array(vao);
-                }
-                if let Some(fbo) = self.fbo.take() {
-                    self.gl.delete_framebuffer(fbo);
-                }
-                for t in self.tex.drain(..) {
-                    self.gl.delete_texture(t);
-                }
-            }
-        }
-    }
-    let mut guard = Guard { gl, programs: Vec::new(), vao: None, fbo: None, tex: Vec::new() };
     unsafe {
-        let mut program = |frag: &str| -> anyhow::Result<GlassProgram> {
-            let p = compile_program(gl, &format!("{header}{GLASS_VERTEX}"), &format!("{header}{GLASS_HEAD}{frag}"), "glass ")?;
-            guard.programs.push(p);
+        let program = |frag: &str| -> anyhow::Result<GlassProgram> {
+            let p = gl.create_program().map_err(anyhow::Error::msg)?;
+            let mut shaders = Vec::new();
+            for (kind, src) in [(glow::VERTEX_SHADER, format!("{header}{GLASS_VERTEX}")), (glow::FRAGMENT_SHADER, format!("{header}{GLASS_HEAD}{frag}"))] {
+                let s = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
+                gl.shader_source(s, &src);
+                gl.compile_shader(s);
+                anyhow::ensure!(gl.get_shader_compile_status(s), "glass shader: {}", gl.get_shader_info_log(s));
+                gl.attach_shader(p, s);
+                shaders.push(s);
+            }
+            gl.link_program(p);
+            anyhow::ensure!(gl.get_program_link_status(p), "glass link: {}", gl.get_program_info_log(p));
+            for s in shaders {
+                gl.detach_shader(p, s);
+                gl.delete_shader(s);
+            }
             Ok(GlassProgram { program: p, tex: gl.get_uniform_location(p, "u_tex"), src: gl.get_uniform_location(p, "u_src"), step: gl.get_uniform_location(p, "u_step") })
         };
         let (down, up, show) = (program(GLASS_DOWN)?, program(GLASS_UP)?, program(GLASS_SHOW)?);
         let show_loc = ["u_size", "u_radius", "u_opacity", "u_saturate", "u_contrast", "u_fade", "u_bright"].map(|n| gl.get_uniform_location(show.program, n));
         let vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
-        guard.vao = Some(vao);
         let fbo = gl.create_framebuffer().map_err(anyhow::Error::msg)?;
-        guard.fbo = Some(fbo);
+        let mut tex = Vec::new();
         for _ in 0..LEVELS {
             let t = gl.create_texture().map_err(anyhow::Error::msg)?;
-            guard.tex.push(t);
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
             for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
             }
+            tex.push(t);
         }
-        let tex: [glow::Texture; LEVELS] = std::mem::take(&mut guard.tex).try_into().map_err(|_| anyhow::anyhow!("textures"))?;
-        guard.programs.clear();
-        guard.vao = None;
-        guard.fbo = None;
-        Ok(GlassGl { down, up, show, show_loc, vao, fbo, tex, size: [0, 0] })
+        Ok(GlassGl { down, up, show, show_loc, vao, fbo, tex: tex.try_into().map_err(|_| anyhow::anyhow!("textures"))?, size: [0, 0] })
     }
 }
 
@@ -829,7 +771,7 @@ pub fn frost_bright(painter: &egui::Painter, rect: egui::Rect, f: Frost, bright:
     let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
         let Some(lock) = GLASS.get() else { return };
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap();
         let Some(g) = guard.as_mut() else { return };
         unsafe { draw_frost(gl, g, &info, f, bright) };
     });
@@ -852,8 +794,8 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
         }
         let vp = info.viewport_in_pixels();
         let sigma = (f.look[0] * info.pixels_per_point).max(1.0);
-        // Each level about doubles the blur; cap at 3 levels to keep GPU FBO passes light.
-        let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, 3.min(LEVELS as i32 - 1)) as usize;
+        // Each level about doubles the blur; the sample distance covers what's in between.
+        let n = ((sigma / 1.5).log2().ceil() as i32).clamp(1, LEVELS as i32 - 1) as usize;
         let offset = (sigma / (1.5 * (1u32 << (n - 1)) as f32)).clamp(0.6, 2.0);
         let pad = (sigma * 2.5) as i32 + (2 << n);
         // The region to read, with room around it so its edges have something to blur with,
@@ -867,15 +809,7 @@ unsafe fn draw_frost(gl: &glow::Context, g: &mut GlassGl, info: &egui::PaintCall
             return;
         }
         // Level `i`'s region and its texture's size.
-        let lv = |i: usize| {
-            let max_w = (sw >> (i + 1)).max(1);
-            let max_h = (sh >> (i + 1)).max(1);
-            let x_start = (x0 >> (i + 1)).min(max_w - 1);
-            let y_start = (y0 >> (i + 1)).min(max_h - 1);
-            let x_end = (x1 >> (i + 1)).clamp(x_start + 1, max_w);
-            let y_end = (y1 >> (i + 1)).clamp(y_start + 1, max_h);
-            (x_start, y_start, x_end, y_end)
-        };
+        let lv = |i: usize| (x0 >> (i + 1), y0 >> (i + 1), (x1 >> (i + 1)).max((x0 >> (i + 1)) + 1), (y1 >> (i + 1)).max((y0 >> (i + 1)) + 1));
         let tex_size = |i: usize| ((sw >> (i + 1)).max(1) as f32, (sh >> (i + 1)).max(1) as f32);
         let src_box = |i: usize| {
             let (a, b, c, d) = lv(i);

@@ -1518,32 +1518,11 @@ fn segment_into_runs(
     text: &str,
     out: &mut Vec<TextRun>,
 ) {
-    use skrifa::MetadataProvider as _;
     use unicode_segmentation::UnicodeSegmentation as _;
 
     out.clear();
 
     let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
-    let n = graphemes.len();
-    let mut prev_rtl = vec![false; n];
-    let mut next_rtl = vec![false; n];
-
-    let mut has_rtl = false;
-    for (i, &(_, g)) in graphemes.iter().enumerate() {
-        prev_rtl[i] = has_rtl;
-        if !g.chars().all(rtl_neutral) {
-            has_rtl = g.chars().next().is_some_and(rtl_letter);
-        }
-    }
-
-    has_rtl = false;
-    for (i, &(_, g)) in graphemes.iter().enumerate().rev() {
-        next_rtl[i] = has_rtl;
-        if !g.chars().all(rtl_neutral) {
-            has_rtl = g.chars().next().is_some_and(rtl_letter);
-        }
-    }
-
     for (i, &(byte_offset, grapheme_str)) in graphemes.iter().enumerate() {
         let byte_offset = ByteIndex(byte_offset);
         let byte_end = byte_offset + grapheme_str.len();
@@ -1565,7 +1544,7 @@ fn segment_into_runs(
 
         let mut font_key = fonts.resolve_cluster_face(ctx.family, grapheme_str);
 
-        // YouTube Music: a space or punctuation between two right-to-left letters stays in the
+        // ytm-rs: a space or punctuation between two right-to-left letters stays in the
         // run before it, so an Arabic or Hebrew phrase is shaped as one run, right to left,
         // instead of word by word in the primary font's spaces, which put its words in
         // left-to-right order.
@@ -1573,14 +1552,8 @@ fn segment_into_runs(
             && last.raster.is_none()
             && last.font_key != font_key
             && grapheme_str.chars().all(rtl_neutral)
-            && prev_rtl[i]
-            && next_rtl[i]
-            && fonts.face(last.font_key).is_some_and(|face| {
-                let charmap = face.skrifa_font_ref().charmap();
-                grapheme_str
-                    .chars()
-                    .all(|c| charmap.map(c).is_some_and(|id| id != skrifa::GlyphId::NOTDEF))
-            })
+            && graphemes[..i].iter().rev().find(|(_, g)| !g.chars().all(rtl_neutral)).is_some_and(|(_, g)| g.chars().next().is_some_and(rtl_letter))
+            && graphemes[i + 1..].iter().find(|(_, g)| !g.chars().all(rtl_neutral)).is_some_and(|(_, g)| g.chars().next().is_some_and(rtl_letter))
         {
             font_key = last.font_key;
         }

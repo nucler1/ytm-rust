@@ -24,6 +24,8 @@ pub struct Status {
     pub media_installed: bool,
 }
 
+pub type WidBarStatus = Status;
+
 impl Status {
     pub fn widbar_installed(&self) -> bool {
         self.widbar_app_id.is_some()
@@ -301,14 +303,14 @@ pub fn launch_widbar(app_id: &str) -> bool {
 /// Instant click handler for the Settings buttons: if WidBar's `AppID` is already cached,
 /// launches it immediately (< 5 ms) without waiting for PowerShell; only runs `detect_full()`
 /// when the cache is cold or missing the requested package.
-pub fn open_or_download_async(require_media: bool, store_url: &'static str, slot: Arc<Mutex<Option<Status>>>, wake: impl Fn() + Send + 'static) {
+pub fn open_or_download_async(require_media: bool, store_url: &'static str, slot: Arc<Mutex<Option<String>>>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         if let Some(cached) = load_cache()
             && (!require_media || cached.media_installed)
             && cached.widbar_app_id.as_deref().is_some_and(launch_widbar)
         {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some("Opening WidBar...".to_string());
             wake();
             return;
         }
@@ -319,11 +321,13 @@ pub fn open_or_download_async(require_media: bool, store_url: &'static str, slot
         } else {
             false
         };
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
-        wake();
-        if !launched {
+        if launched {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some("Opening WidBar...".to_string());
+        } else {
             open_store_url(store_url);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some("Opened Microsoft Store".to_string());
         }
+        wake();
     });
 }
 
@@ -488,6 +492,12 @@ pub fn launch_if_not_running() {
     #[cfg(windows)]
     {
         launch_if_not_running_inner();
+    }
+}
+
+pub fn on_app_exit(auto_close: bool) {
+    if auto_close {
+        close_widbar();
     }
 }
 

@@ -5,10 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::locale::Locale;
 use crate::webmusic::{self, Session};
 
 const ORIGIN: &str = "https://music.youtube.com";
@@ -54,15 +55,10 @@ pub struct Api {
     refusals: std::sync::atomic::AtomicU64,
     /// When the session cookies were last rotated (unix ms).
     rotated_at: std::sync::atomic::AtomicU64,
-    rotate_lock: tokio::sync::Mutex<()>,
     /// YouTube's Restricted Mode, asked for in every request.
     restricted: std::sync::atomic::AtomicBool,
-    /// Serializes credential-store writes outside `self.account` so saves land in order
-    /// without holding the `RwLock` across blocking OS keyring/disk I/O.
-    persist_lock: Arc<std::sync::Mutex<()>>,
-    /// Monotonic sequence number for session mutations so an older queued save never
-    /// overwrites a newer session state.
-    persist_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// The language and country titles and names come in (Settings › Song info).
+    locale: RwLock<Locale>,
 }
 
 /// music.youtube.com's "not available in your area" page, served to addresses in a
@@ -72,7 +68,7 @@ struct Unavailable;
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("YouTube Music isn't available where your proxy connects from. Try another proxy or server (Settings › Network)")
+        f.write_str(crate::tr!("backend-proxy-region"))
     }
 }
 
@@ -95,35 +91,8 @@ impl Api {
             paused_until: Default::default(),
             refusals: Default::default(),
             rotated_at: Default::default(),
-            rotate_lock: Default::default(),
             restricted: Default::default(),
-            persist_lock: Arc::new(std::sync::Mutex::new(())),
-            persist_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        }
-    }
-
-    fn persist_session(&self, session: Option<Arc<Session>>, seq: u64) -> bool {
-        let Some(dir) = self.file.parent().map(Path::to_path_buf) else { return false };
-        let lock = self.persist_lock.clone();
-        let latest = self.persist_seq.clone();
-        let work = move || -> bool {
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if latest.load(std::sync::atomic::Ordering::Acquire) != seq {
-                return true;
-            }
-            match session {
-                Some(s) => s.save(&dir),
-                None => {
-                    Session::remove(&dir);
-                    true
-                }
-            }
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(work);
-            true
-        } else {
-            work()
+            locale: Default::default(),
         }
     }
 
@@ -132,8 +101,16 @@ impl Api {
         self.restricted.store(on, Relaxed);
     }
 
+    pub fn set_locale(&self, locale: Locale) {
+        *self.locale.write().unwrap() = locale;
+    }
+
+    pub fn locale(&self) -> Locale {
+        *self.locale.read().unwrap()
+    }
+
     pub fn account(&self) -> Option<Arc<Session>> {
-        self.account.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.account.read().unwrap().clone()
     }
 
     /// Which sign-in and channel requests go as: changes with each sign-in, sign-out
@@ -142,37 +119,24 @@ impl Api {
         self.epoch.load(Relaxed)
     }
 
-    /// Sign in: save the session and use it. Releases `self.account` before persisting
-    /// and serializes writes via `persist_lock` / `persist_seq`. False when it couldn't be saved.
+    /// Sign in: save the session and use it. Under the session's lock, like every
+    /// save, so an older copy can't be saved over it. False when it couldn't be saved.
     pub fn sign_in(&self, s: Session) -> bool {
-        let next = Arc::new(s);
-        let seq = {
-            let mut slot = self.account.write().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(next.clone());
-            self.signed_out.store(false, Relaxed);
-            self.refusals.store(0, Relaxed);
-            self.paused_until.store(0, Relaxed);
-            self.rotated_at.store(0, Relaxed);
-            self.epoch.fetch_add(1, Relaxed);
-            self.persist_seq.fetch_add(1, Relaxed) + 1
-        };
-        self.persist_session(Some(next), seq)
+        let mut slot = self.account.write().unwrap();
+        let saved = self.file.parent().is_some_and(|dir| s.save(dir));
+        *slot = Some(Arc::new(s));
+        self.epoch.fetch_add(1, Relaxed);
+        saved
     }
 
-    /// Sign out: forget the session, saved copy included.
+    /// Sign out: forget the session, saved copy included, under its lock.
     pub fn sign_out(&self) {
-        crate::ytm::clear_upload_entities();
-        let seq = {
-            let mut slot = self.account.write().unwrap_or_else(|e| e.into_inner());
-            *slot = None;
-            self.signed_out.store(false, Relaxed);
-            self.refusals.store(0, Relaxed);
-            self.paused_until.store(0, Relaxed);
-            self.rotated_at.store(0, Relaxed);
-            self.epoch.fetch_add(1, Relaxed);
-            self.persist_seq.fetch_add(1, Relaxed) + 1
-        };
-        self.persist_session(None, seq);
+        let mut slot = self.account.write().unwrap();
+        if let Some(dir) = self.file.parent() {
+            Session::remove(dir);
+        }
+        *slot = None;
+        self.epoch.fetch_add(1, Relaxed);
     }
 
     /// Whether a signed-in request came back signed out since the last call: Google
@@ -184,18 +148,17 @@ impl Api {
     /// Fetch fresh session cookies, as an open YouTube tab does. Fails with
     /// [`webmusic::Revoked`] when Google has signed the session out.
     pub async fn rotate(&self) -> anyhow::Result<()> {
-        let _guard = self.rotate_lock.lock().await;
         let Some(account) = self.account() else { return Ok(()) };
         // Not twice within a minute (the session check right after the 10-minute one):
         // Google answers that with 429, as Gemini-API notes, and the cookies are fresh.
-        let now = now_ms();
+        let now = crate::unix_ms();
         if now.saturating_sub(self.rotated_at.load(Relaxed)) < 60_000 {
             return Ok(());
         }
         self.take_in_replaced();
         let account = self.account().unwrap_or(account);
         let set = account.rotate(&crate::proxy::http()).await?;
-        self.rotated_at.store(now_ms(), Relaxed);
+        self.rotated_at.store(now, Relaxed);
         self.keep(&account, set.iter().map(String::as_str));
         Ok(())
     }
@@ -215,21 +178,14 @@ impl Api {
         let Some(account) = self.account().filter(|a| a.visitor_data.is_none()) else { return };
         match self.session_from_cookie(&account.cookie).await {
             Ok(fresh) => {
-                let updated = {
-                    let mut slot = self.account.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cur) = slot.as_ref().filter(|s| s.same_login(&account)) {
-                        let mut next = (**cur).clone();
-                        next.visitor_data = fresh.visitor_data;
-                        let next = Arc::new(next);
-                        *slot = Some(next.clone());
-                        let seq = self.persist_seq.fetch_add(1, Relaxed) + 1;
-                        Some((next, seq))
-                    } else {
-                        None
+                let mut slot = self.account.write().unwrap();
+                if let Some(cur) = slot.as_ref().filter(|s| s.same_login(&account)) {
+                    let mut next = (**cur).clone();
+                    next.visitor_data = fresh.visitor_data;
+                    if let Some(dir) = self.file.parent() {
+                        next.save(dir);
                     }
-                };
-                if let Some((next, seq)) = updated {
-                    self.persist_session(Some(next), seq);
+                    *slot = Some(Arc::new(next));
                 }
             }
             Err(e) => log::info!("couldn't read the account's visitor ID: {e:#}"),
@@ -240,7 +196,7 @@ impl Api {
     async fn wait_if_paused(&self) {
         // Until it's over: a refusal meanwhile makes it longer.
         loop {
-            let (until, now) = (self.paused_until.load(Relaxed), now_ms());
+            let (until, now) = (self.paused_until.load(Relaxed), crate::unix_ms());
             if until <= now {
                 return;
             }
@@ -258,7 +214,7 @@ impl Api {
             return;
         }
         let ms = 5_000 << (n - RUN).min(3);
-        let until = now_ms() + ms;
+        let until = crate::unix_ms() + ms;
         if self.paused_until.fetch_max(until, Relaxed) < until {
             log::info!("{endpoint}: YouTube Music is limiting this account's requests; pausing them for {} s", ms / 1000);
         }
@@ -266,41 +222,37 @@ impl Api {
 
     /// Whether signed-in requests are paused because YouTube is limiting the account.
     pub fn limited(&self) -> bool {
-        self.paused_until.load(Relaxed) > now_ms()
+        self.paused_until.load(Relaxed) > crate::unix_ms()
     }
 
     /// Keep the cookies Google replaced while answering a request made as `used`.
     pub fn keep<'a>(&self, used: &Session, set_cookies: impl IntoIterator<Item = &'a str>) {
-        let (next, seq) = {
-            let mut slot = self.account.write().unwrap_or_else(|e| e.into_inner());
-            // Onto the current session: another request may have updated it meanwhile.
-            let Some(new) = slot.as_ref().filter(|s| s.same_login(used)).and_then(|s| s.updated(set_cookies)) else { return };
-            let next = Arc::new(new);
-            *slot = Some(next.clone());
-            let seq = self.persist_seq.fetch_add(1, Relaxed) + 1;
-            (next, seq)
-        };
-        self.persist_session(Some(next), seq);
+        let mut slot = self.account.write().unwrap();
+        // Onto the current session: another request may have updated it meanwhile.
+        let Some(new) = slot.as_ref().filter(|s| s.same_login(used)).and_then(|s| s.updated(set_cookies)) else { return };
+        // Saved before the lock goes, so saves land in the order the session changed.
+        if let Some(dir) = self.file.parent() {
+            new.save(dir);
+        }
+        *slot = Some(Arc::new(new));
     }
 
     /// The cached client version and visitor ID, read from music.youtube.com when
     /// missing, a day old, or `fresh` (a request was refused with the current ones).
     async fn web(&self, fresh: bool) -> Web {
         let mut slot = self.web.lock().await;
-        let now = now_secs();
+        let now = crate::unix_secs();
         // Tor changes exit every ten minutes or so, so check about as often there.
         let refresh = if crate::proxy::can_switch_exit() { 9 * 60 } else { REFRESH.as_secs() };
         let unchecked = crate::proxy::active().resolve().is_some() && !self.checked.load(Relaxed);
-        let stale = unchecked || self.unavailable.load(Relaxed) || slot.as_ref().is_none_or(|w| fresh || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
+        let stale = unchecked || slot.as_ref().is_none_or(|w| fresh || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
         let backing_off = now.saturating_sub(self.failed_at.load(Relaxed)) < 30;
         if stale && !(backing_off && !unchecked) {
             let mut switched = false;
             loop {
                 match self.read_web().await {
                     Ok(w) => {
-                        let file = self.file.clone();
-                        let bytes = serde_json::to_vec(&w).unwrap_or_default();
-                        let _ = tokio::task::spawn_blocking(move || std::fs::write(&file, bytes)).await;
+                        let _ = std::fs::write(&self.file, serde_json::to_vec(&w).unwrap_or_default());
                         *slot = Some(w);
                         self.unavailable.store(false, Relaxed);
                     }
@@ -311,7 +263,6 @@ impl Api {
                         }
                         log::warn!("{e}");
                         self.unavailable.store(true, Relaxed);
-                        self.failed_at.store(now, Relaxed);
                     }
                     Err(e) => {
                         log::warn!("couldn't read music.youtube.com: {e:#}");
@@ -352,7 +303,7 @@ impl Api {
             .unwrap_or(FALLBACK_VERSION)
             .to_owned();
         log::info!("music.youtube.com client {version}");
-        Ok(Web { version, visitor_data, at: now_secs() })
+        Ok(Web { version, visitor_data, at: crate::unix_secs() })
     }
 
     /// An anonymous visitor ID (the visionOS player needs one too).
@@ -371,6 +322,12 @@ impl Api {
             Err(e) if account.is_some() && is_refused(&e) => self.retry_signed_in(endpoint, &body, account.as_deref(), e).await,
             r => r,
         }
+    }
+
+    /// Like `call`, in English whatever Settings › Song info says (its country stays).
+    pub async fn call_in_english(&self, endpoint: &str, mut body: Value, auth: bool) -> anyhow::Result<Value> {
+        body["context"] = json!({ "client": { "hl": crate::locale::ENGLISH.hl } });
+        self.call(endpoint, body, auth).await
     }
 
     /// Like `call`, but a signed-in account is required.
@@ -396,56 +353,14 @@ impl Api {
     /// Act as another of the signed-in account's channels from now on (`None`: its own),
     /// and save that. Only if requests still go as at `epoch`, when the channel was picked:
     /// another sign-in since has other channels. The new epoch.
-    pub async fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
-        crate::ytm::clear_upload_entities();
-        let dir = self.file.parent().map(Path::to_path_buf).ok_or_else(|| anyhow::anyhow!("Couldn't save the channel choice"))?;
-        for _ in 0..4 {
-            let (next, seq) = {
-                let slot = self.account.read().unwrap_or_else(|e| e.into_inner());
-                anyhow::ensure!(self.epoch() == epoch, "The account changed meanwhile; pick the channel again");
-                let cur = slot.as_ref().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
-                (Arc::new(cur.on_channel(page_id.clone())), self.persist_seq.load(Relaxed))
-            };
-            // Not switched unless it's kept: the next launch would be on the old channel.
-            // Check `persist_seq` under `persist_lock` so a concurrent sign-out/sign-in
-            // or cookie rotation is never overwritten on disk.
-            let lock = self.persist_lock.clone();
-            let latest = self.persist_seq.clone();
-            let dir_c = dir.clone();
-            let to_save = next.clone();
-            let saved = tokio::task::spawn_blocking(move || -> Option<bool> {
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if latest.load(std::sync::atomic::Ordering::Acquire) != seq {
-                    return None;
-                }
-                if !to_save.save(&dir_c) {
-                    return Some(false);
-                }
-                if latest
-                    .compare_exchange(seq, seq + 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
-                    .is_err()
-                {
-                    return None;
-                }
-                Some(true)
-            })
-            .await
-            .unwrap_or(Some(false));
-            match saved {
-                None => continue,
-                Some(false) => anyhow::bail!("Couldn't save the channel choice"),
-                Some(true) => {}
-            }
-            let mut slot = self.account.write().unwrap_or_else(|e| e.into_inner());
-            anyhow::ensure!(self.epoch() == epoch, "The account changed meanwhile; pick the channel again");
-            if self.persist_seq.load(std::sync::atomic::Ordering::Acquire) != seq + 1 {
-                // Cookies rotated while saving; retry so the rotated cookies aren't lost.
-                continue;
-            }
-            *slot = Some(next);
-            return Ok(self.epoch.fetch_add(1, Relaxed) + 1);
-        }
-        anyhow::bail!("The account changed meanwhile; pick the channel again")
+    pub fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
+        let mut slot = self.account.write().unwrap();
+        anyhow::ensure!(self.epoch() == epoch, crate::tr!("backend-channel-account-changed"));
+        let next = slot.as_ref().ok_or_else(|| anyhow::anyhow!("sign in first"))?.on_channel(page_id);
+        // Not switched unless it's kept: the next launch would be on the old channel.
+        anyhow::ensure!(self.file.parent().is_some_and(|dir| next.save(dir)), crate::tr!("backend-channel-not-saved"));
+        *slot = Some(Arc::new(next));
+        Ok(self.epoch.fetch_add(1, Relaxed) + 1)
     }
 
     /// YouTube refuses the odd anonymous request (403) too, at random: the same one goes
@@ -460,7 +375,7 @@ impl Api {
             let stale = last.downcast_ref::<ApiError>().is_some_and(|a| a.status == 400);
             let fresh = stale || i == 2;
             log::debug!("{endpoint}: {last:#}; trying again{}", if fresh { " with a fresh visitor ID" } else { "" });
-            tokio::time::sleep(Duration::from_millis(wait + now_ms() % 300)).await;
+            tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
             match self.call_once(endpoint, body, None, fresh).await {
                 Err(e) if is_retryable(&e) => last = e,
                 r => return r,
@@ -477,7 +392,7 @@ impl Api {
         let mut last = e;
         for wait in [700, 2_000, 4_000] {
             log::debug!("{endpoint}: {last:#}; trying again");
-            tokio::time::sleep(Duration::from_millis(wait + now_ms() % 300)).await;
+            tokio::time::sleep(Duration::from_millis(wait + crate::unix_ms() % 300)).await;
             match self.call_once(endpoint, body, account, false).await {
                 Err(e) if is_refused(&e) => last = e,
                 r => return r,
@@ -505,6 +420,10 @@ impl Api {
         }
         anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
         let mut payload = body.clone();
+        // Settings › Song info, unless the request names its own (`call_in_english`).
+        let shared = self.locale();
+        let named = |key: &str| body["context"]["client"][key].as_str().map(str::to_owned);
+        let (hl, gl) = (named("hl").unwrap_or_else(|| shared.hl.to_owned()), named("gl").unwrap_or_else(|| shared.gl.to_owned()));
         payload["context"] = json!({
             "client": {
                 "clientName": "WEB_REMIX",
@@ -512,8 +431,8 @@ impl Api {
                 "platform": "DESKTOP",
                 "originalUrl": ORIGIN,
                 "visitorData": web.visitor_data,
-                "hl": "en",
-                "gl": "US",
+                "hl": hl,
+                "gl": gl,
                 "timeZone": self.tz.0,
                 "utcOffsetMinutes": self.tz.1,
             },
@@ -558,10 +477,7 @@ impl Api {
             anyhow::bail!(e);
         }
         let v: Value = serde_json::from_str(&text)?;
-        if let Some(used) = account
-            && logged_out(&v)
-            && self.account().is_some_and(|cur| cur.same_login(used))
-        {
+        if account.is_some() && logged_out(&v) {
             log::warn!("{endpoint}: signed-in request answered as signed out");
             self.signed_out.store(true, Relaxed);
         }
@@ -570,10 +486,6 @@ impl Api {
 
     /// GET `url` as the signed-in account, the way the web player sends its stats pings.
     pub async fn get_signed_in(&self, url: &str, query: &[(&str, &str)]) -> anyhow::Result<()> {
-        let parsed = url::Url::parse(url)?;
-        anyhow::ensure!(parsed.scheme() == "https", "URL must be https");
-        let host = parsed.host_str().unwrap_or_default();
-        anyhow::ensure!(host == "youtube.com" || host.ends_with(".youtube.com"), "URL host must be youtube.com");
         let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
         let req = crate::proxy::http()
             .get(url)
@@ -602,17 +514,8 @@ impl Api {
         if let Some(a) = self.account().filter(|a| a.cookie == cookie) {
             self.keep(&a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
-        let final_host = resp.url().host_str().unwrap_or_default().to_owned();
         let html = resp.error_for_status()?.text().await?;
-        anyhow::ensure!(
-            final_host == "www.youtube.com" || final_host == "music.youtube.com",
-            "unexpected redirect while checking session ({final_host})"
-        );
-        anyhow::ensure!(html.contains("ytcfg.set("), "YouTube returned an interstitial page while checking session");
-        anyhow::ensure!(
-            html.contains("\"USER_SESSION_ID\":\"") || html.contains("\"LOGGED_IN\":true"),
-            NotSignedIn
-        );
+        anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
         // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.
         let page_id = between(&html, "\"datasyncId\":\"", "\"").and_then(|d| {
@@ -638,10 +541,6 @@ impl std::fmt::Display for NotSignedIn {
 
 impl std::error::Error for NotSignedIn {}
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 /// Whether YouTube answered as signed out.
 pub fn logged_out(v: &Value) -> bool {
     v["responseContext"]["serviceTrackingParams"]
@@ -661,9 +560,10 @@ pub struct ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match (self.status, self.msg.is_empty()) {
-            (401, _) => f.write_str("YouTube Music signed this session out; sign in again"),
-            (_, true) => write!(f, "YouTube Music returned HTTP {}", self.status),
-            (_, false) => write!(f, "YouTube Music returned HTTP {}: {}", self.status, self.msg),
+            (401, _) => f.write_str(crate::tr!("backend-signed-out")),
+            // A string, so it isn't written as a number of the language (with separators).
+            (_, true) => f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string())),
+            (_, false) => f.write_str(&crate::tr!("backend-http-status-message", status = self.status.to_string(), message = self.msg.as_str())),
         }
     }
 }
@@ -675,6 +575,12 @@ fn is_retryable(e: &anyhow::Error) -> bool {
         Some(a) => a.status == 400 || a.status == 403 || a.status == 429 || a.status >= 500,
         None => e.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout() || r.is_connect()),
     }
+}
+
+/// Whether music.youtube.com answers at all through `http`, whatever it says: what
+/// `Req::Reachable` asks. Quick, so a check while offline doesn't hang about.
+pub async fn reachable(http: &reqwest::Client) -> bool {
+    http.head(ORIGIN).timeout(Duration::from_secs(5)).send().await.is_ok()
 }
 
 /// Whether music.youtube.com is offered through `http`: its "not available in your
@@ -692,10 +598,6 @@ pub async fn offered_through(http: &reqwest::Client) -> bool {
         }
     }
     resp.status().is_success()
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The text between `start` and the next `end`.
@@ -784,20 +686,20 @@ mod tests {
 
     #[test]
     fn stray_refusals_dont_pause_everything() {
-        let api = Api::new(&std::env::temp_dir().join("youtube-music-pause-test"));
+        let api = Api::new(&std::env::temp_dir().join("ytm-rs-pause-test"));
         for _ in 0..5 {
             api.refused("search");
         }
         assert!(!api.limited(), "a few refusals only retry the requests refused");
         api.refused("search");
         assert!(api.limited(), "a long run pauses them all");
-        let wait = api.paused_until.load(Relaxed) - now_ms();
+        let wait = api.paused_until.load(Relaxed) - crate::unix_ms();
         assert!((4_000..=5_000).contains(&wait), "{wait}");
         // Nothing past 40 s, however long it goes on.
         for _ in 0..10 {
             api.refused("search");
         }
-        assert!(api.paused_until.load(Relaxed) - now_ms() <= 40_000);
+        assert!(api.paused_until.load(Relaxed) - crate::unix_ms() <= 40_000);
         // Not permission errors.
         assert!(!is_throttled(&ApiError { status: 403, msg: "The caller does not have permission".into() }));
         assert!(is_throttled(&ApiError { status: 403, msg: String::new() }));

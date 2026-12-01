@@ -30,27 +30,14 @@ pub fn size(data_dir: &Path) -> u64 {
 /// Delete the cache, keeping downloaded updates when `keep_updates`. Files in use (the
 /// lyrics check's window, if it's open) are skipped. Returns the bytes freed.
 pub fn clear(data_dir: &Path, keep_updates: bool) -> u64 {
-    DIRS.iter()
-        .filter(|d| !(keep_updates && **d == UPDATES))
-        .map(|d| {
-            let p = data_dir.join(d);
-            if p.is_symlink() {
-                0
-            } else {
-                clear_dir(&p)
-            }
-        })
-        .sum()
+    DIRS.iter().filter(|d| !(keep_updates && **d == UPDATES)).map(|d| clear_dir(&data_dir.join(d))).sum()
 }
 
 fn dir_size(dir: &Path) -> u64 {
-    if dir.is_symlink() {
-        return 0;
-    }
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     rd.flatten()
         .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() && !t.is_symlink() => dir_size(&e.path()),
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
             Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
             _ => 0,
         })
@@ -59,21 +46,18 @@ fn dir_size(dir: &Path) -> u64 {
 
 /// Everything in `dir`, but `dir` itself stays: what's running writes into it.
 fn clear_dir(dir: &Path) -> u64 {
-    if dir.is_symlink() {
-        return 0;
-    }
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut freed = 0;
     for e in rd.flatten() {
         let path = e.path();
         match e.file_type() {
-            Ok(t) if t.is_dir() && !t.is_symlink() => {
+            Ok(t) if t.is_dir() => {
                 freed += clear_dir(&path);
                 let _ = std::fs::remove_dir(&path);
             }
             Ok(_) => {
                 let len = e.metadata().map_or(0, |m| m.len());
-                if std::fs::remove_file(&path).is_ok() || std::fs::remove_dir(&path).is_ok() {
+                if std::fs::remove_file(&path).is_ok() {
                     freed += len;
                 }
             }
@@ -97,7 +81,6 @@ struct Inner {
     clearing: bool,
     /// What the last clear freed, until it's said.
     freed: Option<u64>,
-    generation: u64,
 }
 
 /// Measured again this often while Settings shows it: covers keep coming in.
@@ -109,69 +92,60 @@ impl Storage {
         let stale = self.measured.is_none_or(|at| now - at > REMEASURE);
         if stale && !self.clearing() {
             self.measured = Some(now);
-            let current_gen = self.inner.lock().unwrap_or_else(|e| e.into_inner()).generation;
             let (inner, dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
             std::thread::spawn(move || {
                 let n = size(&dir);
-                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-                if g.generation == current_gen && !g.clearing {
-                    g.size = Some(n);
-                    drop(g);
-                    ctx.request_repaint();
-                }
+                inner.lock().unwrap().size = Some(n);
+                ctx.request_repaint();
             });
         }
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).size
+        self.inner.lock().unwrap().size
     }
 
     /// The size last measured, without measuring again.
     pub fn known(&self) -> Option<u64> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).size
+        self.inner.lock().unwrap().size
     }
 
     pub fn clearing(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clearing
+        self.inner.lock().unwrap().clearing
     }
 
     pub fn clear(&mut self, ctx: &egui::Context, data_dir: &Path, keep_updates: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.lock().unwrap();
         if g.clearing {
             return;
         }
         g.clearing = true;
-        g.generation += 1;
-        let current_gen = g.generation;
         drop(g);
         let (inner, dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
         std::thread::spawn(move || {
             let freed = clear(&dir, keep_updates);
             let left = size(&dir);
-            log::info!("storage: cleared the cache, {} freed, {} left", size_text(freed), size_text(left));
-            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.generation == current_gen {
-                (g.size, g.freed, g.clearing) = (Some(left), Some(freed), false);
-                drop(g);
-                ctx.request_repaint();
-            }
+            log::info!("storage: cleared the cache, {freed} bytes freed, {left} left");
+            let mut g = inner.lock().unwrap();
+            (g.size, g.freed, g.clearing) = (Some(left), Some(freed), false);
+            drop(g);
+            ctx.request_repaint();
         });
     }
 
     /// What the last clear freed, once.
     pub fn take_freed(&self) -> Option<u64> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).freed.take()
+        self.inner.lock().unwrap().freed.take()
     }
 }
 
-/// `bytes` for people: "0 MB", "12 MB", "1.4 GB".
+/// `bytes` for people, in the app's language: "0 MB", "12 MB", "1.4 GB" ("1,4 GB" in German).
 pub fn size_text(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let mb = bytes as f64 / MB;
     if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
+        crate::tr!("settings-size-gb", size = crate::i18n::decimal(&format!("{:.1}", mb / 1024.0)))
     } else if bytes > 0 && mb < 1.0 {
-        "Less than 1 MB".to_owned()
+        crate::tr!("settings-size-under-mb").to_owned()
     } else {
-        format!("{} MB", mb.round() as u64)
+        crate::tr!("settings-size-mb", size = (mb.round() as u64).to_string())
     }
 }
 
@@ -181,12 +155,12 @@ mod tests {
 
     #[test]
     fn clears_the_cache_and_keeps_the_rest() {
-        let dir = std::env::temp_dir().join("youtube-music-cache-test");
+        let dir = std::env::temp_dir().join("ytm-rs-cache-test");
         let _ = std::fs::remove_dir_all(&dir);
         for (path, len) in [
             ("thumbs/a", 100),
             ("webview-lyrics/EBWebView/Default/Cookies", 50),
-            ("updates/youtube-music-setup.exe", 1000),
+            ("updates/ytm-rs-setup.exe", 1000),
             ("lyrics/song.lrc", 7),
             ("webview/Cookies", 9),
             ("app.ron", 3),
@@ -198,7 +172,7 @@ mod tests {
         }
         assert_eq!(size(&dir), 1150);
         assert_eq!(clear(&dir, true), 150);
-        assert!(dir.join("updates/youtube-music-setup.exe").exists());
+        assert!(dir.join("updates/ytm-rs-setup.exe").exists());
         assert!(dir.join("thumbs").is_dir() && !dir.join("thumbs/a").exists());
         assert!(!dir.join("webview-lyrics/EBWebView").exists());
         assert_eq!(clear(&dir, false), 1000);

@@ -5,6 +5,7 @@
 //! where the song is, decodes it, and keeps a few frames ready. The UI takes whichever frame
 //! is due. Nothing runs unless the listener turned video on.
 
+use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,32 +27,28 @@ const SEEK_BACK: f64 = 0.5;
 
 // ---------------------------------------------------------------------------- MP4
 
-fn be32(b: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn be32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn be64(b: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn be64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
 /// The complete boxes in `b`: type, contents.
-fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(crate) fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let size = be32(b, at)? as usize;
-        if size < 8 {
-            return None;
-        }
-        let end = at.checked_add(size)?;
-        let body = b.get(at + 8..end)?;
-        let kind = b.get(at + 4..at + 8)?;
-        at = end;
+        let body = b.get(at + 8..at + size).filter(|_| size >= 8)?;
+        let kind = &b[at + 4..at + 8];
+        at += size;
         Some((kind, body))
     })
 }
 
 /// The first box along `path`.
-fn find<'a>(b: &'a [u8], path: &[&str]) -> Option<&'a [u8]> {
+pub(crate) fn find<'a>(b: &'a [u8], path: &[&str]) -> Option<&'a [u8]> {
     let (head, rest) = path.split_first()?;
     let body = boxes(b).find(|(kind, _)| *kind == head.as_bytes())?.1;
     if rest.is_empty() { Some(body) } else { find(body, rest) }
@@ -146,10 +143,10 @@ fn sps_colors(nal: &[u8]) -> Option<Colors> {
             // Scaling lists: read through for their length.
             for i in 0..if chroma == 3 { 12 } else { 8 } {
                 if r.bit()? == 1 {
-                    let (mut last, mut next) = (8i32, 8i32);
+                    let (mut last, mut next) = (8, 8);
                     for _ in 0..if i < 6 { 16 } else { 64 } {
                         if next != 0 {
-                            next = (last as i64 + r.se()? as i64).rem_euclid(256) as i32;
+                            next = (last + r.se()? + 256) % 256;
                         }
                         if next != 0 {
                             last = next;
@@ -247,9 +244,6 @@ impl Bits<'_> {
 fn parse_track(moov: &[u8]) -> Option<Track> {
     let mdia = ["trak", "mdia"];
     let mdhd = find(moov, &[mdia[0], mdia[1], "mdhd"])?;
-    if mdhd.is_empty() {
-        return None;
-    }
     let timescale = if mdhd[0] == 1 { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
     let stsd = find(moov, &["trak", "mdia", "minf", "stbl", "stsd"])?;
     let at = stsd.windows(4).position(|w| w == b"avcC")? + 4;
@@ -274,15 +268,7 @@ fn parse_track(moov: &[u8]) -> Option<Track> {
     copy(pps, &mut o)?;
     let default_duration = find(moov, &["mvex", "trex"]).and_then(|t| be32(t, 12)).unwrap_or(0);
     // With B-frames the first frame shows late; the edit list takes that back out.
-    let start = find(moov, &["trak", "edts", "elst"]).and_then(|e| {
-        if e.is_empty() {
-            None
-        } else if e[0] == 1 {
-            be64(e, 16).map(|v| v as i64)
-        } else {
-            be32(e, 12).map(|v| v as i32 as i64)
-        }
-    }).filter(|v| *v > 0).unwrap_or(0);
+    let start = find(moov, &["trak", "edts", "elst"]).and_then(|e| if e[0] == 1 { be64(e, 16).map(|v| v as i64) } else { be32(e, 12).map(|v| v as i32 as i64) }).filter(|v| *v > 0).unwrap_or(0);
     Some(Track { params, nal_len, timescale, default_duration, start, colors })
 }
 
@@ -299,23 +285,16 @@ pub struct Fragment {
 fn parse_index(sidx: &[u8], after: u64) -> Option<Vec<Fragment>> {
     let v1 = *sidx.first()? == 1;
     let timescale = be32(sidx, 8)? as f64;
-    if timescale <= 0.0 {
-        return None;
-    }
     let (mut time, first, mut at) = if v1 { (be64(sidx, 12)?, be64(sidx, 20)?, 28) } else { (be32(sidx, 12)? as u64, be32(sidx, 16)? as u64, 20) };
     let count = u16::from_be_bytes(sidx.get(at + 2..at + 4)?.try_into().ok()?) as usize;
     at += 4;
-    let mut offset = after.checked_add(first)?;
+    let mut offset = after + first;
     let mut out = Vec::with_capacity(count);
-    const MAX_FRAGMENT_BYTES: u32 = 32 * 1024 * 1024;
     for _ in 0..count {
         let size = be32(sidx, at)? & 0x7fff_ffff;
-        if size == 0 || size > MAX_FRAGMENT_BYTES {
-            return None;
-        }
         out.push(Fragment { offset, size, start: time as f64 / timescale });
-        offset = offset.checked_add(size as u64)?;
-        time = time.checked_add(be32(sidx, at + 4)? as u64)?;
+        offset += size as u64;
+        time += be32(sidx, at + 4)? as u64;
         at += 12;
     }
     Some(out)
@@ -340,14 +319,13 @@ fn parse_fragment(b: &[u8], track: &Track) -> Vec<Sample> {
     let mut out = Vec::new();
     let mut start = 0;
     while let Some(size) = be32(b, start).map(|s| s as usize) {
-        let Some(end) = start.checked_add(size) else { break };
-        if size < 8 || end > b.len() {
+        if size < 8 || start + size > b.len() {
             break;
         }
         if &b[start + 4..start + 8] == b"moof" {
-            parse_moof(&b[start + 8..end], start, track, &mut out);
+            parse_moof(&b[start + 8..start + size], start, track, &mut out);
         }
-        start = end;
+        start += size;
     }
     out
 }
@@ -371,9 +349,6 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
     };
     let default_size = if flags & 0x10 != 0 { be32(tfhd, o)? } else { 0 };
     let tfdt = find(traf, &["tfdt"])?;
-    if tfdt.is_empty() {
-        return None;
-    }
     let mut time = if tfdt[0] == 1 { be64(tfdt, 4)? as i64 } else { be32(tfdt, 4)? as i64 };
     let scale = track.timescale.max(1) as f64;
     // Counted from the start of the `moof`, as YouTube's and Apple's files say to.
@@ -385,32 +360,11 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
         let count = be32(trun, 4)? as usize;
         let mut o = 8;
         if flags & 0x1 != 0 {
-            let data_offset = be32(trun, o)? as i32 as i64;
-            let target = (moof_at as i64).checked_add(data_offset)?;
-            if target < 0 {
-                return None;
-            }
-            at = target as usize;
+            at = (moof_at as i64 + be32(trun, o)? as i32 as i64) as usize;
             o += 4;
         }
         if flags & 0x4 != 0 {
             o += 4;
-        }
-        let entry_size = (((flags & 0x100) != 0) as usize
-            + ((flags & 0x200) != 0) as usize
-            + ((flags & 0x400) != 0) as usize
-            + ((flags & 0x800) != 0) as usize)
-            * 4;
-        let rem = trun.len().checked_sub(o)?;
-        if let Some(max_count) = rem.checked_div(entry_size) {
-            if count > max_count {
-                return None;
-            }
-        } else {
-            const MAX_IMPLICIT_SAMPLES: usize = 65_536;
-            if count > MAX_IMPLICIT_SAMPLES || (count > 0 && default_size == 0) {
-                return None;
-            }
         }
         for _ in 0..count {
             let duration = if flags & 0x100 != 0 {
@@ -434,12 +388,9 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
             } else {
                 0
             };
-            let pts_ticks = time.checked_add(offset)?.checked_sub(track.start)?;
-            let next_at = at.checked_add(size)?;
-            let next_time = time.checked_add(duration as i64)?;
-            out.push(Sample { at, size, pts: pts_ticks as f64 / scale });
-            at = next_at;
-            time = next_time;
+            out.push(Sample { at, size, pts: (time + offset - track.start) as f64 / scale });
+            at += size;
+            time += duration as i64;
         }
     }
     Some(())
@@ -452,29 +403,12 @@ fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
     while i + nal_len <= sample.len() {
         let len = sample[i..i + nal_len].iter().fold(0usize, |n, b| n << 8 | *b as usize);
         i += nal_len;
-        let Some(nal) = i.checked_add(len).and_then(|end| sample.get(i..end)) else { break };
+        let Some(nal) = sample.get(i..i + len) else { break };
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);
         i += len;
     }
     out
-}
-
-/// Whether a length-prefixed MP4 sample contains a VCL coded slice NAL (type 1 or 5).
-fn has_vcl_slice(sample: &[u8], nal_len: usize) -> bool {
-    let mut i = 0;
-    while i + nal_len <= sample.len() {
-        let len = sample[i..i + nal_len].iter().fold(0usize, |n, b| n << 8 | *b as usize);
-        i += nal_len;
-        let Some(nal) = i.checked_add(len).and_then(|end| sample.get(i..end)) else { break };
-        if let Some(&header) = nal.first()
-            && matches!(header & 0x1f, 1 | 5)
-        {
-            return true;
-        }
-        i += len;
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------- player
@@ -582,7 +516,7 @@ impl Player {
     /// The frame to show now, if a newer one than the last is due.
     pub fn take_due(&self) -> Option<Frame> {
         let now = self.status.position_smooth().as_secs_f64();
-        let mut frames = self.shared.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = self.shared.frames.lock().unwrap();
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
             due = frames.pop_front();
@@ -646,13 +580,10 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
 
 fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let download = |from: u64, to: u64| Download { rt: &rt, http, url: &stream.url, from, to, resp: None, tries: 0 };
+    // One for all of the video's requests: once on the second host, each goes there.
+    let url = RefCell::new(stream.url.clone());
+    let download = |from: u64, to: u64| Download { rt: &rt, http, url: &url, from, to, resp: None, tries: 0 };
     // The header and the index after it, in one request.
-    const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-    anyhow::ensure!(
-        stream.index.1 < MAX_INDEX_BYTES && stream.init_end <= stream.index.1 && stream.index.0 <= stream.index.1,
-        "video header/index range too large"
-    );
     let start = download(0, stream.index.1).all()?;
     let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
     let index = start.get(stream.index.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
@@ -663,7 +594,6 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     let mut decoder = new_decoder(&track)?;
     let mut next = fragment_at(&fragments, status.position_smooth().as_secs_f64());
     let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
-    let mut flushed = false;
     // The last frame out of the decoder: with none waiting to show, where the picture is.
     let mut last_out = fragments[next].start;
     // Where to start over, from deeper in.
@@ -671,7 +601,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     // Since starting or starting over, until there's a picture: for the log.
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
     // The earliest frame still to show.
-    let showing_from = |last_out: f64| shared.frames.lock().unwrap_or_else(|e| e.into_inner()).front().map_or(last_out, |f| f.pts);
+    let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = status.position_smooth().as_secs_f64();
         if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out))) {
@@ -680,39 +610,9 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             waiting_since = Some((std::time::Instant::now(), clock));
             decoder = new_decoder(&track)?;
             pending.clear();
-            flushed = false;
-            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            shared.frames.lock().unwrap().clear();
         }
-        if next >= fragments.len() && !flushed {
-            flushed = true;
-            let rest: Vec<egui::ColorImage> = decoder.flush_remaining().unwrap_or_default().iter().map(|yuv| to_image(yuv, track.colors)).collect();
-            for image in rest {
-                let Some(Pts(pts)) = pending.pop() else { break };
-                last_out = pts;
-                let clock = status.position_smooth().as_secs_f64();
-                if pts < clock - LATE {
-                    continue;
-                }
-                let frame = Frame { pts, image };
-                loop {
-                    if shared.stop.load(Ordering::Relaxed) {
-                        break 'play;
-                    }
-                    let now = status.position_smooth().as_secs_f64();
-                    if let Some(at) = seek_target(&fragments, next, now, showing_from(pts).min(pts)) {
-                        restart = Some(at);
-                        continue 'play;
-                    }
-                    if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() < READY {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-            }
-            continue;
-        }
-        if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() >= READY || next >= fragments.len() {
+        if shared.frames.lock().unwrap().len() >= READY || next >= fragments.len() {
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
@@ -720,14 +620,11 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
         next += 1;
         // Decoded as it arrives: each picture once its bytes are in, not after all of them.
         let mut dl = download(f.offset, f.offset + f.size as u64 - 1);
-        let (mut bytes, mut done) = (Vec::with_capacity((f.size as usize).min(4 * 1024 * 1024)), 0);
+        let (mut bytes, mut done) = (Vec::with_capacity(f.size as usize), 0);
         loop {
-            if shared.stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
             let more = dl.more(&mut bytes)?;
             let samples = parse_fragment(&bytes, &track);
-            while let Some(sample) = samples.get(done).filter(|s| s.at.checked_add(s.size).is_some_and(|end| end <= bytes.len())) {
+            while let Some(sample) = samples.get(done).filter(|s| s.at + s.size <= bytes.len()) {
                 done += 1;
                 let data = &bytes[sample.at..sample.at + sample.size];
                 let clock = status.position_smooth().as_secs_f64();
@@ -741,12 +638,8 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 if sample.pts < clock - LATE && disposable(data, track.nal_len) {
                     continue;
                 }
-                let has_vcl = has_vcl_slice(data, track.nal_len);
-                let Ok(maybe_yuv) = decoder.decode(&annex_b(data, track.nal_len)) else { continue };
-                if has_vcl {
-                    pending.push(Pts(sample.pts));
-                }
-                let Some(yuv) = maybe_yuv else { continue };
+                pending.push(Pts(sample.pts));
+                let Ok(Some(yuv)) = decoder.decode(&annex_b(data, track.nal_len)) else { continue };
                 let Some(Pts(pts)) = pending.pop() else { continue };
                 last_out = pts;
                 if pts < clock - LATE {
@@ -763,12 +656,12 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         restart = Some(at);
                         continue 'play;
                     }
-                    if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() < READY {
+                    if shared.frames.lock().unwrap().len() < READY {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+                shared.frames.lock().unwrap().push_back(frame);
                 if let Some((since, from)) = waiting_since.take() {
                     log::info!("video: picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -796,11 +689,9 @@ fn disposable(sample: &[u8], nal_len: usize) -> bool {
     while i + nal_len <= sample.len() {
         let len = sample[i..i + nal_len].iter().fold(0usize, |n, b| n << 8 | *b as usize);
         i += nal_len;
-        let Some(nal) = i.checked_add(len).and_then(|end| sample.get(i..end)) else { break };
-        if let Some(&header) = nal.first()
-            // Coded slices: 1, and 5 for the pictures everything after starts from.
-            && matches!(header & 0x1f, 1 | 5)
-        {
+        let Some(&header) = sample.get(i) else { break };
+        // Coded slices: 1, and 5 for the pictures everything after starts from.
+        if matches!(header & 0x1f, 1 | 5) {
             if header >> 5 & 3 != 0 {
                 return false;
             }
@@ -812,11 +703,12 @@ fn disposable(sample: &[u8], nal_len: usize) -> bool {
 }
 
 /// A range of the video, read as it arrives. One that breaks off goes on from where it got
-/// to, three times.
+/// to, three times. A host that can't be reached or answers nothing passes it to the
+/// second host the URL names, as the audio does (#372).
 struct Download<'a> {
     rt: &'a tokio::runtime::Runtime,
     http: &'a reqwest::Client,
-    url: &'a str,
+    url: &'a RefCell<String>,
     from: u64,
     to: u64,
     resp: Option<reqwest::Response>,
@@ -833,30 +725,27 @@ impl Download<'_> {
             }
             let got = self.rt.block_on(async {
                 if self.resp.is_none() {
-                    let url = format!("{}&range={at}-{}", self.url, self.to);
+                    let url = format!("{}&range={at}-{}", self.url.borrow(), self.to);
                     self.resp = Some(self.http.get(&url).header("User-Agent", crate::innertube::UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?);
                 }
                 anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await?)
             });
-            let max_len = self.to.saturating_sub(self.from).saturating_add(1).min(32 * 1024 * 1024) as usize;
             match got {
                 Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > max_len {
-                        anyhow::bail!("video chunk exceeded expected range");
-                    }
                     buf.extend_from_slice(&chunk);
                     return Ok(true);
                 }
                 // Ended short: ask for the rest.
-                Ok(None) => {
-                    self.resp = None;
-                    self.tries += 1;
-                    if self.tries >= 3 {
-                        anyhow::bail!("video download ended prematurely");
-                    }
-                }
+                Ok(None) => self.resp = None,
                 Err(e) => {
                     self.resp = None;
+                    // Not a try lost: the first host was never going to answer.
+                    let next = unresponsive(&e).then(|| crate::stream::second_host(&self.url.borrow())).flatten();
+                    if let Some(next) = next {
+                        log::warn!("video host unreachable or not answering, trying the other one YouTube named");
+                        *self.url.borrow_mut() = next;
+                        continue;
+                    }
                     self.tries += 1;
                     if self.tries >= 3 {
                         return Err(e);
@@ -871,6 +760,12 @@ impl Download<'_> {
         while self.more(&mut buf)? {}
         Ok(buf)
     }
+}
+
+/// Refused, or nothing in the request's 30 s: worth the second host. A status (a 403 for
+/// an expired URL) isn't the host's doing.
+fn unresponsive(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
 }
 
 // ---------------------------------------------------------------------------- looping clips
@@ -934,21 +829,19 @@ impl Loop {
     pub fn take_due(&mut self, now: f64, playing: bool) -> Option<Frame> {
         let dt = self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.1));
         self.last = Some(now);
-        let mut frames = self.shared.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = self.shared.frames.lock().unwrap();
         // The first frame starts the clock, so a slow start doesn't skip the clip's opening.
         if playing && self.started {
             self.clock += dt;
-        }
-        // Decoding fell behind: carry on from where it is rather than racing to catch up.
-        if self.started
-            && let Some(f) = frames.front().filter(|f| self.clock - f.pts > 0.25)
-        {
-            self.clock = f.pts;
         }
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= self.clock || !self.started) {
             due = frames.pop_front();
             self.started = true;
+        }
+        // Decoding fell behind: carry on from where it is rather than racing to catch up.
+        if let Some(f) = frames.front().filter(|f| self.clock - f.pts > 0.25) {
+            self.clock = f.pts;
         }
         due
     }
@@ -991,55 +884,41 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
     let track = parse_track(find(&clip.init, &["moov"]).ok_or_else(|| anyhow::anyhow!("no moov"))?).ok_or_else(|| anyhow::anyhow!("not H.264 in MP4"))?;
     // Every frame of the clip, as the decoder takes it: a cover's clip is short, and this
     // is a few MB at most.
-    let samples: Vec<(Vec<u8>, f64, bool)> = clip
+    let samples: Vec<(Vec<u8>, f64)> = clip
         .segments
         .iter()
-        .flat_map(|seg| {
-            parse_fragment(seg, &track).into_iter().filter_map(move |s| {
-                let end = s.at.checked_add(s.size)?;
-                let raw = seg.get(s.at..end)?;
-                Some((annex_b(raw, track.nal_len), s.pts, has_vcl_slice(raw, track.nal_len)))
-            })
-        })
+        .flat_map(|seg| parse_fragment(seg, &track).into_iter().filter_map(move |s| Some((annex_b(seg.get(s.at..s.at + s.size)?, track.nal_len), s.pts))))
         .collect();
     if samples.is_empty() {
         anyhow::bail!("no frames");
     }
     let (times, length) = loop_times(&samples.iter().map(|s| s.1).collect::<Vec<_>>());
-    let samples: Vec<(Vec<u8>, f64, bool)> = samples.into_iter().zip(times).map(|((data, _, vcl), t)| (data, t, vcl)).collect();
+    let samples: Vec<(Vec<u8>, f64)> = samples.into_iter().zip(times).map(|((data, _), t)| (data, t)).collect();
     log::info!("animated cover: {} frames, {length:.1} s", samples.len());
     // Waits for room for a frame; false once stopped.
     let room = || loop {
         if shared.stop.load(Ordering::Relaxed) {
             return false;
         }
-        if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() < LOOP_READY {
+        if shared.frames.lock().unwrap().len() < LOOP_READY {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     for lap in 0u64.. {
-        if shared.stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
         // A fresh decoder each lap: the clip starts on a key frame, with nothing held over.
         let mut decoder = new_decoder(&track)?;
         let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
-        let mut produced = false;
         let at = |pts: f64| lap as f64 * length + pts;
-        for (data, pts, has_vcl) in &samples {
-            let Ok(maybe_yuv) = decoder.decode(data) else { continue };
-            if *has_vcl {
-                pending.push(Pts(*pts));
-            }
-            let Some(yuv) = maybe_yuv else { continue };
+        for (data, pts) in &samples {
+            pending.push(Pts(*pts));
+            let Ok(Some(yuv)) = decoder.decode(data) else { continue };
             let Some(Pts(pts)) = pending.pop() else { continue };
             let image = scaled_image(&yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors);
             if !room() {
                 return Ok(());
             }
-            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(Frame { pts: at(pts), image });
-            produced = true;
+            shared.frames.lock().unwrap().push_back(Frame { pts: at(pts), image });
         }
         // The last few, which the decoder holds back for reordering.
         let rest: Vec<egui::ColorImage> = decoder.flush_remaining().unwrap_or_default().iter().map(|yuv| scaled_image(yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors)).collect();
@@ -1048,10 +927,8 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
             if !room() {
                 return Ok(());
             }
-            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(Frame { pts: at(pts), image });
-            produced = true;
+            shared.frames.lock().unwrap().push_back(Frame { pts: at(pts), image });
         }
-        anyhow::ensure!(produced, "animated cover produced no decodable frames");
     }
     Ok(())
 }
@@ -1069,6 +946,35 @@ mod tests {
 
     fn u32s(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    /// A video host that refuses the connection: the range comes from the URL's second
+    /// host (#372), and so do the requests after it. Retried on the first, it never would.
+    #[test]
+    fn an_unreachable_host_falls_back_to_the_second_one() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let _ = socket.read(&mut [0; 4096]);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // The first host's address listens on nothing; the second's is the server.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("rr4---sn-first.googlevideo.com", "[::1]:0".parse().unwrap())
+            .resolve("rr2---sn-second.googlevideo.com", "127.0.0.1:0".parse().unwrap())
+            .build()
+            .unwrap();
+        let url = RefCell::new(format!("http://rr4---sn-first.googlevideo.com:{port}/videoplayback?mn=sn-first,sn-second&fvip=2"));
+        let download = || Download { rt: &rt, http: &http, url: &url, from: 0, to: 2, resp: None, tries: 0 };
+        assert_eq!(download().all().unwrap(), b"abc");
+        assert!(url.borrow().contains("//rr2---sn-second.googlevideo.com:"));
+        assert_eq!(download().all().unwrap(), b"abc");
     }
 
     fn track() -> Track {

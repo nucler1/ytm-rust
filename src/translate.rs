@@ -41,10 +41,8 @@ impl Client {
     /// `cache_key` names the song and source; `lang` is the language the lyrics say they're in.
     pub async fn extras(&self, cache_key: &str, lines: &[String], lang: Option<&str>, target: &str) -> Option<Extras> {
         let file = self.dir.join(format!("{}.json", safe_name(&format!("{cache_key}_{target}"))));
-        if std::fs::metadata(&file).is_ok_and(|m| m.len() <= 2 * 1024 * 1024)
-            && let Some(e) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Extras>(&b).ok())
+        if let Some(e) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Extras>(&b).ok())
             && e.roman.len() == lines.len()
-            && e.trans.len() == lines.len()
         {
             return Some(e);
         }
@@ -114,15 +112,9 @@ impl Client {
 
         let pick = |table: &[Option<String>], l: &str| uniq.iter().position(|u| *u == l.trim()).and_then(|i| table[i].clone());
         let e = Extras { roman: lines.iter().map(|l| pick(&roman, l)).collect(), trans: lines.iter().map(|l| pick(&trans, l)).collect() };
-        if complete && let Ok(json) = serde_json::to_vec(&e) {
+        if complete {
             let _ = std::fs::create_dir_all(&self.dir);
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-            if std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &file)).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(&file, &json);
-            }
+            let _ = std::fs::write(&file, serde_json::to_vec(&e).unwrap_or_default());
         }
         Some(e)
     }
@@ -147,26 +139,17 @@ impl Client {
     }
 
     async fn call(&self, query: &[(&str, &str)], text: &str) -> anyhow::Result<Value> {
-        let mut last: Option<anyhow::Error> = None;
+        let mut last = None;
         for (url, client) in ENDPOINTS {
             let mut q = vec![("client", client)];
             q.extend_from_slice(query);
-            let resp = match self.http.post(url).query(&q).form(&[("q", text)]).timeout(Duration::from_secs(15)).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last = Some(e.into());
-                    continue;
-                }
-            };
+            let resp = self.http.post(url).query(&q).form(&[("q", text)]).timeout(Duration::from_secs(15)).send().await?;
             match resp.error_for_status() {
-                Ok(r) => match r.json().await {
-                    Ok(val) => return Ok(val),
-                    Err(e) => last = Some(e.into()),
-                },
-                Err(e) => last = Some(e.into()),
+                Ok(r) => return Ok(r.json().await?),
+                Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no translation endpoints succeeded")))
+        Err(last.expect("at least one endpoint").into())
     }
 
     /// Romanization comes back as one run-on string, so lines are joined with a numeric
@@ -194,18 +177,18 @@ impl Client {
         let v = self.call(&[("sl", "auto"), ("tl", target), ("dt", "t")], &lines.join(BATCH_SEPARATOR)).await?;
         let text: String = v[0].as_array().into_iter().flatten().filter_map(|s| s[0].as_str()).collect();
         let mut out: Vec<String> = text.split(BATCH_SEPARATOR).map(str::to_owned).collect();
-        if out.len() != lines.len() {
+        if out.len() < lines.len() {
             let semi: Vec<String> = text.split(';').filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
             let nl: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
             if semi.len() == lines.len() {
                 out = semi;
             } else if nl.len() == lines.len() {
                 out = nl;
-            } else {
-                anyhow::bail!("translation failed to split: expected {}, got {}", lines.len(), out.len());
+            } else if out.len() == 1 && lines.len() > 1 {
+                anyhow::bail!("translation failed to split: expected {}, got 1", lines.len());
             }
         }
-        Ok(out.into_iter().map(|s| Some(s.trim().to_owned()).filter(|s| !s.is_empty())).collect())
+        Ok((0..lines.len()).map(|i| out.get(i).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())).collect())
     }
 }
 

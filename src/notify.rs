@@ -63,11 +63,6 @@ impl Notifier {
         self.latest.store(generation, Ordering::Relaxed);
     }
 
-    /// Whether `generation` is still the latest expected song.
-    pub fn is_latest(&self, generation: u64) -> bool {
-        self.latest.load(Ordering::Relaxed) == generation
-    }
-
     /// Show `song`, unless a newer one was expected since.
     pub fn show(&self, generation: u64, song: Song) {
         if self.latest.load(Ordering::Relaxed) == generation {
@@ -102,8 +97,8 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Not allowed in XML 1.0 at all.
-            c if ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
+            // Not allowed in XML at all.
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
             c => out.push(c),
         }
     }
@@ -134,7 +129,7 @@ mod os {
 
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, CoTaskMemFree};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_PARENTRELATIVEPARSING};
     use windows::core::{GUID, HSTRING, PWSTR, h};
 
@@ -156,16 +151,7 @@ mod os {
 
     fn find(exe: &Path) -> windows::core::Result<Option<String>> {
         // SAFETY: COM for the shell items below; already set up on this thread is fine too.
-        let co_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        struct CoGuard(bool);
-        impl Drop for CoGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
-                }
-            }
-        }
-        let _guard = CoGuard(co_init.is_ok());
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let apps: IShellItem = unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) }?;
         let items: IEnumShellItems = unsafe { apps.BindToHandler(None, &BHID_EnumItems) }?;
         loop {
@@ -203,15 +189,15 @@ mod os {
     }
 
     pub struct Os {
-        /// Clicking the toast brings the window back, through the `youtube-music:` link the
+        /// Clicking the toast brings the window back, through the `ytm-rs:` link the
         /// installed copy registers (a second launch hands over to the running one).
         launch: Option<&'static str>,
     }
 
     impl Default for Os {
         fn default() -> Self {
-            let linked = (crate::update::installed() || crate::installer::is_installed()) && !cfg!(debug_assertions);
-            Self { launch: linked.then_some("youtube-music://show") }
+            let linked = crate::update::installed() && !cfg!(debug_assertions);
+            Self { launch: linked.then_some("ytm-rs://show") }
         }
     }
 
@@ -262,7 +248,7 @@ mod os {
             let body = if self.markup { super::xml_escape(&song.artist) } else { song.artist.clone() };
             let mut hints = PropMap::new();
             // Its icon and name, and a click on it opens the app.
-            hints.insert("desktop-entry".into(), Variant(Box::new("youtube-music".to_owned())));
+            hints.insert("desktop-entry".into(), Variant(Box::new("ytm-rs".to_owned())));
             hints.insert("suppress-sound".into(), Variant(Box::new(true)));
             hints.insert("urgency".into(), Variant(Box::new(0u8)));
             hints.insert("category".into(), Variant(Box::new("x-gnome.music".to_owned())));
@@ -270,7 +256,7 @@ mod os {
                 hints.insert("image-path".into(), Variant(Box::new(cover.to_string_lossy().into_owned())));
             }
             let proxy = bus.with_proxy(DEST, PATH, Duration::from_secs(5));
-            let res: Result<(u32,), _> = proxy.method_call(DEST, "Notify", ("YouTube Music", self.last, "youtube-music", song.title.as_str(), body.as_str(), Vec::<String>::new(), hints, -1i32));
+            let res: Result<(u32,), _> = proxy.method_call(DEST, "Notify", ("ytm-rs", self.last, "ytm-rs", song.title.as_str(), body.as_str(), Vec::<String>::new(), hints, -1i32));
             match res {
                 Ok((id,)) => {
                     self.last = id;
@@ -279,7 +265,6 @@ mod os {
                 Err(e) => {
                     // Connect again next time: the bus or the server may have restarted.
                     self.bus = None;
-                    self.last = 0;
                     Err(e)
                 }
             }
@@ -307,8 +292,8 @@ mod tests {
     fn toast_links_back_and_shows_the_cover() {
         let cover = std::env::temp_dir().join("cover art.jpg");
         let song = Song { title: "T".into(), artist: "A".into(), cover: Some(cover) };
-        let xml = toast_xml(&song, Some("youtube-music://show"));
-        assert!(xml.starts_with("<toast launch=\"youtube-music://show\" activationType=\"protocol\">"), "{xml}");
+        let xml = toast_xml(&song, Some("ytm-rs://show"));
+        assert!(xml.starts_with("<toast launch=\"ytm-rs://show\" activationType=\"protocol\">"), "{xml}");
         assert!(xml.contains("placement=\"appLogoOverride\" src=\"file:///"), "{xml}");
         assert!(xml.contains("cover%20art.jpg"), "{xml}");
     }
