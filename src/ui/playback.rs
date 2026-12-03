@@ -12,7 +12,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::QueueFill;
-use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
+use super::{App, Page, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
 
 enum Start {
     Usual,
@@ -178,22 +178,40 @@ impl App {
         if hidden {
             self.toast(if played { crate::tr!("status-explicit-skipped") } else { crate::tr!("status-no-clean-tracks") });
         }
+        self.playing_personal_mix = matches!(self.page, Page::Mix(_)) || std::mem::take(&mut self.pending_personal_mix_play);
+        if self.playing_personal_mix {
+            // Drop any in-flight radio / smart-shuffle fill so external tracks never leak into a Daily/Monthly Mix.
+            self.smart_seed = None;
+            self.radio_pending = None;
+        }
         self.start_queue(played, Start::Usual);
         if played {
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
             self.smart_mix();
         }
     }
 
     /// A kept playlist starts in its saved order even if shuffle was on.
     pub(super) fn play_offline_list(&mut self, tracks: Vec<Track>, start: usize) {
+        self.playing_personal_mix = false;
         let played = self.queue.replace(tracks, start, None);
         self.start_queue(played, Start::Kept);
+        if played {
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
+        }
     }
 
     /// Just `t`, for its radio to follow: the radio's order is its own, so shuffle goes off.
     pub(super) fn play_for_radio(&mut self, t: Track) {
+        self.playing_personal_mix = false;
         let played = self.queue.replace(vec![t], 0, None);
         self.start_queue(played, Start::Usual);
+        if played {
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
+        }
     }
 
     /// A radio after `t`, which plays first; `mix`: a list's own mix (`Action::Mix`) rather
@@ -243,14 +261,19 @@ impl App {
         if hidden {
             self.toast(crate::tr!("status-no-clean-tracks"));
         }
+        self.playing_personal_mix = false;
         self.start_queue(played, Start::Usual);
+        if played {
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
+        }
         self.smart_mix();
     }
 
     /// Smart shuffle: with shuffle on, a radio from the song playing, to mix into the
     /// queue (see `Queue::mix_in`) when it comes.
     pub(super) fn smart_mix(&mut self) {
-        if !self.smart_shuffle || !self.queue.shuffled() || self.jam.guest() {
+        if !self.smart_shuffle || !self.queue.shuffled() || self.jam.guest() || self.playing_personal_mix {
             return;
         }
         let Some(t) = self.current().cloned() else { return };

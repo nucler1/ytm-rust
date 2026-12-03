@@ -795,8 +795,8 @@ pub fn extract_url_from_shortcut(path: &Path) -> Option<String> {
     }
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"URL=")) {
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("URL=")) {
             let rest = &trimmed[4..];
             let u = rest.trim();
             if !u.is_empty() {
@@ -1236,16 +1236,34 @@ pub fn generate_personal_mixes(
         let target = idx % mix_count;
         buckets[target].extend(list);
     }
-    // Top up any sparse bucket from the shuffled pool so every Daily Mix feels substantial.
+    // Keep Daily Mix 1, 2, and 3 distinct: track already-assigned song IDs across buckets.
+    let mut used_in_daily: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for b in &buckets {
+        for t in b {
+            used_in_daily.insert(t.id.clone());
+        }
+    }
     let mut shuffled_all = unique.clone();
     shuffled_all.sort_by_key(|t| det_hash(daily_seed.wrapping_add(7), &t.id));
     for (bi, b) in buckets.iter_mut().enumerate() {
         b.sort_by_key(|t| det_hash(daily_seed.wrapping_add(bi as u64 * 31), &t.id));
+        // First top up from tracks not yet in any Daily Mix, then fallback only if pool is tiny.
         if b.len() < 12 {
+            for t in &shuffled_all {
+                if !used_in_daily.contains(&t.id) && !b.iter().any(|x| x.id == t.id) {
+                    used_in_daily.insert(t.id.clone());
+                    b.push(t.clone());
+                    if b.len() >= 15 {
+                        break;
+                    }
+                }
+            }
+        }
+        if b.len() < 8 {
             for t in &shuffled_all {
                 if !b.iter().any(|x| x.id == t.id) {
                     b.push(t.clone());
-                    if b.len() >= 15 {
+                    if b.len() >= 12 {
                         break;
                     }
                 }
@@ -1286,36 +1304,41 @@ pub fn generate_personal_mixes(
             *recent_ids.entry(e.track.id.as_str()).or_insert(0) += 1;
         }
     }
+    let score = |t: &crate::model::Track| -> u64 {
+        let st = stats.tracks.get(&t.id);
+        let recent_bonus = recent_ids.get(t.id.as_str()).copied().unwrap_or(0) * 50;
+        let stat_score = st.map_or(0, |s| {
+            let rec = if s.last_played_at > 0 && now_s.saturating_sub(s.last_played_at) <= 30 * 86_400 {
+                40
+            } else {
+                0
+            };
+            s.plays * 25 + s.secs / 15 + rec
+        });
+        stat_score + recent_bonus
+    };
     let mut monthly = unique;
     monthly.sort_by(|a, b| {
-        let score = |t: &crate::model::Track| -> u64 {
-            let st = stats.tracks.get(&t.id);
-            let recent_bonus = recent_ids.get(t.id.as_str()).copied().unwrap_or(0) * 50;
-            let stat_score = st.map_or(0, |s| {
-                let rec = if s.last_played_at > 0 && now_s.saturating_sub(s.last_played_at) <= 30 * 86_400 {
-                    40
-                } else {
-                    0
-                };
-                s.plays * 25 + s.secs / 15 + rec
-            });
-            stat_score + recent_bonus
-        };
         score(b)
             .cmp(&score(a))
             .then_with(|| det_hash(monthly_seed, &a.id).cmp(&det_hash(monthly_seed, &b.id)))
     });
+    // When user clicks "Refresh mix" (reroll_salt > 0), shuffle within top 60 monthly candidates so it actually refreshes!
+    if reroll_salt > 0 {
+        monthly.truncate(60);
+        monthly.sort_by_key(|t| det_hash(monthly_seed, &t.id));
+    }
     monthly.truncate(30);
     let mname = month_name(month);
     out.push(PersonalMix {
         key: "monthly".to_owned(),
         title: format!("{mname} Mix"),
         badge: "MONTHLY MIX".to_owned(),
-        subtitle: mix_subtitle(&monthly),
+        subtitle: String::new(),
         accent_rgb: [168, 85, 247], // Royal violet (Monthly Mix)
         tracks: monthly,
     });
-    // Ensure each mix card displays a distinct lead cover art when possible.
+    // Ensure each mix card displays a distinct lead cover art when possible, THEN compute subtitles.
     let mut used_covers: std::collections::HashSet<String> = std::collections::HashSet::new();
     for mix in &mut out {
         if let Some(pos) = mix.tracks.iter().position(|t| !t.thumbs.is_empty() && !used_covers.contains(&t.id)) {
@@ -1326,6 +1349,7 @@ pub fn generate_personal_mixes(
         } else if let Some(first) = mix.tracks.first() {
             used_covers.insert(first.id.clone());
         }
+        mix.subtitle = mix_subtitle(&mix.tracks);
     }
     out
 }

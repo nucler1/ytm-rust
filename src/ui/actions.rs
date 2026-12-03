@@ -188,6 +188,8 @@ impl App {
                 self.queue.drop_explicit();
                 self.picked = true;
                 self.play_current();
+                self.freshness_skip_gen = self.generation;
+                self.blocked_skip_gen = self.generation;
             }
             Action::QueueRemove(i) => {
                 if let Some(saved) = self.queue.remove(i) {

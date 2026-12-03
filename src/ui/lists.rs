@@ -146,6 +146,10 @@ pub struct Lists {
 }
 
 impl Lists {
+    pub fn opened(&self) -> &[Opened] {
+        &self.opened
+    }
+
     pub fn get(&self, id: &str) -> Option<&Opened> {
         self.opened.iter().find(|o| o.c.id == id)
     }

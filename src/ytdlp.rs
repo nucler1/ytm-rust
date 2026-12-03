@@ -96,14 +96,36 @@ async fn fetch(http: &reqwest::Client, bin: &Path, repo: &str, asset: &str) -> a
     let release: Value = crate::update::github_api(http, &format!("https://api.github.com/repos/{repo}/releases/latest")).await?.json().await?;
     let (url, want) = download_of(&release, asset).ok_or_else(|| anyhow::anyhow!("{repo}'s latest release has no {asset} with a SHA-256"))?;
     log::info!("downloading {asset}");
-    let bytes = get(url, 120).await?.bytes().await?;
-    let got = format!("{:x}", Sha256::digest(&bytes));
-    anyhow::ensure!(got == want, "{asset}'s SHA-256 is {got}, not {want}");
+    const MAX_YTDLP_BYTES: usize = 80 * 1024 * 1024;
+    let mut resp = get(url, 120).await?;
     let tmp = bin.with_extension("part");
+    let mut file = std::fs::File::create(&tmp)?;
+    let mut hasher = Sha256::new();
+    let mut total = 0usize;
+    let stream_res: anyhow::Result<()> = async {
+        use std::io::Write;
+        while let Some(chunk) = resp.chunk().await? {
+            total += chunk.len();
+            anyhow::ensure!(total <= MAX_YTDLP_BYTES, "{asset} exceeded 80 MiB safety limit");
+            hasher.update(&chunk);
+            file.write_all(&chunk)?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(e) = stream_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let got = format!("{:x}", hasher.finalize());
+    if got != want {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("{asset}'s SHA-256 is {got}, not {want}");
+    }
     let bin_owned = bin.to_owned();
-    let bytes_vec = bytes.to_vec();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        std::fs::write(&tmp, &bytes_vec)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

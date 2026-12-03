@@ -1259,7 +1259,11 @@ fn menu_row(ui: &mut Ui, glyph: Option<char>, label: &str, arrow: bool, unlike: 
     } else if arrow {
         ui.painter().text(pos2(icon_x, rect.center().y), Align2::CENTER_CENTER, "↗", theme::semibold(17.0), color);
     }
-    ui.painter().text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
+    let text_right = if m.icon_right { rect.right() - 36.0 } else { rect.right() - 12.0 };
+    let text_w = (text_right - text_x).max(20.0);
+    let g = galley(ui, label, theme::regular(14.0), theme::text(), text_w);
+    let pos = pos2(text_x, rect.center().y - g.size().y * 0.5);
+    galley_tipped(ui, pos, g, theme::text(), label);
     let activate = gesture.map_or_else(|| response.clicked(), |gesture| gesture.activate);
     if activate { ui.close(); }
     activate

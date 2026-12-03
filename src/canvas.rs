@@ -356,7 +356,17 @@ pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Resul
     }
     let base = url::Url::parse(url)?;
     let text = |u: url::Url| async move { anyhow::Ok(http.get(u).header("User-Agent", UA).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.text().await?) };
-    let bytes = |u: url::Url| async move { anyhow::Ok(http.get(u).header("User-Agent", UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.bytes().await?.to_vec()) };
+    const MAX_SEG_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_CLIP_BYTES: usize = 24 * 1024 * 1024;
+    let bytes = |u: url::Url| async move {
+        let mut resp = http.get(u).header("User-Agent", UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            anyhow::ensure!(buf.len() + chunk.len() <= MAX_SEG_BYTES, "animated cover segment exceeded 8 MiB");
+            buf.extend_from_slice(&chunk);
+        }
+        anyhow::Ok(buf)
+    };
     let mut playlist_url = base.clone();
     let mut playlist = text(base.clone()).await?;
     let all = variants(&playlist);
@@ -368,8 +378,12 @@ pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Resul
     }
     let (init, files) = media(&playlist).ok_or_else(|| anyhow::anyhow!("not fragmented MP4"))?;
     let mut out = Vec::with_capacity(files.len());
+    let mut clip_bytes = 0usize;
     for f in &files {
-        out.push(bytes(playlist_url.join(f)?).await?);
+        let seg = bytes(playlist_url.join(f)?).await?;
+        clip_bytes += seg.len();
+        anyhow::ensure!(clip_bytes <= MAX_CLIP_BYTES, "animated cover clip exceeded 24 MiB");
+        out.push(seg);
     }
     // In one of those files, the init segment is at its start: only that much of it again.
     let init = match files.iter().position(|f| *f == init) {

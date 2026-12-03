@@ -1092,7 +1092,7 @@ pub struct App {
     pub(super) alarm: crate::addons::AlarmState,
     pub(super) addon_smart_artist_shuffle: bool,
     pub(super) addon_freshness_filter: bool,
-    freshness_skip_gen: u64,
+    pub(super) freshness_skip_gen: u64,
     freshness_skip_streak: usize,
     pub(super) addon_8d_pan: bool,
     pan_8d_saved_balance: Option<i8>,
@@ -1104,7 +1104,7 @@ pub struct App {
     pub(super) blocked_filters: crate::addons::BlockedFilters,
     pub(super) blocked_artist_input: String,
     pub(super) blocked_keyword_input: String,
-    blocked_skip_gen: u64,
+    pub(super) blocked_skip_gen: u64,
     blocked_skip_streak: u8,
     pub(super) addon_night_mode: bool,
     pub(super) addon_micro_fade: bool,
@@ -1120,8 +1120,11 @@ pub struct App {
     pub(super) recap_timeframe: u8,
     pub(super) recap_goal_mins: u32,
     pub(super) personal_mixes: Vec<crate::addons::PersonalMix>,
-    personal_mixes_sig: (u32, usize, usize, usize, u64, bool),
+    /// Locked per `(day_idx, reroll_salt, hide_explicit, has_home_seed)` so playing songs never reshuffles an open mix.
+    personal_mixes_sig: (u32, u64, bool, bool),
     pub(super) personal_mixes_salt: u64,
+    pub(super) playing_personal_mix: bool,
+    pub(super) pending_personal_mix_play: bool,
     zoom: f32,
 }
 
@@ -1758,11 +1761,13 @@ impl App {
             addon_floating_lyrics: get("addon_floating_lyrics").is_some_and(|v| v == "1"),
             obs_last_cover_id: String::new(),
             obs_last_json_at: -10.0,
-            recap_timeframe: 0,
+            recap_timeframe: get("recap_timeframe").and_then(|v| v.parse().ok()).unwrap_or(0).min(3),
             recap_goal_mins: get("recap_goal_mins").and_then(|v| v.parse().ok()).unwrap_or(30),
             personal_mixes: Vec::new(),
-            personal_mixes_sig: (0, 0, 0, 0, 0, false),
+            personal_mixes_sig: (0, 0, false, false),
             personal_mixes_salt: 0,
+            playing_personal_mix: false,
+            pending_personal_mix_play: false,
             zoom: 1.0,
             home_mood: false,
         };
@@ -2152,11 +2157,18 @@ impl App {
     /// Refresh cached Daily Mixes (1–3) & Monthly Mix when the calendar day or track pool changes.
     pub(super) fn ensure_personal_mixes(&mut self) {
         let (_, _, day_idx) = crate::addons::local_year_month_day();
-        let hist_len = self.play_history.entries.len();
-        let liked_len = self.lists.get("LM").map_or(0, |o| o.c.tracks.len());
-        let home_len = self.home.as_ref().map_or(0, |h| h.shelves.len());
-        let sig = (day_idx, hist_len, liked_len, home_len, self.personal_mixes_salt, self.hide_explicit);
+        // Only allow a one-time bootstrap rebuild when Home first loads; never rebuild on song clicks/plays!
+        let has_home = self.home.as_ref().is_some_and(|h| !h.shelves.is_empty());
+        let sig = (day_idx, self.personal_mixes_salt, self.hide_explicit, has_home);
         if sig == self.personal_mixes_sig && !self.personal_mixes.is_empty() {
+            return;
+        }
+        // Once today's full set of mixes (Daily 1-3 + Monthly) is built, keep it rock-solid until midnight or Refresh Mix.
+        if self.personal_mixes_sig.0 == day_idx
+            && self.personal_mixes_sig.1 == self.personal_mixes_salt
+            && self.personal_mixes_sig.2 == self.hide_explicit
+            && self.personal_mixes.len() >= 4
+        {
             return;
         }
         let mut pool: Vec<Track> = Vec::new();
@@ -2165,6 +2177,11 @@ impl App {
         }
         if let Some(liked) = self.lists.get("LM") {
             pool.extend(liked.c.tracks.iter().cloned());
+        }
+        for list in self.lists.opened() {
+            if list.c.id != "LM" {
+                pool.extend(list.c.tracks.iter().cloned());
+            }
         }
         for e in &self.queue.entries {
             pool.push(e.track.clone());
@@ -2716,7 +2733,9 @@ impl eframe::App for App {
             }
         }
         // Freshness Filter: run before history/EQ so skipped tracks never pollute History
+        // (bypassed for Daily/Monthly Mixes which are intentionally built from your recent favorites)
         if self.addon_freshness_filter
+            && !self.playing_personal_mix
             && !self.jam.guest()
             && !self.repeats_one()
             && (self.playing() || self.buffering)
@@ -3902,6 +3921,7 @@ impl eframe::App for App {
         storage.set_string("addon_micro_fade", b(self.addon_micro_fade));
         storage.set_string("addon_auto_duck", b(self.addon_auto_duck));
         storage.set_string("addon_floating_lyrics", b(self.addon_floating_lyrics));
+        storage.set_string("recap_timeframe", self.recap_timeframe.to_string());
         storage.set_string("recap_goal_mins", self.recap_goal_mins.to_string());
         storage.set_string("alarm_enabled", b(self.alarm.enabled));
         storage.set_string("alarm_hour", self.alarm.hour.to_string());

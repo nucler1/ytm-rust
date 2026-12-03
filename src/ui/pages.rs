@@ -816,18 +816,26 @@ fn home_personal_mixes_shelf(app: &mut App, ui: &mut Ui) {
     let mixes = app.personal_mixes.clone();
     let card_w = 180.0;
     let card_h = 248.0;
-    let (l, r) = shelf_header(ui, "Made for you", Some("Daily & monthly mixes built from your listening"), None, Some((true, true)));
+    let overflows = mixes.len() as f32 * (card_w + 16.0) > ui.available_width() + 4.0;
+    let (l, r) = shelf_header(
+        ui,
+        "Made for you",
+        Some("Daily & monthly mixes built from your listening"),
+        None,
+        overflows.then_some((true, true)),
+    );
     let nudge = r as i32 - l as i32;
     let mut open_key: Option<String> = None;
     let mut play_tracks: Option<(String, Vec<Track>)> = None;
     widgets::h_scroll_drag(ui, "home-personal-mixes", nudge, mixes.len(), card_w, 16.0, false, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         for mix in &mixes {
+            ui.push_id(&mix.key, |ui| {
             let [cr, cg, cb] = mix.accent_rgb;
             let accent = Color32::from_rgb(cr, cg, cb);
             let (card_r, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             if !ui.is_rect_visible(card_r) {
-                continue;
+                return;
             }
             let cover_side = card_w - 20.0;
             let art_r = Rect::from_min_size(card_r.min + vec2(10.0, 10.0), Vec2::splat(cover_side));
@@ -919,9 +927,11 @@ fn home_personal_mixes_shelf(app: &mut App, ui: &mut Ui) {
             } else if card_resp.clicked() {
                 open_key = Some(mix.key.clone());
             }
+            });
         }
     });
     if let Some((title, tracks)) = play_tracks {
+        app.pending_personal_mix_play = true;
         app.actions.push(Action::Play(tracks, 0));
         app.toast(format!("Playing {title}"));
     } else if let Some(key) = open_key {
@@ -1010,8 +1020,18 @@ fn personal_mix_page(app: &mut App, ui: &mut Ui, key: &str, now: f64) {
                         app.actions.push(Action::Play(shuf, 0));
                     }
                     if pill(ui, "Add to queue", Some(icon::LIST_PLUS), false).clicked() && !visible.is_empty() {
+                        let mut start_now = false;
                         for t in &visible {
-                            app.actions.push(Action::Enqueue(t.clone()));
+                            let entry = super::jam::host_entry(app, t.clone(), false);
+                            if app.queue.enqueue(entry) {
+                                start_now = true;
+                            }
+                        }
+                        super::jam::reorder(app);
+                        if start_now {
+                            app.play_current();
+                        } else {
+                            app.prefetch_next();
                         }
                         app.toast(format!("Added {} song(s) to queue", visible.len()));
                     }
@@ -1836,7 +1856,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     let own = logged_in && !auto && !is_album && c.owned;
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
-                        widgets::menu_body(ui, 190.0);
+                        widgets::menu_body(ui, 210.0);
                         if !tracks.is_empty() {
                             if widgets::menu_action(ui, Some(icon::SKIP_FORWARD), crate::tr!("player-play-next")) {
                                 acts.push(Action::QueueCollection(target.clone(), true));
@@ -1865,7 +1885,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         }
                         if !is_album {
                             widgets::menu_divider(ui);
-                            if widgets::menu_action(ui, Some(icon::DOWNLOAD), "Export tracklist (.csv / .m3u / .txt)") {
+                            if widgets::menu_action(ui, Some(icon::DOWNLOAD), "Export tracklist…") {
                                 let title_copy = c.title.clone();
                                 let tracks_copy = tracks.to_vec();
                                 let slot = backup_slot.clone();
@@ -1898,12 +1918,12 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                                     )
                                 });
                             }
-                            if widgets::menu_action(ui, Some(icon::SETTINGS), "Save current EQ & preset for playlist") {
+                            if widgets::menu_action(ui, Some(icon::SETTINGS), "Save EQ for playlist") {
                                 save_profile = true;
                                 pending_toast = Some("Saved default EQ & audio preset for this playlist".to_owned());
                             }
                             if has_playlist_profile
-                                && widgets::menu_action(ui, Some(icon::TRASH_2), "Clear saved playlist EQ")
+                                && widgets::menu_action(ui, Some(icon::TRASH_2), "Clear playlist EQ")
                             {
                                 clear_profile = true;
                                 pending_toast = Some("Cleared saved playlist EQ preset".to_owned());
