@@ -67,12 +67,12 @@ pub fn from_args() -> Option<String> {
 
 /// Queue a code for the UI (e.g. from the launch arguments).
 pub fn push(code: String) {
-    PENDING.lock().unwrap().push(code);
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(code);
 }
 
 /// Codes received since the last call, oldest first.
 pub fn take() -> Vec<String> {
-    std::mem::take(&mut *PENDING.lock().unwrap())
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Whether a later launch asked for the window since the last call.

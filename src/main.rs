@@ -50,6 +50,7 @@ mod recognize;
 mod remote;
 mod shader;
 mod sponsorblock;
+mod addons;
 mod stats;
 mod stream;
 mod widbar;

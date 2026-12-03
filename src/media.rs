@@ -95,7 +95,7 @@ pub struct Media {
     shuffle: Option<bool>,
     repeat: Option<LoopStatus>,
     #[cfg(windows)]
-    thumbbar: Option<Box<std::cell::RefCell<Option<thumbbar::ThumbBar>>>>,
+    thumbbar: Option<std::rc::Rc<std::cell::RefCell<Option<thumbbar::ThumbBar>>>>,
 }
 
 impl Media {

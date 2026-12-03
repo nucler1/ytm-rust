@@ -362,7 +362,8 @@ impl Conn {
     /// When (locally) the server time `ts` was.
     fn local_instant(&self, ts: i64) -> Instant {
         let age = ((crate::unix_ms() as i64) + self.offset.load(Ordering::Relaxed) - ts).clamp(0, 60_000);
-        Instant::now() - Duration::from_millis(age as u64)
+        let now = Instant::now();
+        now.checked_sub(Duration::from_millis(age as u64)).unwrap_or(now)
     }
 
     async fn run(mut self, mut out: mpsc::UnboundedReceiver<Out>) {
@@ -397,8 +398,12 @@ impl Conn {
                     self.emit(Event::Reconnecting);
                     tokio::time::sleep(Duration::from_secs(2 * retries)).await;
                     // Leaving while reconnecting.
-                    if matches!(out.try_recv(), Ok(Out::Leave)) || out.is_closed() {
-                        return;
+                    loop {
+                        match out.try_recv() {
+                            Ok(Out::Leave) | Err(mpsc::error::TryRecvError::Disconnected) => return,
+                            Ok(Out::Text(_)) => {}
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                        }
                     }
                 }
             }

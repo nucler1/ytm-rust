@@ -117,6 +117,11 @@ impl QueueFile {
             items: &'a [T],
         }
         let bytes = serde_json::to_vec(&Output { version: 1, owner, items })?;
+        if let Some(dir) = self.0.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)?;
+        }
         loop {
             let temp = self.temp_path();
             let mut options = fs::OpenOptions::new();

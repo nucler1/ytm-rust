@@ -91,6 +91,8 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// Spotify-style generated Daily Mix or Monthly Mix.
+    Mix(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -234,6 +236,12 @@ impl AccentSource {
     }
 }
 
+/// The narrow window's queue, floating over the page: the player bar's seek strip goes
+/// above it.
+pub(super) fn queue_float_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, egui::Id::unique("queue-float"))
+}
+
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
@@ -244,6 +252,8 @@ pub enum Action {
     /// A page's Shuffle button: its songs shuffled, with shuffle on.
     Shuffle(Vec<Track>),
     PlayCollection(Target, bool),
+    /// An album's or playlist's songs after the current one (`true`), or at the end of the queue.
+    QueueCollection(Target, bool),
     /// Click on a card: songs start a radio, everything else opens its page.
     Open(Target),
     /// A pasted link: a song plays (with true, it goes to the queue's end), the rest opens.
@@ -251,6 +261,10 @@ pub enum Action {
     PlayNext(Track),
     Enqueue(Track),
     Radio(Track),
+    /// An album's, playlist's or artist's own mix: its first song, then the mix.
+    Mix(Track, String),
+    /// Its length and credits, in a dialog.
+    SongInfo(Track),
     Go(Page),
     QueueJump(usize),
     QueueRemove(usize),
@@ -341,7 +355,7 @@ enum NewCover {
 
 enum Dialog {
     /// `query` narrows the list down to the playlists whose names have its words.
-    PickPlaylist { tracks: Vec<Track>, query: String },
+    PickPlaylist { tracks: Vec<Track>, query: String, ticks: dialogs::Ticks },
     NewPlaylist { title: String, tracks: Vec<Track> },
     /// `thumbs`: its cover now; `cover`: what Save does to it.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
@@ -356,6 +370,16 @@ enum Dialog {
     /// `info` until it loads; `busy` while a change is on its way; `confirm_off` asks
     /// before turning collaboration off (that removes the collaborators).
     Collaborate { id: String, info: Option<crate::ytm::Collaboration>, busy: bool, confirm_off: bool },
+    /// A song's length and credits (`track`).
+    SongInfo { track: Track, credits: SongCredits },
+}
+
+/// Song info's credits: none to ask for (an upload), on their way, or as they came.
+enum SongCredits {
+    None,
+    Loading,
+    Loaded(Vec<crate::ytm::Credit>),
+    Failed,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -431,6 +455,7 @@ pub struct Channels {
 /// its answer (works, message).
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
+type PendingPick<T> = Arc<std::sync::Mutex<Option<Result<T, String>>>>;
 
 pub struct App {
     backend: Backend,
@@ -483,8 +508,14 @@ pub struct App {
     /// Asked to play (shuffled?) before its songs are here: a playlist's first page, or
     /// an album's or artist's songs (`Req::PlayCollection`).
     play_pending: Option<(Target, bool)>,
+    /// Albums and playlists asked to go next (`true`) or into the queue before their songs
+    /// are here (`Req::PlayCollection`), in the order asked.
+    queue_pending: Vec<(Target, bool)>,
     /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
     link_pending: Option<Link>,
+    /// The song a link is playing and where in it the link starts it, while it's started
+    /// (`play_from_link`).
+    link_start: Option<(String, Duration)>,
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
@@ -568,6 +599,9 @@ pub struct App {
     offline_play_pending: Option<offline_playlists::PendingPlay>,
     /// Albums, playlists and selections downloading now.
     download_runs: Vec<crate::backend::DownloadRun>,
+    /// Songs a playlist kept downloaded couldn't download as it caught up, this session:
+    /// said once, not each time it tries them again.
+    kept_failed: HashSet<String>,
     /// Whether a collection's songs are all downloaded, by its id, as its page last
     /// found (with how many songs it had then); cleared when a download finishes.
     all_downloaded: HashMap<String, (u64, bool)>,
@@ -586,8 +620,9 @@ pub struct App {
     kept_pending: HashMap<String, crate::backend::KeptDownload>,
     /// Songs added while the list's check or confirmation was pending.
     kept_followup: HashMap<String, Vec<Track>>,
-    /// Cancelled runs and declined prompts wait for an explicit re-enable.
-    kept_cancelled: HashSet<String>,
+    /// Playlists just turned on, kept once their first download is checked (and, when
+    /// it's large, confirmed): until then they aren't saved as kept.
+    kept_asking: HashSet<String>,
     ratings: ratings::Ratings,
     rating_settings: ratings::Settings,
     selection: Selection,
@@ -693,7 +728,11 @@ pub struct App {
     /// The language picked in Settings (`None`: the system's), saved; this run shows
     /// [`crate::i18n::current`] until the next start.
     language: Option<String>,
-    radio_pending: bool,
+    /// The radio asked for and not answered yet, by its ask (`Req::Radio`). An answer for
+    /// any other is for a queue since replaced.
+    radio_pending: Option<u64>,
+    /// How many radios have been asked for: the last one's ask.
+    radio_asks: u64,
     /// Smart shuffle (Settings › Playback): songs from a radio mixed in while shuffled; and
     /// the song whose radio is on its way for it.
     smart_shuffle: bool,
@@ -760,6 +799,9 @@ pub struct App {
     stats: crate::stats::Stats,
     stats_dirty: bool,
     stats_last_tick: f64,
+    stats_play_gen: u64,
+    stats_gen_secs: u64,
+    stats_gen_counted: bool,
     stats_last_save: f64,
     addon_auto_pause: bool,
     addon_auto_resume_unlock: bool,
@@ -811,6 +853,10 @@ pub struct App {
     /// Transpose, in semitones, from the speed button's card: the pitch without the
     /// tempo (not saved: 0 each launch, like the speed).
     transpose: i32,
+    /// The reverb, 0 (off) to 100: not saved either, so it's never left on unnoticed
+    /// for every song. Its room is saved, as a taste.
+    reverb: u8,
+    reverb_room: crate::audio::reverb::RoomSize,
     /// The next song starts because this one is ending: crossfade into it.
     handoff: bool,
     /// The sleep timer, when it's set (not saved).
@@ -836,6 +882,8 @@ pub struct App {
     /// A past search was removed during the current press: the rows below slide up
     /// under the held pointer, and must not go too.
     forget_held: bool,
+    /// A suggested song's or album's menu is open over the dropdown, which stays for it.
+    search_menu: bool,
     /// The past search being removed (its token) and when: it folds away first.
     forgetting: Option<(String, f64)>,
     /// Smooth scrolling: wheel distance still to be scrolled, or a touchpad coast.
@@ -1016,6 +1064,64 @@ pub struct App {
     pub(super) spotify_np_panel: bool,
     start_minimized: bool,
     pub(super) video_override: Option<(String, bool)>,
+    pub(super) addon_obs_export: bool,
+    obs_last_written: Option<(String, bool)>,
+    pub(super) addon_game_mode: bool,
+    pub(super) game_mode_active: bool,
+    game_mode_checked_at: f64,
+    pub(super) addon_device_profiles: bool,
+    pub(super) device_profiles: crate::addons::DeviceProfiles,
+    last_device_key: Option<String>,
+    pub(super) bookmarks: crate::addons::Bookmarks,
+    pub(super) bookmark_label: String,
+    pub(super) queue_filter: String,
+    pub(super) autoeq_pick_pending: PendingPick<(String, [f32; 10])>,
+    pub(super) backup_pick_pending: PendingPick<(bool, String)>,
+    pub(super) track_trims: crate::addons::TrackTrims,
+    trim_applied_gen: u64,
+    trim_end_seek_at: f64,
+    pub(super) play_history: crate::addons::PlayHistory,
+    history_last_gen: u64,
+    pub(super) queue_show_history: bool,
+    pub(super) song_tags: crate::addons::SongTags,
+    pub(super) tag_input: String,
+    pub(super) artist_eq: crate::addons::ArtistEqProfiles,
+    artist_eq_last_gen: u64,
+    pub(super) artist_eq_prev_on: Option<bool>,
+    pub(super) pomodoro: crate::addons::Pomodoro,
+    pub(super) alarm: crate::addons::AlarmState,
+    pub(super) addon_smart_artist_shuffle: bool,
+    pub(super) addon_freshness_filter: bool,
+    freshness_skip_gen: u64,
+    freshness_skip_streak: usize,
+    pub(super) addon_8d_pan: bool,
+    pan_8d_saved_balance: Option<i8>,
+    pub(super) volume_cap_pct: u8,
+    pub(super) poster_mode: bool,
+    pub(super) playlist_profiles: crate::addons::PlaylistProfiles,
+    playlist_profile_applied: Option<String>,
+    playlist_profile_prev: Option<crate::addons::PlaylistProfile>,
+    pub(super) blocked_filters: crate::addons::BlockedFilters,
+    pub(super) blocked_artist_input: String,
+    pub(super) blocked_keyword_input: String,
+    blocked_skip_gen: u64,
+    blocked_skip_streak: u8,
+    pub(super) addon_night_mode: bool,
+    pub(super) addon_micro_fade: bool,
+    micro_fade_was_playing: bool,
+    micro_fade_last_gen: u64,
+    micro_fade_start: Option<(std::time::Instant, f32)>,
+    pub(super) addon_auto_duck: bool,
+    duck_checked_at: f64,
+    duck_saved_vol: Option<f32>,
+    pub(super) addon_floating_lyrics: bool,
+    obs_last_cover_id: String,
+    obs_last_json_at: f64,
+    pub(super) recap_timeframe: u8,
+    pub(super) recap_goal_mins: u32,
+    pub(super) personal_mixes: Vec<crate::addons::PersonalMix>,
+    personal_mixes_sig: (u32, usize, usize, usize, u64, bool),
+    pub(super) personal_mixes_salt: u64,
     zoom: f32,
 }
 
@@ -1047,18 +1153,44 @@ fn load_eq_loadouts(data_dir: &std::path::Path) -> Vec<EqLoadout> {
     list
 }
 
+static DISK_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn enqueue_io(task: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc;
+    static TX: std::sync::OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new().name("ui-persist".into()).spawn(move || {
+            for job in rx {
+                let _guard = DISK_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                job();
+            }
+        });
+        tx
+    });
+    if let Err(mpsc::SendError(job)) = tx.send(Box::new(task)) {
+        let _guard = DISK_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        job();
+    }
+}
+
+fn write_atomic_bytes(data_dir: &std::path::Path, path: &std::path::Path, bytes: &[u8]) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
 pub(super) fn save_eq_loadouts(data_dir: &std::path::Path, list: &[EqLoadout]) {
-    let path = data_dir.join(EQ_LOADOUTS_FILE);
     let capped = &list[..list.len().min(MAX_EQ_LOADOUTS)];
     let Ok(bytes) = serde_json::to_vec(capped) else {
         return;
     };
-    let _ = std::fs::create_dir_all(data_dir);
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(&path, &bytes);
-    }
+    let dir = data_dir.to_path_buf();
+    let path = dir.join(EQ_LOADOUTS_FILE);
+    enqueue_io(move || write_atomic_bytes(&dir, &path, &bytes));
 }
 
 fn load_song_eq(data_dir: &std::path::Path) -> std::collections::HashMap<String, crate::audio::eq::Gains> {
@@ -1075,16 +1207,31 @@ fn load_song_eq(data_dir: &std::path::Path) -> std::collections::HashMap<String,
 }
 
 pub(super) fn save_song_eq(data_dir: &std::path::Path, map: &std::collections::HashMap<String, crate::audio::eq::Gains>) {
-    let path = data_dir.join(SONG_EQ_FILE);
     let Ok(bytes) = serde_json::to_vec(map) else {
         return;
     };
-    let _ = std::fs::create_dir_all(data_dir);
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(&path, &bytes);
-    }
+    let dir = data_dir.to_path_buf();
+    let path = dir.join(SONG_EQ_FILE);
+    enqueue_io(move || write_atomic_bytes(&dir, &path, &bytes));
+}
+
+fn save_song_eq_sync(data_dir: &std::path::Path, map: &std::collections::HashMap<String, crate::audio::eq::Gains>) {
+    let Ok(bytes) = serde_json::to_vec(map) else {
+        return;
+    };
+    let _guard = DISK_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_atomic_bytes(data_dir, &data_dir.join(SONG_EQ_FILE), &bytes);
+}
+
+fn save_stats_async(data_dir: &std::path::Path, stats: &crate::stats::Stats) {
+    let stats = stats.clone();
+    let dir = data_dir.to_path_buf();
+    enqueue_io(move || stats.save(&dir));
+}
+
+fn save_stats_sync(data_dir: &std::path::Path, stats: &crate::stats::Stats) {
+    let _guard = DISK_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    stats.save(data_dir);
 }
 
 /// The equalizer's bands as saved: ten comma-separated dB values.
@@ -1192,7 +1339,9 @@ impl App {
             queue_source: None,
             played_title: None,
             play_pending: None,
+            queue_pending: Vec::new(),
             link_pending: None,
+            link_start: None,
             link_preview: None,
             bg,
             page: Page::Home,
@@ -1238,6 +1387,7 @@ impl App {
             offline_playlist: None,
             offline_play_pending: None,
             download_runs: Vec::new(),
+            kept_failed: HashSet::new(),
             all_downloaded: HashMap::new(),
             picked_uploads: Default::default(),
             picked_cover: Default::default(),
@@ -1246,7 +1396,7 @@ impl App {
             kept_downloaded: get("kept_downloaded").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
             kept_pending: HashMap::new(),
             kept_followup: HashMap::new(),
-            kept_cancelled: HashSet::new(),
+            kept_asking: HashSet::new(),
             ratings: Default::default(),
             rating_settings: ratings::Settings::load(get),
             selection: Selection::default(),
@@ -1363,7 +1513,8 @@ impl App {
             proxy_test: Default::default(),
             restart_app: false,
             media_cover: Default::default(),
-            radio_pending: false,
+            radio_pending: None,
+            radio_asks: 0,
             smart_shuffle: get("smart_shuffle").is_some_and(|v| v == "1"),
             smart_seed: None,
             ended: false,
@@ -1406,6 +1557,9 @@ impl App {
             stats: crate::stats::Stats::load(backend.data_dir()),
             stats_dirty: false,
             stats_last_tick: 0.0,
+            stats_play_gen: 0,
+            stats_gen_secs: 0,
+            stats_gen_counted: false,
             stats_last_save: 0.0,
             addon_auto_pause: get("addon_auto_pause").is_none_or(|v| v == "1"),
             addon_auto_resume_unlock: get("addon_auto_resume_unlock").is_some_and(|v| v == "1"),
@@ -1457,6 +1611,8 @@ impl App {
             speed: 1.0,
             keep_pitch: get("keep_pitch").is_none_or(|v| v == "1"),
             transpose: 0,
+            reverb: 0,
+            reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
             segment_skipped: f64::NEG_INFINITY,
             ab_loop: None,
@@ -1469,6 +1625,7 @@ impl App {
             search_focused: false,
             search_refocus: false,
             forget_held: false,
+            search_menu: false,
             forgetting: None,
             wheel: wheel::Glide::default(),
             autoscroll: autoscroll::Autoscroll::default(),
@@ -1542,6 +1699,70 @@ impl App {
             spotify_np_panel: get("spotify_np_panel").is_none_or(|v| v != "0"),
             start_minimized: std::env::args_os().any(|a| a == "--minimized"),
             video_override: None,
+            addon_obs_export: get("addon_obs_export").is_some_and(|v| v == "1"),
+            obs_last_written: None,
+            addon_game_mode: get("addon_game_mode").is_some_and(|v| v == "1"),
+            game_mode_active: false,
+            game_mode_checked_at: 0.0,
+            addon_device_profiles: get("addon_device_profiles").is_some_and(|v| v == "1"),
+            device_profiles: crate::addons::DeviceProfiles::load(backend.data_dir()),
+            last_device_key: None,
+            bookmarks: crate::addons::Bookmarks::load(backend.data_dir()),
+            bookmark_label: String::new(),
+            queue_filter: String::new(),
+            autoeq_pick_pending: Default::default(),
+            backup_pick_pending: Default::default(),
+            track_trims: crate::addons::TrackTrims::load(backend.data_dir()),
+            trim_applied_gen: 0,
+            trim_end_seek_at: -10.0,
+            play_history: crate::addons::PlayHistory::load(backend.data_dir()),
+            history_last_gen: 0,
+            queue_show_history: false,
+            song_tags: crate::addons::SongTags::load(backend.data_dir()),
+            tag_input: String::new(),
+            artist_eq: crate::addons::ArtistEqProfiles::load(backend.data_dir()),
+            artist_eq_last_gen: 0,
+            artist_eq_prev_on: None,
+            pomodoro: crate::addons::Pomodoro::default(),
+            alarm: crate::addons::AlarmState {
+                enabled: get("alarm_enabled").is_some_and(|v| v == "1"),
+                hour: get("alarm_hour").and_then(|v| v.parse().ok()).unwrap_or(7).min(23),
+                minute: get("alarm_minute").and_then(|v| v.parse().ok()).unwrap_or(30).min(59),
+                last_fired_day: 0,
+                fade_start: None,
+            },
+            addon_smart_artist_shuffle: get("addon_smart_artist_shuffle").is_some_and(|v| v == "1"),
+            addon_freshness_filter: get("addon_freshness_filter").is_some_and(|v| v == "1"),
+            freshness_skip_gen: 0,
+            freshness_skip_streak: 0,
+            addon_8d_pan: false,
+            pan_8d_saved_balance: None,
+            volume_cap_pct: get("volume_cap_pct").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(50, 100),
+            poster_mode: false,
+            playlist_profiles: crate::addons::PlaylistProfiles::load(backend.data_dir()),
+            playlist_profile_applied: None,
+            playlist_profile_prev: None,
+            blocked_filters: crate::addons::BlockedFilters::load(backend.data_dir()),
+            blocked_artist_input: String::new(),
+            blocked_keyword_input: String::new(),
+            blocked_skip_gen: 0,
+            blocked_skip_streak: 0,
+            addon_night_mode: get("addon_night_mode").is_some_and(|v| v == "1"),
+            addon_micro_fade: get("addon_micro_fade").is_some_and(|v| v == "1"),
+            micro_fade_was_playing: false,
+            micro_fade_last_gen: 0,
+            micro_fade_start: None,
+            addon_auto_duck: get("addon_auto_duck").is_some_and(|v| v == "1"),
+            duck_checked_at: -10.0,
+            duck_saved_vol: None,
+            addon_floating_lyrics: get("addon_floating_lyrics").is_some_and(|v| v == "1"),
+            obs_last_cover_id: String::new(),
+            obs_last_json_at: -10.0,
+            recap_timeframe: 0,
+            recap_goal_mins: get("recap_goal_mins").and_then(|v| v.parse().ok()).unwrap_or(30),
+            personal_mixes: Vec::new(),
+            personal_mixes_sig: (0, 0, 0, 0, 0, false),
+            personal_mixes_salt: 0,
             zoom: 1.0,
             home_mood: false,
         };
@@ -1596,7 +1817,7 @@ impl App {
         }
         // YTM_UPLOAD=<file>[|<file>…] uploads those files as if they had been picked together.
         if let Some(f) = std::env::var("YTM_UPLOAD").ok().filter(|f| !f.is_empty()) {
-            *app.picked_uploads.lock().unwrap() = Some(f.split('|').map(Into::into).collect());
+            *app.picked_uploads.lock().unwrap_or_else(|e| e.into_inner()) = Some(f.split('|').map(Into::into).collect());
         }
         // Dev hook: YTM_PROXY_INPUT=<address> opens Settings › Network on Custom with it typed in.
         if let Some(v) = dev_var("YTM_PROXY_INPUT") {
@@ -1906,6 +2127,122 @@ impl App {
         }
     }
 
+    /// Maximum allowed output volume under the ear-protection cap (`0.50..=1.0`).
+    pub(super) fn max_volume(&self) -> f32 {
+        (f32::from(self.volume_cap_pct) / 100.0).clamp(0.5, 1.0)
+    }
+
+    /// Remove a saved playlist profile and immediately restore prior global EQ/preset if active.
+    pub(super) fn clear_playlist_profile(&mut self, id: &str) {
+        self.playlist_profiles.remove(id, self.backend.data_dir());
+        if self.playlist_profile_applied.as_deref() == Some(id) {
+            self.playlist_profile_applied = None;
+            if let Some(prev) = self.playlist_profile_prev.take() {
+                self.eq_on = prev.eq_on;
+                self.eq_gains = prev.eq_gains;
+                self.audio.set_eq(prev.eq_on, &prev.eq_gains, self.eq_no_clip);
+                self.speed = prev.speed;
+                self.transpose = prev.transpose;
+                self.reverb = prev.reverb;
+                self.sync_tempo();
+            }
+        }
+    }
+
+    /// Refresh cached Daily Mixes (1–3) & Monthly Mix when the calendar day or track pool changes.
+    pub(super) fn ensure_personal_mixes(&mut self) {
+        let (_, _, day_idx) = crate::addons::local_year_month_day();
+        let hist_len = self.play_history.entries.len();
+        let liked_len = self.lists.get("LM").map_or(0, |o| o.c.tracks.len());
+        let home_len = self.home.as_ref().map_or(0, |h| h.shelves.len());
+        let sig = (day_idx, hist_len, liked_len, home_len, self.personal_mixes_salt, self.hide_explicit);
+        if sig == self.personal_mixes_sig && !self.personal_mixes.is_empty() {
+            return;
+        }
+        let mut pool: Vec<Track> = Vec::new();
+        for e in &self.play_history.entries {
+            pool.push(e.track.clone());
+        }
+        if let Some(liked) = self.lists.get("LM") {
+            pool.extend(liked.c.tracks.iter().cloned());
+        }
+        for e in &self.queue.entries {
+            pool.push(e.track.clone());
+        }
+        if let Some(h) = &self.home {
+            for s in &h.shelves {
+                match &s.kind {
+                    crate::model::ShelfKind::Songs { tracks, .. } => pool.extend(tracks.iter().cloned()),
+                    crate::model::ShelfKind::Cards(cards) => {
+                        for c in cards {
+                            if let Target::Song(t) = &c.target {
+                                pool.push(t.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.hide_explicit {
+            pool.retain(|t| !t.explicit);
+        }
+        self.personal_mixes = crate::addons::generate_personal_mixes(&pool, &self.stats, &self.play_history, self.personal_mixes_salt);
+        self.personal_mixes_sig = sig;
+    }
+
+    /// Pick a pseudo-random track from history, queue, or current song and start an instant radio mix.
+    pub(super) fn surprise_me(&mut self) {
+        let mut pool: Vec<Track> = self.play_history.entries.iter().map(|e| e.track.clone()).collect();
+        if pool.is_empty() {
+            pool = self.queue.entries.iter().map(|e| e.track.clone()).collect();
+        }
+        if pool.is_empty()
+            && let Some(liked) = self.lists.get("LM")
+        {
+            pool = liked.c.tracks.clone();
+        }
+        if pool.is_empty()
+            && let Some(t) = self.current().cloned()
+        {
+            pool.push(t);
+        }
+        if pool.is_empty() {
+            self.toast("Play a song first so Surprise Me has a seed");
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as usize);
+        let pick = pool[nanos % pool.len()].clone();
+        self.toast(format!("Surprise Me — radio from \"{}\"", pick.title));
+        self.actions.push(Action::Radio(pick));
+    }
+
+    /// Current active synced lyric line (or `Title — Artist` fallback) for the floating lyrics strip.
+    fn current_floating_lyric(&self, now: f64) -> Option<String> {
+        let track = self.playing_track()?;
+        if let Some((lid, set)) = &self.lyrics
+            && lid == &track.id
+            && let Some(lyr) = self.lyric_prefs.choose(lid, set).and_then(|p| set.get(p))
+            && lyr.sync != crate::lyrics::Sync::None
+        {
+            let pos = self.audio.status.position_smooth().as_secs_f64() - self.audio.status.lyric_latency().as_secs_f64();
+            let t = pos - self.lyric_prefs.offset(lid, lyr.provider, lyr.sync == crate::lyrics::Sync::Word);
+            let t_ms = (t * 1000.0) as i32;
+            let _ = now;
+            if let Some(line) = lyr
+                .lines
+                .iter()
+                .rev()
+                .find(|l| !l.instrumental && !l.text.trim().is_empty() && l.start <= t_ms)
+            {
+                return Some(line.text.trim().to_owned());
+            }
+        }
+        let artist = track.artist_line();
+        Some(if artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.title, artist) })
+    }
+
     /// Where the "From file" accent colour is read from.
     fn accent_file(&self) -> std::path::PathBuf {
         self.backend.data_dir().join("accent.txt")
@@ -2105,7 +2442,7 @@ impl eframe::App for App {
         }
         self.request_lyric_extras();
         // Upload: files from the picker, or dropped onto the window.
-        let mut files = self.picked_uploads.lock().unwrap().take().unwrap_or_default();
+        let mut files = self.picked_uploads.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()));
         if !files.is_empty() {
             self.upload_files(files);
@@ -2176,7 +2513,7 @@ impl eframe::App for App {
         let was_hidden = self.window_hidden;
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         // Turn off audio FFT spectrum analysis whenever the visualizer cannot be seen.
-        self.audio.set_spectrum(!self.window_hidden && self.visualizer && (self.np_open || self.mini.showing()));
+        self.audio.set_spectrum(!self.window_hidden && !self.game_mode_active && self.visualizer && (self.np_open || self.mini.showing()));
         if self.window_hidden && !was_hidden {
             ctx.forget_all_images();
             crate::canvas::clear_cache();
@@ -2262,6 +2599,408 @@ impl eframe::App for App {
         self.sync_scrobbles();
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
+        // Night Mode soft DRC sync (atomic, zero allocations)
+        self.audio.set_night_mode(self.addon_night_mode);
+        // Volume Safe-Guard / Ear Protection Cap
+        if self.volume_cap_pct < 100 {
+            let max_v = self.max_volume();
+            if self.audio.own_volume() > max_v + 0.005 {
+                self.audio.set_volume(max_v);
+            }
+        }
+        // Micro-Fade on resume / track change (180 ms smooth ramp)
+        let is_playing_now = self.playing();
+        if self.addon_micro_fade && self.alarm.fade_start.is_none() && self.duck_saved_vol.is_none() {
+            let started_fresh = is_playing_now && (!self.micro_fade_was_playing || self.generation != self.micro_fade_last_gen);
+            if started_fresh {
+                let base = self.micro_fade_start.map_or_else(|| self.audio.own_volume(), |(_, t)| t);
+                let target = base.min(self.max_volume());
+                if target > 0.04 {
+                    self.micro_fade_start = Some((std::time::Instant::now(), target));
+                    self.audio.set_volume(0.02);
+                }
+            }
+            if !is_playing_now {
+                if let Some((_, target)) = self.micro_fade_start.take() {
+                    self.audio.set_volume(target.min(self.max_volume()));
+                }
+            } else if let Some((st, target)) = self.micro_fade_start {
+                let frac = (st.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                self.audio.set_volume((0.02 + (target - 0.02) * frac).min(self.max_volume()));
+                if frac >= 1.0 {
+                    self.micro_fade_start = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(if self.window_hidden { 50 } else { 20 }));
+                }
+            }
+        } else if let Some((_, target)) = self.micro_fade_start.take() {
+            self.audio.set_volume(target.min(self.max_volume()));
+        }
+        self.micro_fade_was_playing = is_playing_now;
+        self.micro_fade_last_gen = self.generation;
+        // Auto-Duck on Windows active microphone / voice call (checked every 2.5 s)
+        if self.addon_auto_duck && is_playing_now {
+            if now - self.duck_checked_at >= 2.5 {
+                self.duck_checked_at = now;
+                let mic = crate::addons::is_microphone_in_use();
+                if mic && self.duck_saved_vol.is_none() {
+                    let cur_v = self.audio.own_volume().min(self.max_volume());
+                    self.duck_saved_vol = Some(cur_v);
+                    self.audio.set_volume((cur_v * 0.22).min(0.25));
+                } else if !mic
+                    && let Some(saved) = self.duck_saved_vol.take()
+                {
+                    self.audio.set_volume(saved.min(self.max_volume()));
+                }
+            }
+        } else if let Some(saved) = self.duck_saved_vol.take() {
+            self.audio.set_volume(saved.min(self.max_volume()));
+        }
+        // Per-Playlist Default EQ & Audio Preset
+        {
+            let cur_pl = match &self.queue_source {
+                Some(Target::Playlist(pid)) => Some(pid.clone()),
+                _ => None,
+            };
+            if cur_pl != self.playlist_profile_applied {
+                if let Some(prev) = self.playlist_profile_prev.take() {
+                    self.eq_on = prev.eq_on;
+                    self.eq_gains = prev.eq_gains;
+                    self.audio.set_eq(prev.eq_on, &prev.eq_gains, self.eq_no_clip);
+                    self.speed = prev.speed;
+                    self.transpose = prev.transpose;
+                    self.reverb = prev.reverb;
+                }
+                self.playlist_profile_applied = cur_pl.clone();
+                if let Some(pid) = cur_pl
+                    && let Some(prof) = self.playlist_profiles.get(&pid)
+                {
+                    self.playlist_profile_prev = Some(crate::addons::PlaylistProfile {
+                        eq_on: self.eq_on,
+                        eq_gains: self.eq_default_gains,
+                        speed: self.speed,
+                        transpose: self.transpose,
+                        reverb: self.reverb,
+                    });
+                    self.eq_on = prof.eq_on;
+                    self.eq_gains = prof.eq_gains;
+                    self.audio.set_eq(prof.eq_on, &prof.eq_gains, self.eq_no_clip);
+                    self.speed = prof.speed;
+                    self.transpose = prof.transpose;
+                    self.reverb = prof.reverb;
+                }
+                self.sync_tempo();
+            }
+        }
+        // Blocked Artists & Title Keywords Auto-Skip (runs before History)
+        let mut freshness_skipped = false;
+        if (!self.blocked_filters.artists.is_empty() || !self.blocked_filters.keywords.is_empty())
+            && !self.jam.guest()
+            && !self.repeats_one()
+            && (self.playing() || self.buffering)
+            && self.generation != self.blocked_skip_gen
+            && let Some(t) = self.playing_track().cloned()
+        {
+            self.blocked_skip_gen = self.generation;
+            if self.blocked_filters.matches(&t.title, &t.artist_line()) && self.queue.entries.len() > 1 {
+                if self.blocked_skip_streak >= 15 {
+                    self.blocked_skip_streak = 0;
+                    self.toast("Blocked filter stopped skipping — too many consecutive matches");
+                } else {
+                    self.blocked_skip_streak += 1;
+                    freshness_skipped = true;
+                    self.next();
+                }
+            } else {
+                self.blocked_skip_streak = 0;
+            }
+        }
+        // Freshness Filter: run before history/EQ so skipped tracks never pollute History
+        if self.addon_freshness_filter
+            && !self.jam.guest()
+            && !self.repeats_one()
+            && (self.playing() || self.buffering)
+            && self.generation != self.freshness_skip_gen
+            && let Some(id) = self.playing_id().map(str::to_owned)
+        {
+            self.freshness_skip_gen = self.generation;
+            if self.stats.played_within_hours(&id, 24) && self.queue.entries.len() > 1 {
+                if self.freshness_skip_streak >= 15 {
+                    self.addon_freshness_filter = false;
+                    self.freshness_skip_streak = 0;
+                    self.toast("Freshness filter paused — upcoming songs were all played recently");
+                } else {
+                    self.freshness_skip_streak += 1;
+                    freshness_skipped = true;
+                    self.next();
+                }
+            } else {
+                self.freshness_skip_streak = 0;
+            }
+        }
+        // Record Playback History Timeline when a non-skipped track starts playing
+        if !freshness_skipped && self.playing() && self.generation != self.history_last_gen {
+            self.history_last_gen = self.generation;
+            if let Some(t) = self.playing_track().cloned() {
+                self.play_history.push(t, self.backend.data_dir());
+            }
+        }
+        // Per-Artist Default EQ (precedence: Per-Song > Per-Playlist > Per-Artist > Global)
+        if !freshness_skipped
+            && self.playlist_profile_prev.is_none()
+            && self.generation != self.artist_eq_last_gen
+            && (self.playing() || self.buffering)
+        {
+            self.artist_eq_last_gen = self.generation;
+            if let Some(t) = self.playing_track().cloned() {
+                let has_song_eq = self.eq_per_song && self.song_eq.contains_key(&t.id);
+                if !has_song_eq
+                    && let Some(primary) = t.artists.first()
+                    && let Some(gains) = self.artist_eq.get(&primary.name)
+                {
+                    if self.artist_eq_prev_on.is_none() {
+                        self.artist_eq_prev_on = Some(self.eq_on);
+                    }
+                    self.eq_on = true;
+                    self.eq_gains = gains;
+                    self.audio.set_eq(true, &gains, self.eq_no_clip);
+                } else if let Some(prev_on) = self.artist_eq_prev_on.take()
+                    && !has_song_eq
+                {
+                    self.eq_on = prev_on;
+                    self.eq_gains = self.eq_default_gains;
+                    self.audio.set_eq(prev_on, &self.eq_default_gains, self.eq_no_clip);
+                }
+            }
+        }
+        // Per-Song Start / End Trim enforcement
+        if !freshness_skipped
+            && self.playing()
+            && let Some(cur_id) = self.current_id().map(str::to_owned)
+            && let Some(trim) = self.track_trims.by_song.get(&cur_id).copied()
+        {
+            let pos_ms = self.audio.status.position().as_millis() as u64;
+            if let Some(start_ms) = trim.start_ms
+                && self.trim_applied_gen != self.generation
+                && pos_ms + 300 < start_ms
+            {
+                self.trim_applied_gen = self.generation;
+                self.seek_to(Duration::from_millis(start_ms));
+            }
+            if let Some(end_ms) = trim.end_ms
+                && pos_ms >= end_ms
+                && self.trim_applied_gen != self.generation.wrapping_add(0x1_0000)
+            {
+                if self.repeats_one() {
+                    if now - self.trim_end_seek_at >= 1.0 {
+                        self.trim_end_seek_at = now;
+                        self.seek_to(Duration::from_millis(trim.start_ms.unwrap_or(0)));
+                    }
+                } else {
+                    self.trim_applied_gen = self.generation.wrapping_add(0x1_0000);
+                    self.next();
+                }
+            }
+        }
+        // 8D Audio Auto-Pan gentle stereo sweep
+        if self.addon_8d_pan && self.playing() {
+            if self.pan_8d_saved_balance.is_none() {
+                self.pan_8d_saved_balance = Some(self.stereo.balance);
+            }
+            let bal = ((now * 0.65).sin() * 72.0).round() as i8;
+            if self.stereo.balance != bal {
+                self.stereo.balance = bal;
+                self.audio.set_stereo(self.stereo);
+            }
+            let cadence_ms = if self.window_hidden { 150 } else { 50 };
+            ctx.request_repaint_after(Duration::from_millis(cadence_ms));
+        } else if let Some(saved) = self.pan_8d_saved_balance.take() {
+            self.stereo.balance = saved;
+            self.audio.set_stereo(self.stereo);
+        }
+        // Pomodoro Focus Timer
+        if self.pomodoro.phase != crate::addons::PomodoroPhase::Off {
+            if self.pomodoro.remaining_secs() == 0 {
+                match self.pomodoro.phase {
+                    crate::addons::PomodoroPhase::Work => {
+                        self.pomodoro.start_break();
+                        if self.playing() {
+                            self.toggle();
+                        }
+                        self.toast("Pomodoro work block done — break started (paused)");
+                    }
+                    crate::addons::PomodoroPhase::Break => {
+                        self.pomodoro.start_work();
+                        if !self.playing() && self.current().is_some() {
+                            self.toggle();
+                        }
+                        self.toast("Break over — back to focus!");
+                    }
+                    crate::addons::PomodoroPhase::Off => {}
+                }
+            } else {
+                let rem = self.pomodoro.remaining_secs();
+                let wait = if self.window_hidden { rem.clamp(1, 15) } else { 1 };
+                ctx.request_repaint_after(Duration::from_secs(wait));
+            }
+        }
+        // Scheduled Daily Alarm (with smooth 30-second fade-in)
+        if self.alarm.enabled {
+            let (day, hr, min) = crate::addons::local_day_hour_min();
+            if hr == self.alarm.hour && min == self.alarm.minute && self.alarm.last_fired_day != day {
+                self.alarm.last_fired_day = day;
+                let cap = f32::from(self.volume_cap_pct) / 100.0;
+                let target_v = self.audio.own_volume().max(0.25).min(cap);
+                self.alarm.fade_start = Some((std::time::Instant::now(), target_v));
+                self.audio.set_volume(0.05_f32.min(target_v));
+                if !self.playing() && self.current().is_some() {
+                    self.toggle();
+                }
+                self.toast(format!("Alarm {:02}:{:02} — fading in music", self.alarm.hour, self.alarm.minute));
+            } else {
+                // Wake every 15 s even while paused/hidden so the alarm fires reliably on time.
+                ctx.request_repaint_after(Duration::from_secs(15));
+            }
+        }
+        if let Some((started, target_v)) = self.alarm.fade_start {
+            if !self.playing() && !self.buffering {
+                self.alarm.fade_start = None;
+            } else {
+                let frac = (started.elapsed().as_secs_f32() / 30.0).clamp(0.0, 1.0);
+                let v = (0.05 + (target_v - 0.05) * frac).min(self.max_volume());
+                self.audio.set_volume(v);
+                if frac >= 1.0 {
+                    self.alarm.fade_start = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            }
+        }
+        // Drag-and-drop .url shortcut files onto the window to play/open YouTube Music links
+        let dropped_url: Option<String> = ctx.input(|i| {
+            i.raw.dropped_files.iter().find_map(|f| {
+                let p = f.path();
+                if !p.as_os_str().is_empty() {
+                    crate::addons::extract_url_from_shortcut(p)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(url) = dropped_url
+            && let Some(link) = crate::link::parse(&url)
+        {
+            self.actions.push(Action::OpenLink(link, false));
+        }
+        // Poll AutoEQ .txt import result
+        let autoeq_res = self.autoeq_pick_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(res) = autoeq_res {
+            match res {
+                Ok((name, gains)) => {
+                    self.eq_on = true;
+                    self.save_global_eq(gains);
+                    self.save_eq_loadout(&name, gains);
+                    self.toast(format!("Imported AutoEQ profile \"{name}\""));
+                }
+                Err(e) => self.toast(format!("AutoEQ import failed: {e}")),
+            }
+        }
+        // Poll Settings Backup/Restore .zip result
+        let backup_res = self.backup_pick_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(res) = backup_res {
+            match res {
+                Ok((reload, msg)) => {
+                    if reload {
+                        self.stats = crate::stats::Stats::load(self.backend.data_dir());
+                        self.song_eq = load_song_eq(self.backend.data_dir());
+                        self.bookmarks = crate::addons::Bookmarks::load(self.backend.data_dir());
+                        self.device_profiles = crate::addons::DeviceProfiles::load(self.backend.data_dir());
+                        self.track_trims = crate::addons::TrackTrims::load(self.backend.data_dir());
+                        self.play_history = crate::addons::PlayHistory::load(self.backend.data_dir());
+                        self.song_tags = crate::addons::SongTags::load(self.backend.data_dir());
+                        self.artist_eq = crate::addons::ArtistEqProfiles::load(self.backend.data_dir());
+                        self.playlist_profiles = crate::addons::PlaylistProfiles::load(self.backend.data_dir());
+                        self.blocked_filters = crate::addons::BlockedFilters::load(self.backend.data_dir());
+                        crate::images::reload_playlist_covers();
+                        ctx.forget_all_images();
+                    }
+                    self.toast(msg);
+                }
+                Err(e) => self.toast(format!("Backup error: {e}")),
+            }
+        }
+        // OBS Now-Playing text file export
+        if self.addon_obs_export {
+            let cur_obs = (
+                self.playing_track().map(|t| format!("{} — {}", t.title, t.artist_line())).unwrap_or_default(),
+                self.playing(),
+            );
+            if self.obs_last_written.as_ref() != Some(&cur_obs) {
+                self.obs_last_written = Some(cur_obs);
+                let (vid, title, artist) = self
+                    .playing_track()
+                    .map(|t| (t.id.clone(), t.title.clone(), t.artist_line()))
+                    .unwrap_or_default();
+                crate::addons::write_obs_now_playing(self.backend.data_dir(), &title, &artist, self.playing());
+                let pos_ms = self.audio.status.position_ms.load(Ordering::Relaxed);
+                let dur_ms = self.audio.status.duration_ms.load(Ordering::Relaxed);
+                crate::addons::write_obs_json(self.backend.data_dir(), &vid, &title, &artist, pos_ms, dur_ms, self.playing());
+                if !vid.is_empty() && self.obs_last_cover_id != vid {
+                    self.obs_last_cover_id = vid.clone();
+                    crate::addons::sync_obs_cover(self.backend.data_dir(), &vid);
+                }
+            }
+            if self.playing() && now - self.obs_last_json_at >= 2.0 {
+                self.obs_last_json_at = now;
+                let (vid, title, artist) = self
+                    .playing_track()
+                    .map(|t| (t.id.clone(), t.title.clone(), t.artist_line()))
+                    .unwrap_or_default();
+                let pos_ms = self.audio.status.position_ms.load(Ordering::Relaxed);
+                let dur_ms = self.audio.status.duration_ms.load(Ordering::Relaxed);
+                crate::addons::write_obs_json(self.backend.data_dir(), &vid, &title, &artist, pos_ms, dur_ms, true);
+            }
+        } else if self.obs_last_written.take().is_some() {
+            self.obs_last_cover_id.clear();
+            crate::addons::write_obs_now_playing(self.backend.data_dir(), "", "", false);
+            crate::addons::write_obs_json(self.backend.data_dir(), "", "", "", 0, 0, false);
+        }
+        // Windows Game Mode fullscreen detection (checked every 2 seconds)
+        if self.addon_game_mode {
+            if now - self.game_mode_checked_at >= 2.0 {
+                self.game_mode_checked_at = now;
+                self.game_mode_active = crate::addons::is_fullscreen_other_app();
+            }
+        } else {
+            self.game_mode_active = false;
+        }
+        // Per-Output-Device EQ & Volume Memory
+        if self.addon_device_profiles {
+            let cur_dev = self.destination.key();
+            match &self.last_device_key {
+                None => self.last_device_key = Some(cur_dev),
+                Some(prev) if prev != &cur_dev => {
+                    let prev_key = prev.clone();
+                    self.device_profiles.profiles.insert(
+                        prev_key,
+                        crate::addons::DeviceProfile {
+                            volume: self.audio.own_volume(),
+                            eq_on: self.eq_on,
+                            eq_gains: self.eq_default_gains,
+                        },
+                    );
+                    if let Some(p) = self.device_profiles.profiles.get(&cur_dev).cloned() {
+                        self.audio.set_volume(p.volume.clamp(0.0, self.max_volume()));
+                        self.eq_on = p.eq_on;
+                        self.save_global_eq(p.eq_gains);
+                        self.toast("Applied saved EQ & volume for output device");
+                    }
+                    self.device_profiles.save(self.backend.data_dir());
+                    self.last_device_key = Some(cur_dev);
+                }
+                _ => {}
+            }
+        }
         self.check_auto_skip(now);
         if titlebar::take_mouse_back() {
             self.nav_back(ctx);
@@ -2320,7 +3059,8 @@ impl eframe::App for App {
                 self.paused_by_lock = true;
                 self.paused_by_lock_at = now;
                 if self.buffering {
-                    self.generation += 1;
+                    self.gen_counter += 1;
+                    self.generation = self.gen_counter;
                     self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
                     self.audio.send(crate::audio::AudioCmd::Stop);
                     self.buffering = false;
@@ -2330,9 +3070,12 @@ impl eframe::App for App {
                     self.toggle();
                 }
             }
-            if screen_unlocked && self.addon_auto_resume_unlock && self.paused_by_lock && !self.playing() {
+            if screen_unlocked && self.paused_by_lock {
+                let resume = self.addon_auto_resume_unlock && !self.playing();
                 self.paused_by_lock = false;
-                self.toggle();
+                if resume {
+                    self.toggle();
+                }
             }
         }
         if let Some(msg) = widbar_msg {
@@ -2352,7 +3095,8 @@ impl eframe::App for App {
                     }
                     self.toast("Sleep timer ended — playback paused");
                 } else {
-                    ctx.request_repaint_after(rem.min(Duration::from_secs(1)));
+                    let cap = if self.window_hidden { Duration::from_secs(15) } else { Duration::from_secs(1) };
+                    ctx.request_repaint_after(rem.min(cap).max(Duration::from_secs(1)));
                 }
             }
             SleepTimer::EndOfTrack => {
@@ -2376,7 +3120,8 @@ impl eframe::App for App {
         }
         if !self.addon_ab_loop {
             self.ab_loop_pair = (None, None);
-        } else if let (Some(a), Some(b)) = self.ab_loop_pair
+        } else if !self.jam.guest()
+            && let (Some(a), Some(b)) = self.ab_loop_pair
             && b > a + Duration::from_millis(300)
             && self.playing()
         {
@@ -2385,7 +3130,7 @@ impl eframe::App for App {
                 self.ab_last_seek = now;
                 self.seek_to(a);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                ctx.request_repaint_after(Duration::from_millis(if self.window_hidden { 150 } else { 50 }));
             }
         }
         let progress_active = !self.in_tray && self.addon_taskbar_progress && self.current().is_some();
@@ -2400,30 +3145,41 @@ impl eframe::App for App {
                 self.stats_last_tick = now;
             }
             let dt = now - self.stats_last_tick;
+            if self.generation != self.stats_play_gen {
+                self.stats_play_gen = self.generation;
+                self.stats_gen_secs = 0;
+                self.stats_gen_counted = false;
+            }
             if dt >= 1.0 {
                 let secs = (dt as u64).min(5);
                 self.stats_last_tick = now;
+                self.stats_gen_secs = self.stats_gen_secs.saturating_add(secs);
+                let newly_counted = !self.stats_gen_counted && self.stats_gen_secs >= 30;
+                if newly_counted {
+                    self.stats_gen_counted = true;
+                }
                 if let Some(t) = self.playing_track().cloned() {
-                    self.stats.record_tick(&t.id, &t.title, &t.artist_line(), secs, false);
+                    self.stats.record_tick(&t.id, &t.title, &t.artist_line(), secs, newly_counted);
                     self.stats_dirty = true;
                 }
             }
             if self.stats_dirty && now - self.stats_last_save >= 60.0 {
                 self.stats_dirty = false;
                 self.stats_last_save = now;
-                self.stats.save(self.backend.data_dir());
+                save_stats_async(self.backend.data_dir(), &self.stats);
             }
         } else {
             self.stats_last_tick = 0.0;
             if self.stats_dirty {
                 self.stats_dirty = false;
-                self.stats.save(self.backend.data_dir());
+                save_stats_async(self.backend.data_dir(), &self.stats);
             }
         }
-        if self.addon_dedupe_queue && self.queue.entries.len() != self.dedupe_last_len {
+        if self.addon_dedupe_queue && !self.jam.guest() && self.queue.entries.len() != self.dedupe_last_len {
             let removed = self.queue.remove_upcoming_duplicates();
             self.dedupe_last_len = self.queue.entries.len();
             if removed > 0 {
+                self.prefetch_next();
                 log::info!("dedupe_queue: removed {removed} duplicate upcoming track(s)");
             }
         }
@@ -2470,7 +3226,9 @@ impl eframe::App for App {
             if playing || self.buffering {
                 let dur = self.audio.status.duration().map_or(0.0, |d| d.as_secs_f64());
                 let pos = self.audio.status.position().as_secs_f64();
-                let near_end = dur > 0.0 && dur - pos <= 6.0;
+                let trim_end = self.current_id().and_then(|id| self.track_trims.by_song.get(id)).and_then(|t| t.end_ms).map_or(f64::INFINITY, |ms| ms as f64 / 1000.0);
+                let eff_end = if dur > 0.0 { dur.min(trim_end) } else { trim_end };
+                let near_end = eff_end.is_finite() && eff_end - pos <= 6.0;
                 let fast = self.buffering || near_end || (self.addon_ab_loop && self.ab_loop_pair.1.is_some());
                 ctx.request_repaint_after(Duration::from_millis(if fast { 250 } else { 4000 }));
             }
@@ -2479,7 +3237,7 @@ impl eframe::App for App {
         } else if playing && widgets::equalizer_shown(ctx) {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
-        } else if playing && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
+        } else if playing && !self.game_mode_active && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2500,6 +3258,51 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
         recognize::popout(self, &ctx);
+        // Click-Through Floating Lyrics Strip (only rendered when enabled, playing, and not in Game Mode)
+        if self.addon_floating_lyrics
+            && self.playing()
+            && !self.game_mode_active
+            && let Some(line) = self.current_floating_lyric(now)
+        {
+            let vp_id = egui::ViewportId::from_hash_of("floating-lyrics-strip");
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title("Lyrics")
+                .with_inner_size([640.0, 56.0])
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top()
+                .with_mouse_passthrough(true)
+                .with_taskbar(false);
+            if let Some(mon) = ctx.input(|i| i.viewport().monitor_size) {
+                let x = ((mon.x - 640.0) * 0.5).max(16.0);
+                let y = (mon.y - 110.0).max(16.0);
+                builder = builder.with_position([x, y]);
+            }
+            ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+                    .show(vctx, |ui| {
+                        ui.centered_and_justified(|ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(16, 16, 22, 205))
+                                .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)))
+                                .corner_radius(egui::CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(18, 10))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&line)
+                                                .font(theme::semibold(16.0))
+                                                .color(Color32::from_rgb(245, 245, 250)),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                        });
+                    });
+            });
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         // In the tray, or minimized: nothing would be seen, so nothing is drawn. eframe skips
         // a minimized window itself, but not one hidden in the tray (it can't tell on Windows
         // or X11), and would otherwise draw the whole window, background and glass included,
@@ -2560,6 +3363,8 @@ impl eframe::App for App {
         if self.accent_source == AccentSource::File {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
+        // Before the mini player's early returns: its card's menu copies links too.
+        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         let app_style = &look.app;
         // Once now playing has slid all the way up it hides everything but the player
         // bar, so the pages and the full-screen background under it aren't drawn.
@@ -2731,7 +3536,7 @@ impl eframe::App for App {
                 let w = shell::queue_w(self, (screen.width() - 40.0).min(shell::QUEUE_W.1));
                 let r = egui::Rect::from_min_size(egui::pos2(screen.right() - w * q, screen.top()), egui::vec2(w, screen.height() - self.bar_height()));
                 self.queue_float = Some(r);
-                egui::Area::new(egui::Id::unique("queue-float")).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
+                egui::Area::new(queue_float_layer().id).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
                     ui.allocate_rect(r, egui::Sense::click_and_drag());
                     ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
                     // Its top is still the window's top: the window moves by it, around the heading.
@@ -2867,7 +3672,6 @@ impl eframe::App for App {
         hotkeys::capture_dialog(self, &ctx);
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);
-        if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
@@ -2934,7 +3738,12 @@ impl eframe::App for App {
         // in points at this zoom. Everything else in egui's memory starts fresh.
         storage.set_string("egui", format!("(options:(zoom_factor:{:?}))", self.zoom));
         if std::env::var_os("YTM_MUTE").is_none() {
-            storage.set_string("volume", self.audio.own_volume().to_string());
+            let persist_vol = self
+                .duck_saved_vol
+                .or_else(|| self.micro_fade_start.map(|(_, t)| t))
+                .or_else(|| self.alarm.fade_start.map(|(_, t)| t))
+                .unwrap_or_else(|| self.audio.own_volume());
+            storage.set_string("volume", persist_vol.to_string());
         }
         let repeat = match self.queue.repeat {
             Repeat::Off => "off",
@@ -3071,7 +3880,7 @@ impl eframe::App for App {
         storage.set_string("theme_mix", serde_json::to_string(&self.theme_mix).unwrap_or_default());
         if self.stats_dirty {
             self.stats_dirty = false;
-            self.stats.save(self.backend.data_dir());
+            save_stats_sync(self.backend.data_dir(), &self.stats);
         }
         storage.set_string("eq_per_song", b(self.eq_per_song));
         storage.set_string("eq_gains", self.eq_default_gains.map(|g| g.to_string()).join(","));
@@ -3083,18 +3892,38 @@ impl eframe::App for App {
         storage.set_string("shortcut_dislike_skip", self.shortcut_dislike_skip.clone());
         storage.set_string("shortcut_quick_like", self.shortcut_quick_like.clone());
         storage.set_string("addon_listening_stats", b(self.addon_listening_stats));
+        storage.set_string("addon_obs_export", b(self.addon_obs_export));
+        storage.set_string("addon_game_mode", b(self.addon_game_mode));
+        storage.set_string("addon_device_profiles", b(self.addon_device_profiles));
+        storage.set_string("addon_smart_artist_shuffle", b(self.addon_smart_artist_shuffle));
+        storage.set_string("addon_freshness_filter", b(self.addon_freshness_filter));
+        storage.set_string("volume_cap_pct", self.volume_cap_pct.to_string());
+        storage.set_string("addon_night_mode", b(self.addon_night_mode));
+        storage.set_string("addon_micro_fade", b(self.addon_micro_fade));
+        storage.set_string("addon_auto_duck", b(self.addon_auto_duck));
+        storage.set_string("addon_floating_lyrics", b(self.addon_floating_lyrics));
+        storage.set_string("recap_goal_mins", self.recap_goal_mins.to_string());
+        storage.set_string("alarm_enabled", b(self.alarm.enabled));
+        storage.set_string("alarm_hour", self.alarm.hour.to_string());
+        storage.set_string("alarm_minute", self.alarm.minute.to_string());
         storage.set_string("addon_output_switcher", b(self.addon_output_switcher));
         if self.song_eq_dirty {
             self.song_eq_dirty = false;
-            save_song_eq(self.backend.data_dir(), &self.song_eq);
+            save_song_eq_sync(self.backend.data_dir(), &self.song_eq);
         }
-        storage.set_string("eq", b(self.eq_on));
+        let persist_eq_on = self
+            .playlist_profile_prev
+            .map(|p| p.eq_on)
+            .or(self.artist_eq_prev_on)
+            .unwrap_or(self.eq_on);
+        storage.set_string("eq", b(persist_eq_on));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
         storage.set_string("crossfeed", self.stereo.crossfeed.key().to_owned());
         storage.set_string("mono", b(self.stereo.mono));
-        storage.set_string("balance", self.stereo.balance.to_string());
+        storage.set_string("balance", self.pan_8d_saved_balance.unwrap_or(self.stereo.balance).to_string());
         storage.set_string("tempo", b(self.tempo_on));
         storage.set_string("keep_pitch", b(self.keep_pitch));
+        storage.set_string("reverb_room", self.reverb_room.key().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("show_trans", b(self.show_trans));
         storage.set_string("quick_lyric_scroll", b(self.quick_lyric_scroll));
@@ -3154,7 +3983,7 @@ fn frame_pace(raw: &egui::RawInput, full_rate: bool) {
         geometry: Option<(Option<egui::Rect>, Option<egui::Rect>)>,
     }
     static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State { last: None, geometry: None });
-    let mut state = STATE.lock().unwrap();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let geometry = (raw.screen_rect, raw.viewport().outer_rect);
     let geometry_changed = state.geometry.replace(geometry).is_some_and(|g| g != geometry);
     let acting = full_rate

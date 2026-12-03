@@ -14,11 +14,11 @@ use crate::ytm::{HomePage, Scope};
 use crate::remote::{Cmd, RepeatMode};
 
 use super::dialogs::DownloadConfirmation;
-use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, dev_var};
+use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
-        let cover = self.media_cover.lock().unwrap().take();
+        let cover = self.media_cover.lock().unwrap_or_else(|e| e.into_inner()).take();
         // The listed track's art.
         if let Some((id, file)) = cover
             && self.current().is_some_and(|t| t.id == id)
@@ -85,8 +85,9 @@ impl App {
         while let Ok(ev) = self.ch.media_rx.try_recv() {
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
-                MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
+                MediaControlEvent::Play if self.resume_at.is_some() || (self.ended && !self.playing()) => self.toggle(),
                 MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
+                MediaControlEvent::Pause | MediaControlEvent::Stop if self.buffering => self.toggle(),
                 MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
@@ -112,7 +113,7 @@ impl App {
                 }
                 MediaControlEvent::SetVolume(v) => {
                     if let Some(v) = crate::media::volume_from_os(v) {
-                        self.audio.set_volume(v);
+                        self.audio.set_volume(v.clamp(0.0, self.max_volume()));
                     }
                 }
                 // Seeks go the way the seek bar's do: to the host in a jam, to the start
@@ -191,7 +192,7 @@ impl App {
             Cmd::Prev => self.prev(),
             Cmd::VolumeUp => self.nudge_volume(true),
             Cmd::VolumeDown => self.nudge_volume(false),
-            Cmd::SetVolume(v) => self.audio.set_volume(v.clamp(0.0, 1.0)),
+            Cmd::SetVolume(v) => self.audio.set_volume(v.clamp(0.0, self.max_volume())),
             Cmd::Like(v) => {
                 // Asked for outright: holding the heart is for clicks that might slip.
                 if let Some(action) = self.heard_like_action(v.unwrap_or(!self.heard_liked())) {
@@ -453,7 +454,7 @@ impl App {
             }
             // Smart shuffle's: only the latest one asked for, while the queue is still
             // shuffled with that song playing. Never autoplay's, which adds to the end.
-            Resp::Radio { seed, tracks, smart: true } => {
+            Resp::Radio { seed, tracks, smart: true, .. } => {
                 if self.smart_seed.as_ref() == Some(&seed) {
                     self.smart_seed = None;
                     if self.smart_shuffle && self.current_id() == Some(seed.as_str()) {
@@ -461,8 +462,12 @@ impl App {
                     }
                 }
             }
-            Resp::Radio { seed, tracks, smart: false } => {
-                self.radio_pending = false;
+            Resp::Radio { seed, tracks, smart: false, ask } => {
+                // A radio asked for since (`start_radio`) replaced this one.
+                if self.radio_pending != Some(ask) {
+                    return;
+                }
+                self.radio_pending = None;
                 // For a queue since replaced: the one playing now gets its own.
                 if !self.queue.entries.iter().any(|e| e.track.id == seed) {
                     self.top_up();
@@ -477,6 +482,10 @@ impl App {
                 } else if !self.buffering {
                     self.prefetch_next();
                 }
+            }
+            // Its error is shown already.
+            Resp::RadioFailed { ask } => {
+                self.radio_pending.take_if(|p| *p == ask);
             }
             Resp::Link { link, to: LinkUse::Preview, found } => {
                 if crate::link::parse(&self.search_text).as_ref() == Some(&link) {
@@ -498,16 +507,21 @@ impl App {
                 match found {
                     Err(e) => self.toast(e),
                     Ok(LinkTo::Page(target)) => self.apply(Action::Open(target)),
-                    Ok(LinkTo::Song(t)) => self.play_linked(t),
+                    Ok(LinkTo::Song(t)) => self.play_from_link(&link, |app| app.play_linked(t)),
                     // Someone else's jam takes just the song.
-                    Ok(LinkTo::InList(_, mut tracks, i)) if self.jam.guest() => self.play_linked(tracks.swap_remove(i)),
-                    Ok(LinkTo::InList(source, tracks, i)) => {
-                        self.queue_source = Some(source);
-                        self.play_list(tracks, i);
+                    Ok(LinkTo::InList(_, mut tracks, i)) if self.jam.guest() => {
+                        if i < tracks.len() {
+                            self.play_linked(tracks.swap_remove(i));
+                        }
                     }
+                    Ok(LinkTo::InList(source, tracks, i)) => self.play_from_link(&link, |app| {
+                        app.queue_source = Some(source);
+                        app.play_list(tracks, i);
+                    }),
                 }
             }
-            // Unless something else was asked to play meanwhile; shuffled as last asked.
+            // Unless something else was asked to play meanwhile; shuffled as last asked. A Play
+            // asked first takes the first answer, and a queue ask after it the next.
             Resp::PlayQueue { target, title, tracks } => {
                 if let Some((p, shuffled)) = &self.play_pending
                     && *p == target
@@ -520,6 +534,9 @@ impl App {
                     } else {
                         self.play_list(tracks, 0);
                     }
+                } else if let Some(i) = self.queue_pending.iter().position(|(p, _)| *p == target) {
+                    let (_, next) = self.queue_pending.remove(i);
+                    self.queue_tracks(tracks, next);
                 }
             }
             Resp::Liked { video_id, like, other } => {
@@ -647,8 +664,14 @@ impl App {
                 self.request_library();
                 self.toast(error);
             }
-            Resp::RemoveFailed { id, error } => {
-                // Its songs are still there: they come back with a reload.
+            Resp::RemoveFailed { id, video_ids, error } => {
+                // Its songs are still there: they come back with a reload, and the song's
+                // tick in the Add to playlist dialog with them.
+                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.first().is_some_and(|t| video_ids.contains(&t.id))
+                {
+                    ticks.put_back(&id);
+                }
                 self.removal_failed(&id);
                 if self.lists.known(&id) {
                     self.load_list(&id, false, true);
@@ -660,7 +683,20 @@ impl App {
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
             Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
+            Resp::PlaylistsWith { video_id, ids } => {
+                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && matches!(&tracks[..], [t] if t.id == video_id)
+                {
+                    ticks.answered(ids);
+                }
+            }
             Resp::AddedToPlaylist { id, video_ids, error: Some(e) } => {
+                // Ticked in the Add to playlist dialog: not after all.
+                if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.iter().any(|t| video_ids.contains(&t.id))
+                {
+                    ticks.on.remove(&id);
+                }
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);
                 self.sync_card_count(&id);
@@ -676,6 +712,13 @@ impl App {
                 }
                 if let Some(s) = self.lists.move_answered(&id, move_id, ok) {
                     self.start_load(s);
+                }
+            }
+            Resp::Credits { video_id, credits: found } => {
+                if let Some(Dialog::SongInfo { track, credits }) = &mut self.dialog
+                    && track.id == video_id
+                {
+                    *credits = found.map_or(SongCredits::Failed, SongCredits::Loaded);
                 }
             }
             Resp::Collaboration(c) => {
@@ -876,8 +919,19 @@ impl App {
         let mut notes = Vec::new();
         for r in &runs {
             if r.finished() {
+                // A playlist kept downloaded catching up says so when it saved songs or one
+                // failed for the first time, not each time it tries the same few again.
+                if r.quiet {
+                    let mut news = r.saved > 0;
+                    for id in &r.failed_ids {
+                        news |= self.kept_failed.insert(id.clone());
+                    }
+                    if !news {
+                        continue;
+                    }
+                }
                 notes.push(download_summary(r, &r.title));
-            } else if !self.download_runs.iter().any(|o| o.key == r.key) {
+            } else if !r.quiet && !self.download_runs.iter().any(|o| o.key == r.key) {
                 let count = r.total - r.done;
                 notes.push(if r.title.is_empty() {
                     crate::tr!("status-download-batch", count = count)
@@ -946,9 +1000,9 @@ impl App {
             // Its load is dropped too, and the queue stops waiting for it.
             self.lists.forget(&id);
             // Kept downloaded, it would be loaded at every launch, and fail each time.
-            self.pause_kept_download(&id);
+            self.cancel_kept_request(&id);
             self.kept_downloaded.retain(|k| *k != id);
-            self.kept_cancelled.remove(&id);
+            self.kept_asking.remove(&id);
             if self.queue.fill.as_ref().is_some_and(|f| f.id == id) {
                 self.queue.fill = None;
             }
@@ -1049,6 +1103,7 @@ impl App {
         // account, and its likes aren't this one's.
         self.lists.clear();
         self.lists.edits = Default::default();
+        self.sorting.clear();
         self.liked.clear();
         // The playlists kept downloaded are the last account's (or channel's), maybe its
         // private ones: they aren't loaded for this one. What's downloaded stays.
@@ -1056,7 +1111,7 @@ impl App {
         for (_, pending) in self.kept_pending.drain() {
             pending.cancel();
         }
-        self.kept_cancelled.clear();
+        self.kept_asking.clear();
         self.kept_followup.clear();
         self.download_confirmations.clear_kept();
         self.queue.fill = None;
@@ -1064,6 +1119,7 @@ impl App {
         // this one's, which has the same id.
         self.queue_source = None;
         self.play_pending = None;
+        self.queue_pending.clear();
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
             self.refresh();
@@ -1100,7 +1156,6 @@ impl App {
         self.load_failed |= self.page_waiting();
         self.loading = false;
         self.home_loading = false;
-        self.radio_pending = false;
         if let Some(h) = &mut self.home {
             h.loading_more = None;
             h.picks_loading = false;

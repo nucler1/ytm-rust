@@ -123,6 +123,12 @@ impl App {
             self.play_current_at(at, false);
         } else {
             self.resume_at = Some(at);
+            if let Some(track) = self.current().cloned() {
+                self.audio.status.duration_ms.store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+                self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+                self.show_in_media(&track);
+                self.refresh_lyrics(track);
+            }
         }
     }
 
@@ -190,11 +196,48 @@ impl App {
         self.start_queue(played, Start::Usual);
     }
 
+    /// A radio after `t`, which plays first; `mix`: a list's own mix (`Action::Mix`) rather
+    /// than `t`'s radio.
+    pub(super) fn start_radio(&mut self, t: Track, mix: Option<String>) {
+        if self.explicit_hidden(&t) {
+            return;
+        }
+        // Radio from the song playing: it goes on playing, and the radio replaces what
+        // was to come, as YouTube Music's Start radio does. Clicking its card (which
+        // starts a song's radio) does the same rather than starting it over.
+        let seed = if self.playing_song().is(&t.id) {
+            let Some(cur) = self.queue.keep_current() else { return };
+            super::jam::queue_replaced(self);
+            self.queue_source = None;
+            cur
+        } else {
+            self.queue_source = None;
+            // Marked before the song starts, so its autoplay top-up doesn't ask for the
+            // song's own radio in place of a list's mix.
+            self.radio_pending = Some(self.radio_asks + 1);
+            self.play_for_radio(t.clone());
+            t
+        };
+        // Asked for even with a top-up still on its way, whose answer is then dropped: it
+        // was for the queue this one replaces, and may be the song's radio, not the mix.
+        self.ask_radio(seed, mix);
+    }
+
+    /// Ask for `seed`'s radio (or `mix`'s) for the queue, as the one now awaited.
+    fn ask_radio(&mut self, seed: Track, mix: Option<String>) {
+        self.radio_asks += 1;
+        self.radio_pending = Some(self.radio_asks);
+        self.backend.request(Req::Radio { song_of: self.song_of(&seed), seed: seed.id, smart: false, mix, ask: self.radio_asks });
+    }
+
     /// Play `tracks` shuffled, with shuffle on; `fill` as for `play_list_filling`.
     pub(super) fn play_shuffled(&mut self, tracks: Vec<Track>, fill: Option<QueueFill>) {
         let hidden = self.hide_explicit && !tracks.is_empty() && tracks.iter().all(|t| t.explicit);
         let played = self.queue.replace_shuffled(tracks, fill);
         if played {
+            if self.addon_smart_artist_shuffle {
+                self.queue.spread_same_artist();
+            }
             super::jam::queue_came_back(self);
         }
         if hidden {
@@ -212,7 +255,7 @@ impl App {
         }
         let Some(t) = self.current().cloned() else { return };
         self.smart_seed = Some(t.id.clone());
-        self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: true });
+        self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: true, mix: None, ask: 0 });
     }
 
     /// The queue was replaced (`played`): its song starts.
@@ -484,7 +527,7 @@ impl App {
 
     /// From its video to its song version, at about the same place.
     pub(super) fn play_song_version(&mut self) {
-        let at = self.audio.status.position();
+        let at = self.current_at();
         if self.playing() || self.buffering {
             self.start_current(at, false, Start::Swap);
         } else {
@@ -502,11 +545,16 @@ impl App {
         let Some(found) = self.song_video().cloned() else { return };
         let Some(listed) = self.current_id().map(str::to_owned) else { return };
         let at = shifted(self.current_at(), found.offset_ms);
-        self.playing_as = Some(PlayingAs { generation: self.generation, listed, song: found.video });
+        let video = found.video;
+        self.playing_as = Some(PlayingAs { generation: self.generation, listed, song: video.clone() });
         if self.playing() || self.buffering {
             self.start_current(at, false, Start::Swap);
         } else {
             self.resume_at = Some(at);
+            self.audio.status.duration_ms.store(video.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+            self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+            self.show_in_media(&video);
+            self.refresh_lyrics(video);
         }
     }
 
@@ -519,14 +567,18 @@ impl App {
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        // A link's time goes before where it was left (#597).
+        let linked = if at.is_zero() && !swap && !kept { self.link_start(&track.id, track.duration) } else { None };
         // A long track picked again picks up where it was left (not in a jam, which plays
         // at the host's position). Come to by Next, the queue or radio, it starts over.
-        let resumed = (picked && at.is_zero() && report && !swap && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
+        let resumed = (linked.is_none() && picked && at.is_zero() && report && !swap && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
         let at = resumed.unwrap_or(at);
         // Picking up mid-song (a resume, a download that broke off): the position is the
         // song version's when one was playing, so that goes on; a music video stays one.
         // Likewise a song's music video.
         let carried = if kept || (at.is_zero() && !swap) || self.jam.active() { None } else { self.playing_as().cloned() };
+        // A link's time is a new play starting partway in: no picking up, as from 0:00.
+        let from = linked.unwrap_or(at);
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -545,9 +597,12 @@ impl App {
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+        if !self.handoff || !from.is_zero() {
+            self.audio.status.position_ms.store(from.as_millis() as u64, Ordering::Relaxed);
+        }
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && at.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -555,11 +610,11 @@ impl App {
         // A kept row uses the current preference even when its play starts partway in.
         let song_of = if carried.is_none() && (at.is_zero() || swap || kept) { self.song_of(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at, report, song_of, song: carried.map(Box::new) });
+        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
         self.show_in_media(&shown);
         self.sync_song_eq();
         if let Some(m) = &mut self.media {
-            m.start(at);
+            m.start(from);
         }
         // Background art follows the track; lyrics and segments, what plays.
         self.request_art();
@@ -610,7 +665,7 @@ impl App {
         self.lyrics_extras = None;
         self.extras_asked = None;
         self.lyric_view.reset();
-        if !self.window_hidden {
+        if !self.window_hidden || self.addon_floating_lyrics {
             self.backend.request(Req::Lyrics(playing));
         }
         self.segments = None;
@@ -620,11 +675,10 @@ impl App {
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
     /// coming in goes first.
     pub(super) fn top_up(&mut self) {
-        if self.autoplay && !self.radio_pending && !self.jam.guest() && self.queue.fill.is_none() && self.queue.at_end() && self.queue.repeat != Repeat::All
+        if self.autoplay && self.radio_pending.is_none() && !self.jam.guest() && self.queue.fill.is_none() && self.queue.at_end() && self.queue.repeat != Repeat::All
             && let Some(t) = self.current().cloned()
         {
-            self.radio_pending = true;
-            self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: false });
+            self.ask_radio(t, None);
         }
     }
 
@@ -711,7 +765,8 @@ impl App {
     }
 
     /// Every frame: a jam starting or ending changes it too. Normal in a jam, where
-    /// everyone hears the same song at the same moment. Fast with the pitch kept, the
+    /// everyone hears the same song at the same moment (and no reverb, which is only
+    /// for here: downloads don't get it either). Fast with the pitch kept, the
     /// transpose can only go so low; it's held there, so what's shown is what's heard.
     pub(super) fn sync_tempo(&mut self) {
         let normal = self.jam.active() || !self.tempo_on;
@@ -721,11 +776,12 @@ impl App {
         self.audio.set_speed(if normal { 1.0 } else { self.speed });
         self.audio.set_keep_pitch(self.keep_pitch);
         self.audio.set_pitch(if normal { 0 } else { self.transpose });
+        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
     }
 
-    /// Speed or transpose moved off normal.
+    /// Speed, transpose or reverb moved off normal.
     pub(super) fn tempo_changed(&self) -> bool {
-        (self.speed - 1.0).abs() > 0.001 || self.transpose != 0
+        (self.speed - 1.0).abs() > 0.001 || self.transpose != 0 || self.reverb > 0
     }
 
     pub(crate) fn set_crossfade(&mut self) {
@@ -1114,6 +1170,10 @@ impl App {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.
             self.resume_at = Some(at);
             self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+        } else if self.buffering {
+            // Still loading: reopen at `at` instead of seeking a stopped/outgoing stream.
+            self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+            self.start_current(at, true, Start::Swap);
         } else {
             self.audio.send(AudioCmd::Seek(at));
         }
@@ -1127,11 +1187,26 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Toggle);
         }
+        if self.buffering {
+            let at = self.audio.status.position();
+            self.generation = self.alloc_generation();
+            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+            self.audio.send(AudioCmd::Stop);
+            self.seek_drag = None;
+            self.resume_counts = at.is_zero();
+            self.hold_interrupted_track(at);
+            return;
+        }
         if let Some(at) = self.resume_at {
             // Last session's song, already counted when it started then (unless it was
-            // another device's).
+            // another device's). Keep any chosen stand-in (`playing_as`) even at 0:00.
             let report = std::mem::take(&mut self.resume_counts);
-            self.play_current_at(at, report);
+            let start = if self.playing_as().is_some() { Start::Swap } else { Start::Usual };
+            self.start_current(at, report, start);
+            return;
+        }
+        if self.ended && !self.playing() {
+            self.play_current();
             return;
         }
         let playing = self.playing();
@@ -1147,6 +1222,9 @@ impl App {
         // An order of the host's own, which By listener would undo.
         self.jam.order = super::jam::Order::Added;
         self.queue.toggle_shuffle();
+        if self.addon_smart_artist_shuffle && self.queue.shuffled() {
+            self.queue.spread_same_artist();
+        }
         self.smart_mix();
         // Waiting at the end for a playlist's next page, with songs after this one now.
         if !self.queue.at_end() && self.queue.fill.as_mut().is_some_and(|f| std::mem::take(&mut f.ran_out)) {

@@ -60,13 +60,13 @@ impl Solver {
         if let Some((p, _)) = cached.as_ref().filter(|(_, at)| at.elapsed() < PLAYER_TTL) {
             return Ok(p.clone());
         }
-        if self.failed.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(600)) {
+        if self.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < Duration::from_secs(600)) {
             anyhow::bail!("the player couldn't be prepared a moment ago");
         }
         let res = self.prepare(http).await;
         match &res {
             Ok(p) => *cached = Some((p.clone(), Instant::now())),
-            Err(_) => *self.failed.lock().unwrap() = Some(Instant::now()),
+            Err(_) => *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now()),
         }
         res
     }
@@ -75,9 +75,17 @@ impl Solver {
         let iframe = http.get("https://www.youtube.com/iframe_api").send().await?.error_for_status()?.text().await?;
         let id = player_id(&iframe).ok_or_else(|| anyhow::anyhow!("no player version in iframe_api"))?;
         let script = self.dir.join(format!("{id}.js"));
-        let sts = match std::fs::read_to_string(self.dir.join(format!("{id}.sts"))).ok().and_then(|s| s.trim().parse().ok()) {
-            Some(sts) if script.exists() => sts,
-            _ => {
+        let sts_file = self.dir.join(format!("{id}.sts"));
+        let script_check = script.clone();
+        let existing_sts = tokio::task::spawn_blocking(move || {
+            std::fs::read_to_string(&sts_file).ok().and_then(|s| s.trim().parse::<u32>().ok()).filter(|_| script_check.exists())
+        })
+        .await
+        .ok()
+        .flatten();
+        let sts = match existing_sts {
+            Some(sts) => sts,
+            None => {
                 let t = Instant::now();
                 let url = format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
                 let base = http.get(url).send().await?.error_for_status()?.text().await?;
@@ -86,14 +94,21 @@ impl Solver {
                 self.send(Job::Preprocess { base, reply })?;
                 let pre = rx.await?.map_err(|e| e.context(format!("preparing player {id}")))?;
                 // Keep only the current player: each is ~4 MB.
-                if let Ok(old) = std::fs::read_dir(&self.dir) {
-                    for f in old.flatten() {
-                        let _ = std::fs::remove_file(f.path());
+                let dir = self.dir.clone();
+                let sts_file = self.dir.join(format!("{id}.sts"));
+                let script_write = script.clone();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    if let Ok(old) = std::fs::read_dir(&dir) {
+                        for f in old.flatten() {
+                            let _ = std::fs::remove_file(f.path());
+                        }
                     }
-                }
-                std::fs::create_dir_all(&self.dir)?;
-                std::fs::write(&script, pre)?;
-                std::fs::write(self.dir.join(format!("{id}.sts")), sts.to_string())?;
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::write(&script_write, pre)?;
+                    std::fs::write(sts_file, sts.to_string())?;
+                    Ok(())
+                })
+                .await??;
                 log::info!("player {id} preprocessed in {:?}", t.elapsed());
                 sts
             }
@@ -133,7 +148,7 @@ impl Solver {
 
     /// Hand a job to the worker, starting it if it has exited.
     fn send(&self, mut job: Job) -> anyhow::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = worker.as_ref() {
             match tx.send(job) {
                 Ok(()) => return Ok(()),
@@ -159,9 +174,10 @@ impl Solver {
                                 }
                             }
                         }
-                        let (_, rt, ctx) = loaded.as_ref().unwrap();
-                        watchdog(rt);
-                        let _ = reply.send(solve(ctx, n, sig));
+                        if let Some((_, rt, ctx)) = loaded.as_ref() {
+                            watchdog(rt);
+                            let _ = reply.send(solve(ctx, n, sig));
+                        }
                     }
                     Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
                 }

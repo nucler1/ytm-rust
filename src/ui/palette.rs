@@ -55,6 +55,14 @@ enum Act {
     Jam,
     NewPlaylist,
     Recognize,
+    Pomodoro,
+    Toggle8dPan,
+    ToggleNightMode,
+    TogglePoster,
+    ToggleFloatingLyrics,
+    TrimQueue30m,
+    SurpriseMe,
+    ToggleAutoDuck,
 }
 
 /// Listed in this order when nothing ranks one above another.
@@ -173,6 +181,9 @@ fn entries(app: &App) -> Vec<Entry> {
         }
     }
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
+    for m in &app.personal_mixes {
+        add(Group::Pages, Command::Go(Page::Mix(m.key.clone())), &m.title, "Made for you", icon::SPARKLES);
+    }
     add(Group::Pages, Command::Go(Page::Transfer), crate::tr!("transfer-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), crate::tr!("settings-title"), "", icon::SETTINGS);
     let song = app.current().is_some();
@@ -207,8 +218,26 @@ fn entries(app: &App) -> Vec<Entry> {
         Repeat::One => (crate::tr!("player-repeat-one"), icon::REPEAT_1),
     };
     add(Group::Actions, act(Act::Repeat), label, "", glyph);
-    add(Group::Actions, act(Act::Queue), if app.queue_shown() { crate::tr!("player-hide-queue") } else { crate::tr!("player-show-queue") }, "", icon::LIST_MUSIC);
+    add(Group::Actions, act(Act::Queue), if app.queue_shown() { crate::tr!("player-hide-queue") } else { crate::tr!("player-show-queue") }, "Q", icon::LIST_MUSIC);
     add(Group::Actions, act(Act::Mini), crate::tr!("settings-mini-player"), "Ctrl + M", icon::PICTURE_IN_PICTURE);
+    add(Group::Actions, act(Act::SurpriseMe), "Surprise Me — instant radio", "Ctrl + Shift + R", icon::SPARKLES);
+    add(
+        Group::Actions,
+        act(Act::Pomodoro),
+        if app.pomodoro.phase == crate::addons::PomodoroPhase::Off { "Start Pomodoro focus timer (25/5)" } else { "Stop Pomodoro focus timer" },
+        "",
+        icon::HISTORY,
+    );
+    add(Group::Actions, act(Act::ToggleNightMode), if app.addon_night_mode { "Turn off Night Mode" } else { "Turn on Night Mode (soft DRC)" }, "", icon::VOLUME_1);
+    add(Group::Actions, act(Act::Toggle8dPan), if app.addon_8d_pan { "Turn off 8D Audio auto-pan" } else { "Turn on 8D Audio auto-pan" }, "", icon::HEADPHONES);
+    add(Group::Actions, act(Act::ToggleFloatingLyrics), if app.addon_floating_lyrics { "Hide floating lyrics strip" } else { "Show floating lyrics strip" }, "", icon::MIC_VOCAL);
+    add(Group::Actions, act(Act::ToggleAutoDuck), if app.addon_auto_duck { "Turn off Auto-Duck on mic" } else { "Turn on Auto-Duck on mic" }, "", icon::VOLUME_X);
+    if song {
+        add(Group::Actions, act(Act::TogglePoster), if app.poster_mode { "Exit Poster Mode" } else { "Poster Mode (cover focus)" }, "P", icon::EXPAND);
+    }
+    if app.queue.entries.len() > 2 {
+        add(Group::Actions, act(Act::TrimQueue30m), "Trim queue to 30 minutes", "", icon::LIST_MUSIC);
+    }
     let jam = match (app.jam.active(), app.jam.is_host()) {
         (false, _) => crate::tr!("jam-start"),
         (true, true) => crate::tr!("jam-end"),
@@ -294,6 +323,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     if !app.palette.open {
         return;
     }
+    app.ensure_personal_mixes();
     let all = entries(app);
     let protect_unlike = app.heard_liked() && app.rating_settings.confirm_unlike;
     let unlike_target = egui::Id::unique((app.playing_id(), app.generation));
@@ -502,6 +532,48 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             }
             Act::NewPlaylist => app.actions.push(Action::NewPlaylist(Vec::new())),
             Act::Recognize => super::recognize::start(app),
+            Act::Pomodoro => {
+                if app.pomodoro.phase == crate::addons::PomodoroPhase::Off {
+                    app.pomodoro.start_work();
+                    if !app.playing() && app.current().is_some() {
+                        app.toggle();
+                    }
+                    app.toast("Pomodoro started (25m work / 5m break)");
+                } else {
+                    app.pomodoro.stop();
+                    app.toast("Pomodoro stopped");
+                }
+            }
+            Act::Toggle8dPan => {
+                app.addon_8d_pan = !app.addon_8d_pan;
+                app.toast(if app.addon_8d_pan { "8D Audio auto-pan enabled" } else { "8D Audio auto-pan disabled" });
+            }
+            Act::ToggleNightMode => {
+                app.addon_night_mode = !app.addon_night_mode;
+                app.audio.set_night_mode(app.addon_night_mode);
+                app.toast(if app.addon_night_mode { "Night Mode enabled" } else { "Night Mode disabled" });
+            }
+            Act::TogglePoster => {
+                app.np_open = true;
+                app.poster_mode = !app.poster_mode;
+            }
+            Act::ToggleFloatingLyrics => {
+                app.addon_floating_lyrics = !app.addon_floating_lyrics;
+                app.toast(if app.addon_floating_lyrics { "Floating lyrics strip enabled" } else { "Floating lyrics strip hidden" });
+            }
+            Act::TrimQueue30m => {
+                if app.jam.guest() {
+                    app.toast(crate::tr!("jam-host-only-queue"));
+                } else if let Some(saved) = app.queue.trim_to_budget_secs(30 * 60) {
+                    app.prefetch_next();
+                    app.toast_undo("Trimmed queue to 30 minutes", super::undo::Undo::Queue(saved));
+                }
+            }
+            Act::SurpriseMe => app.surprise_me(),
+            Act::ToggleAutoDuck => {
+                app.addon_auto_duck = !app.addon_auto_duck;
+                app.toast(if app.addon_auto_duck { "Auto-Duck on mic enabled" } else { "Auto-Duck on mic disabled" });
+            }
         },
     }
 }

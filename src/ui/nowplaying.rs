@@ -47,6 +47,9 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     let rect = Rect::from_min_size(sheet.min, vec2(sheet.width(), content_h));
     let look = app.look();
     let video_only = app.fullscreen && app.video_full;
+    if app.poster_mode && !app.np_open {
+        app.poster_mode = false;
+    }
     let video_only = video_only.then(|| app.shown_video().cloned()).flatten();
     egui::Area::new(layer().id)
         .order(layer().order)
@@ -314,6 +317,17 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     let Some(track) = app.current().cloned() else { return };
     let look = app.look();
     let area = ui.max_rect();
+    if app.poster_mode {
+        let t = app.playing_track().cloned().unwrap_or(track);
+        let side = (area.width().min(area.height()) * 0.68).clamp(200.0, 560.0);
+        let r = Rect::from_center_size(area.center(), Vec2::splat(side));
+        widgets::soft_shadow(ui, r, 16.0, 48.0, 0.55);
+        widgets::paint_cover(ui, r, &t.thumbs, 14.0, 1.0);
+        if ui.interact(area, ui.scope_id().with("poster-exit"), Sense::CLICK).clicked() {
+            app.poster_mode = false;
+        }
+        return;
+    }
     let video = app.shown_video().cloned();
     let video_mode = video.is_some();
     let (header, content) = np_rects(area, app.fullscreen);
@@ -833,6 +847,7 @@ fn fullscreen_progress(app: &mut App, ui: &mut Ui, screen: Rect, px: f32) {
         widgets::time_at(ui, pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, &super::fmt_time(pos as u32), font.clone(), Color32::WHITE);
         widgets::time_at(ui, pos2(r.right() - 12.0, r.center().y), egui::Align2::RIGHT_CENTER, &super::fmt_end(pos, total, app.time_left), font, Color32::WHITE);
         if resp.clicked()
+            && r.width() > 0.0
             && let Some(p) = resp.interact_pointer_pos()
         {
             app.seek_drag = None;
@@ -1164,7 +1179,7 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     if let Some(p) = vresp.interact_pointer_pos()
         && (vresp.dragged() || vresp.clicked())
     {
-        app.audio.set_volume(((track_r.bottom() - p.y) / track_r.height()).clamp(0.0, 1.0));
+        app.audio.set_volume(((track_r.bottom() - p.y) / track_r.height()).clamp(0.0, app.max_volume()));
     }
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
     let mute = cover_glyph(ui, mute_at, vglyph, 17.0 * s, "mute", if vol > 0.0 { crate::tr!("ui-mute") } else { crate::tr!("ui-unmute") }, true);
@@ -1174,7 +1189,7 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     if vresp.hovered() || mute.hovered() {
         let scroll = super::autoscroll::wheel_y(ui);
         if scroll != 0.0 {
-            app.audio.set_volume((app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0));
+            app.audio.set_volume((app.audio.volume() + scroll / 600.0).clamp(0.0, app.max_volume()));
         }
     }
 }
@@ -1365,6 +1380,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             super::ab_loop::paint_loop(app, ui, line, total, pos, 2.0, Color32::WHITE);
             super::ab_loop::loop_menu(app, ui, &seek, line, total, pos);
             if seek.clicked()
+                && line.width() > 0.0
                 && let Some(p) = seek.interact_pointer_pos()
             {
                 app.seek_drag = None;
@@ -1661,7 +1677,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
     ui.painter().rect_filled(filled, thick / 2.0, fill);
     super::ab_loop::paint_loop(app, ui, track_r, total, pos, thick / 2.0, Color32::WHITE);
     super::ab_loop::loop_menu(app, ui, &seek, track_r, total, pos);
-    if lit > 0.0 && total > 0.0 {
+    if lit > 0.0 && total > 0.0 && track_r.width() > 0.0 {
         ui.painter().circle_filled(pos2(filled.right(), line_y), 6.5 * lit, fill);
         if let Some(p) = seek.hover_pos() {
             let t = ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0) * total;
@@ -1672,6 +1688,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
         }
     }
     if total > 0.0
+        && track_r.width() > 0.0
         && let Some(p) = seek.interact_pointer_pos()
     {
         let t = ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0) * total;
@@ -2382,14 +2399,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
     widgets::menu_popup(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         // Kept short: the song's first actions as icons, the lyrics sources behind one row.
         widgets::menu_body(ui, 256.0);
-        let liked = app.heard_liked();
-        let asked = app.actions.len();
-        widgets::song_action_icons(ui, track, liked, &mut app.actions);
-        if let Some(index) = app.actions[asked..].iter().position(|action| matches!(action, Action::Like(..)))
-            && let Some(rating) = app.heard_like_action(!liked)
-        {
-            app.actions[asked + index] = rating;
-        }
+        heard_action_icons(app, ui, track);
         menu_divider(ui);
         if lyrics {
             lyric_options(app, ui);
@@ -2404,9 +2414,22 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
             sleep_row(app, ui);
             menu_divider(ui);
         }
-        widgets::song_actions_rest(ui, track, &mut app.actions);
+        widgets::song_actions_rest(ui, track, None, &mut app.actions);
     });
     open
+}
+
+/// The song's first actions as icons, for what's heard: its like goes to the song version
+/// standing in for a music video too, as the player's heart does.
+pub(super) fn heard_action_icons(app: &mut App, ui: &mut Ui, track: &crate::model::Track) {
+    let liked = app.heard_liked();
+    let asked = app.actions.len();
+    widgets::song_action_icons(ui, track, liked, &mut app.actions);
+    if let Some(index) = app.actions[asked..].iter().position(|action| matches!(action, Action::Like(..)))
+        && let Some(rating) = app.heard_like_action(!liked)
+    {
+        app.actions[asked + index] = rating;
+    }
 }
 
 /// The sleep timer on one row, with what's left on it; the choices open beside the menu.

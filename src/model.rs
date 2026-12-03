@@ -116,14 +116,20 @@ pub fn ytimg_max(url: &str) -> Option<String> {
 /// Ask Google's image CDN for a specific size (`=w226-h226…` / `=s120` suffixes), so
 /// thumbnails are sharp at the size drawn without downloading huge originals.
 pub fn sized(url: &str, px: u32) -> String {
-    if (url.contains("googleusercontent.com") || url.contains("ggpht.com"))
-        && let Some(i) = url.rfind('=')
-    {
-        // A square one that asked to be cropped to fill (`-p`, `-c`; artist photos are
-        // often portrait) keeps that, or it comes back its own shape and is drawn
-        // stretched into the square.
-        let crop = square_crop(&url[i + 1..]);
-        return format!("{}=w{px}-h{px}{}-l90-rj", &url[..i], if crop { "-p" } else { "" });
+    if url.contains("googleusercontent.com") || url.contains("ggpht.com") {
+        let (path, query) = url.split_once('?').map_or((url, None), |(p, q)| (p, Some(q)));
+        if let Some(i) = path.rfind('=') {
+            // A square one that asked to be cropped to fill (`-p`, `-c`; artist photos are
+            // often portrait) keeps that, or it comes back its own shape and is drawn
+            // stretched into the square.
+            let crop = square_crop(&path[i + 1..]);
+            let mut out = format!("{}=w{px}-h{px}{}-l90-rj", &path[..i], if crop { "-p" } else { "" });
+            if let Some(q) = query {
+                out.push('?');
+                out.push_str(q);
+            }
+            return out;
+        }
     }
     url.to_owned()
 }
@@ -179,6 +185,10 @@ pub struct Card {
     pub round: bool,
     /// Artists named in the subtitle; clicking one opens their page.
     pub links: Vec<Link>,
+    /// A song card's album, from its menu: the card's own text doesn't name it, so its
+    /// song doesn't have it (an album without a name would show blank wherever it went).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

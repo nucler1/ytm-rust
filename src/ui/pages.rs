@@ -59,6 +59,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Mix(key) => personal_mix_page(app, ui, key, now),
         }
         ui.add_space(40.0 + insets[1]);
     });
@@ -215,15 +216,16 @@ fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &m
 /// `more` to bring in.
 #[allow(clippy::too_many_arguments)]
 fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool) -> bool {
+    let rows = rows.max(1);
     let g = arrive::group(ui, id);
     let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, Some(shelf_arrows(ui, id, more))));
     let nudge = r as i32 - l as i32;
     let col_w = (ui.available_width() / 2.6).clamp(300.0, 420.0);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
     let mut picked = None;
-    let (_, reached_end) = h_scroll(ui, id, nudge, tracks.len().div_ceil(rows.max(1)), col_w, 16.0, |ui| {
+    let (_, reached_end) = h_scroll(ui, id, nudge, tracks.len().div_ceil(rows), col_w, 16.0, |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
-        for (c, col) in tracks.chunks(rows.max(1)).enumerate() {
+        for (c, col) in tracks.chunks(rows).enumerate() {
             ui.allocate_ui(vec2(col_w, rows as f32 * 60.0), |ui| {
                 ui.set_width(col_w);
                 ui.vertical(|ui| {
@@ -238,7 +240,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         }
     });
     if let Some(i) = picked {
-        acts.push(Action::Radio(Track::clone(tracks[i])));
+        acts.push(Action::Open(Target::Song(Track::clone(tracks[i]))));
     }
     reached_end
 }
@@ -669,6 +671,7 @@ fn spotify_home_quick_grid(app: &mut App, ui: &mut Ui) {
                         target: target.clone(),
                         round: false,
                         links: Vec::new(),
+                        album: None,
                     };
                     let move_neighbors = pid.as_ref().filter(|_| draggable).and_then(|id| {
                         let group: Vec<&str> = lib_ordered_ids.iter().filter(|(_, p)| *p == *is_pin).map(|(x, _)| x.as_str()).collect();
@@ -805,6 +808,259 @@ fn home_pinned_shelf(app: &mut App, ui: &mut Ui) {
 }
 
 
+fn home_personal_mixes_shelf(app: &mut App, ui: &mut Ui) {
+    app.ensure_personal_mixes();
+    if app.personal_mixes.is_empty() {
+        return;
+    }
+    let mixes = app.personal_mixes.clone();
+    let card_w = 180.0;
+    let card_h = 248.0;
+    let (l, r) = shelf_header(ui, "Made for you", Some("Daily & monthly mixes built from your listening"), None, Some((true, true)));
+    let nudge = r as i32 - l as i32;
+    let mut open_key: Option<String> = None;
+    let mut play_tracks: Option<(String, Vec<Track>)> = None;
+    widgets::h_scroll_drag(ui, "home-personal-mixes", nudge, mixes.len(), card_w, 16.0, false, |ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        for mix in &mixes {
+            let [cr, cg, cb] = mix.accent_rgb;
+            let accent = Color32::from_rgb(cr, cg, cb);
+            let (card_r, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+            if !ui.is_rect_visible(card_r) {
+                continue;
+            }
+            let cover_side = card_w - 20.0;
+            let art_r = Rect::from_min_size(card_r.min + vec2(10.0, 10.0), Vec2::splat(cover_side));
+            let pointer_over = ui.rect_contains_pointer(card_r);
+            let h = theme::anim_bool(ui.ctx(), card_resp.id.with("mix-h"), card_resp.hovered() || pointer_over, 0.18);
+            // Smoothly animated card surface & border
+            let bg = theme::glass(0.045 + 0.045 * h);
+            let border = theme::lerp_color(theme::glass(0.08), theme::with_alpha(accent, 0.36), h);
+            ui.painter().rect(card_r, 12.0, bg, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            // Cover art with gentle hover zoom matching native cards
+            if let Some(first) = mix.tracks.first() {
+                widgets::paint_cover(ui, art_r, &first.thumbs, 8.0, 1.0 + 0.03 * h * theme::hover_k());
+            } else {
+                ui.painter().rect_filled(art_r, 8.0, theme::with_alpha(accent, 0.25));
+            }
+            // Smooth multi-band bottom gradient scrim (no harsh horizontal cut)
+            let scrim_h = 60.0;
+            let bands = 6;
+            for bi in 0..bands {
+                let t0 = bi as f32 / bands as f32;
+                let t1 = (bi + 1) as f32 / bands as f32;
+                let a = (t1 * t1 * 185.0) as u8;
+                let y0 = art_r.bottom() - scrim_h + scrim_h * t0;
+                let y1 = art_r.bottom() - scrim_h + scrim_h * t1;
+                let cr_r = if bi + 1 == bands {
+                    egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }
+                } else {
+                    egui::CornerRadius::ZERO
+                };
+                ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(art_r.left(), y0), pos2(art_r.right(), y1)),
+                    cr_r,
+                    Color32::from_rgba_unmultiplied(8, 8, 12, a),
+                );
+            }
+            // Subtle bottom Spotify-style colored accent bar
+            let stripe = Rect::from_min_max(pos2(art_r.left(), art_r.bottom() - 4.0), art_r.max);
+            ui.painter().rect_filled(stripe, egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, accent);
+            // Measured corner pill badge ("DAILY MIX 01" / "MONTHLY MIX")
+            let badge_g = ui.painter().layout_no_wrap(mix.badge.clone(), theme::bold(9.5), Color32::WHITE);
+            let badge_w = (badge_g.size().x + 18.0).min(cover_side - 16.0);
+            let badge_r = Rect::from_min_size(pos2(art_r.left() + 8.0, art_r.top() + 8.0), vec2(badge_w, 20.0));
+            ui.painter().rect_filled(badge_r, 6.0, Color32::from_rgba_unmultiplied(10, 10, 14, 205));
+            ui.painter().rect_filled(Rect::from_min_size(badge_r.min, vec2(3.5, 20.0)), 2.0, accent);
+            ui.painter().galley(pos2(badge_r.left() + 10.0, badge_r.center().y - badge_g.size().y * 0.5), badge_g, Color32::WHITE);
+            // Track count on bottom-left of cover
+            ui.painter().text(
+                pos2(art_r.left() + 9.0, art_r.bottom() - 15.0),
+                Align2::LEFT_CENTER,
+                format!("{} songs", mix.tracks.len()),
+                theme::semibold(11.0),
+                Color32::from_rgba_unmultiplied(240, 240, 246, 235),
+            );
+            // Native-style rising Play disc with soft shadow & crisp solid filled play triangle
+            let mut play_clicked = false;
+            if h > 0.01 {
+                let center = art_r.right_bottom() + vec2(-27.0, -30.0 + 7.0 * (1.0 - h));
+                let play_r = Rect::from_center_size(center, Vec2::splat(38.0));
+                let play_resp = ui
+                    .interact(play_r, ui.scope_id().with(("mix-play", &mix.key)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let ph = theme::anim_bool(ui.ctx(), play_resp.id.with("ph"), play_resp.hovered(), 0.10);
+                let radius = 19.0 + 1.5 * ph;
+                widgets::soft_shadow(
+                    ui,
+                    Rect::from_center_size(center + vec2(0.0, 2.0), Vec2::splat(radius * 2.0)),
+                    radius,
+                    12.0,
+                    0.45 * h,
+                );
+                let disc_col = theme::with_alpha(accent, h);
+                ui.painter().circle_filled(center, radius, disc_col);
+                // Crisp optically-centered solid vector play triangle
+                let tri_col = Color32::from_rgba_unmultiplied(12, 12, 16, (255.0 * h) as u8);
+                widgets::play_triangle(ui, center, 7.2 * (1.0 + 0.06 * ph), tri_col);
+                play_clicked = play_resp.clicked();
+            }
+            if card_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            // Title & 2-line wrapped artist subtitle below cover
+            let text_w = cover_side;
+            let title_g = widgets::galley(ui, &mix.title, theme::semibold(14.0), theme::text(), text_w);
+            ui.painter().galley(pos2(art_r.left(), art_r.bottom() + 10.0), title_g, theme::text());
+            let sub_g = widgets::galley_wrapped(ui, &mix.subtitle, theme::regular(11.5), theme::text_dim(), text_w, 2);
+            ui.painter().galley(pos2(art_r.left(), art_r.bottom() + 30.0), sub_g, theme::text_dim());
+            if play_clicked {
+                play_tracks = Some((mix.title.clone(), mix.tracks.clone()));
+            } else if card_resp.clicked() {
+                open_key = Some(mix.key.clone());
+            }
+        }
+    });
+    if let Some((title, tracks)) = play_tracks {
+        app.actions.push(Action::Play(tracks, 0));
+        app.toast(format!("Playing {title}"));
+    } else if let Some(key) = open_key {
+        app.actions.push(Action::Go(Page::Mix(key)));
+    }
+}
+
+fn personal_mix_page(app: &mut App, ui: &mut Ui, key: &str, now: f64) {
+    app.ensure_personal_mixes();
+    let Some(mix) = app.personal_mixes.iter().find(|m| m.key == key).cloned() else {
+        ui.add_space(40.0);
+        ui.label(RichText::new("Play a few songs first to build your personal mixes.").color(theme::text_dim()));
+        return;
+    };
+    let [r, g, b] = mix.accent_rgb;
+    let accent = Color32::from_rgb(r, g, b);
+    let rows = Rows::new(app, now);
+    let visible: Vec<Track> = mix.tracks.iter().filter(|t| rows.shows(t)).cloned().collect();
+    let total_secs: u64 = visible.iter().map(|t| u64::from(t.duration.unwrap_or(0))).sum();
+    let total_mins = total_secs / 60;
+    ui.add_space(14.0);
+    // Full-width responsive native playlist header (grows cleanly if buttons wrap on narrow windows)
+    let full_w = ui.available_width();
+    egui::Frame::new()
+        .fill(theme::with_alpha(accent, 0.065))
+        .stroke(egui::Stroke::new(1.0, theme::glass(0.07)))
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(egui::Margin::symmetric(20, 16))
+        .show(ui, |ui| {
+        ui.set_width((full_w - 40.0).max(220.0));
+        ui.horizontal(|ui| {
+            let art_side = 164.0;
+            let (art_r, _) = ui.allocate_exact_size(Vec2::splat(art_side), Sense::hover());
+            widgets::soft_shadow(ui, art_r.translate(vec2(0.0, 4.0)), 12.0, 22.0, 0.42);
+            if let Some(first) = visible.first().or_else(|| mix.tracks.first()) {
+                widgets::paint_cover(ui, art_r, &first.thumbs, 12.0, 1.0);
+            } else {
+                ui.painter().rect_filled(art_r, 12.0, theme::with_alpha(accent, 0.25));
+            }
+            let stripe = Rect::from_min_max(pos2(art_r.left(), art_r.bottom() - 5.0), art_r.max);
+            ui.painter().rect_filled(stripe, egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, accent);
+            ui.add_space(22.0);
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&mix.badge).font(theme::bold(11.5)).color(accent));
+                ui.add_space(4.0);
+                ui.label(RichText::new(&mix.title).font(theme::bold(34.0)).color(theme::text()));
+                ui.add_space(6.0);
+                ui.label(RichText::new(&mix.subtitle).font(theme::regular(13.5)).color(theme::text_dim()));
+                let meta = if total_mins > 0 {
+                    format!("Made for you · {} songs · ~{} min", visible.len(), total_mins)
+                } else {
+                    format!("Made for you · {} songs", visible.len())
+                };
+                ui.label(RichText::new(meta).font(theme::regular(12.0)).color(theme::text_faint()));
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    // Crisp solid-triangle Play pill (matches native Play aesthetic)
+                    let (pr, presp) = ui.allocate_exact_size(vec2(92.0, 34.0), Sense::click());
+                    let presp = presp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let ph = theme::anim_bool(ui.ctx(), presp.id.with("h"), presp.hovered(), 0.12);
+                    let pcol = theme::lerp_color(accent, Color32::WHITE, 0.12 * ph);
+                    ui.painter().rect_filled(pr, 17.0, pcol);
+                    widgets::play_triangle(ui, pos2(pr.left() + 26.0, pr.center().y), 5.8, Color32::from_rgb(12, 12, 16));
+                    ui.painter().text(
+                        pos2(pr.left() + 40.0, pr.center().y),
+                        Align2::LEFT_CENTER,
+                        "Play",
+                        theme::semibold(13.5),
+                        Color32::from_rgb(12, 12, 16),
+                    );
+                    if presp.clicked() && !visible.is_empty() {
+                        app.actions.push(Action::Play(visible.clone(), 0));
+                    }
+                    if pill(ui, "Shuffle", Some(icon::SHUFFLE), false).clicked() && !visible.is_empty() {
+                        let mut shuf = visible.clone();
+                        let mut seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(1u64, |d| u64::from(d.subsec_nanos()) ^ d.as_secs());
+                        for i in (1..shuf.len()).rev() {
+                            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                            let j = (seed as usize) % (i + 1);
+                            shuf.swap(i, j);
+                        }
+                        app.actions.push(Action::Play(shuf, 0));
+                    }
+                    if pill(ui, "Add to queue", Some(icon::LIST_PLUS), false).clicked() && !visible.is_empty() {
+                        for t in &visible {
+                            app.actions.push(Action::Enqueue(t.clone()));
+                        }
+                        app.toast(format!("Added {} song(s) to queue", visible.len()));
+                    }
+                    if pill(ui, "Refresh mix", Some(icon::HISTORY), false).clicked() {
+                        app.personal_mixes_salt = app.personal_mixes_salt.wrapping_add(1);
+                        app.ensure_personal_mixes();
+                        app.toast(format!("Refreshed {}", mix.title));
+                    }
+                    if pill(ui, "Export…", Some(icon::DOWNLOAD), false).clicked() {
+                        let title_copy = mix.title.clone();
+                        let tracks_copy = visible.clone();
+                        let slot = app.backup_pick_pending.clone();
+                        let backend = app.backend.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Export mix tracklist")
+                                .set_file_name(format!("{}.csv", title_copy.replace(' ', "_")))
+                                .add_filter("CSV spreadsheet", &["csv"])
+                                .add_filter("M3U playlist", &["m3u"])
+                                .add_filter("Plain text", &["txt"])
+                                .save_file()
+                            {
+                                let res = crate::addons::export_playlist_file(&path, &title_copy, &tracks_copy)
+                                    .map(|n| (false, format!("Exported {n} track(s)")))
+                                    .map_err(|e| e.to_string());
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                backend.wake();
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    });
+    ui.add_space(16.0);
+    let liked = &app.liked;
+    let acts = &mut app.actions;
+    let plays_col = visible.iter().any(|t| t.plays.is_some());
+    for (i, t) in visible.iter().enumerate() {
+        ui.push_id(i, |ui| {
+            // `None` for track number puts track_row in playlist mode (album cover + title + artist + album + plays).
+            let o = RowOpts { plays_col, ..rows.opts(liked, t, None, true) };
+            if widgets::track_row(ui, t, &o, acts).clicked() {
+                acts.push(Action::Play(visible.clone(), i));
+            }
+        });
+    }
+}
+
 fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if let Some(h) = &app.home
         && !h.chips.is_empty()
@@ -827,6 +1083,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     if !app.home_pins.is_empty() {
         home_pinned_shelf(app, ui);
     }
+    home_personal_mixes_shelf(app, ui);
     // A refresh keeps showing the current feed; the skeleton is only for an empty one.
     if app.home.as_ref().is_none_or(|h| app.home_loading && h.shelves.is_empty()) {
         placeholder(app, ui, now, 3, CARD);
@@ -1098,6 +1355,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 target: Target::Song(t.clone()),
                 round: false,
                 links: t.artists.clone(),
+                album: None,
             };
             top_result(ui, &c, liked.contains(&t.id), pick, acts);
         }
@@ -1203,7 +1461,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 if track_row(ui, t, &o, acts).clicked() {
                     // An episode plays alone: a radio from it would queue songs after it.
                     acts.push(match play(t) {
-                        Action::Radio(t) => Action::Play(vec![t], 0),
+                        Action::Open(Target::Song(t)) => Action::Play(vec![t], 0),
                         other => other,
                     });
                 }
@@ -1227,7 +1485,7 @@ fn search_play(t: &Track, pick: bool, current: &widgets::PlayingSong) -> Action 
     } else if current.is(&t.id) {
         Action::TogglePlay
     } else {
-        Action::Radio(t.clone())
+        Action::Open(Target::Song(t.clone()))
     }
 }
 
@@ -1372,7 +1630,7 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
         let w = ui.available_width().clamp(260.0, TOP_RESULT_W);
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 236.0), Sense::click());
         let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer(), 0.2);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), widgets::pointer_on(&resp), 0.2);
         ui.painter().rect_filled(rect, 14.0, theme::glass(0.07 + 0.05 * h));
         let img = Rect::from_min_size(rect.min + vec2(20.0, 20.0), Vec2::splat(110.0));
         paint_cover(ui, img, &c.thumbs, if c.round { 55.0 } else { theme::card_radius() }, 1.0);
@@ -1396,7 +1654,7 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
         if p.clicked() {
             acts.push(match &c.target {
                 _ if active.is_some() => Action::TogglePlay,
-                Target::Song(t) => Action::Radio(t.clone()),
+                Target::Song(t) => Action::Open(Target::Song(t.clone())),
                 t => Action::PlayCollection(t.clone(), false),
             });
         } else if resp.clicked() {
@@ -1410,6 +1668,16 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
 
 // ------------------------------------------------------------------ album / playlist
 
+/// An album's, playlist's or artist's Radio button: its own mix, as YouTube Music's
+/// Start mix plays, starting with its first song. Without one (Liked Music, uploads),
+/// the first song's radio.
+fn radio(first: &Track, mix: &Option<String>) -> Action {
+    match mix {
+        Some(mix) => Action::Mix(first.clone(), mix.clone()),
+        None => Action::Radio(first.clone()),
+    }
+}
+
 fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if app.opened(id).is_none() {
         placeholder(app, ui, now, 1, 232.0);
@@ -1419,7 +1687,23 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let downloaded = all_downloaded(app, id);
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
     // A playlist can be kept downloaded, signed in; an album doesn't change, so its Download is enough.
-    let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album).map(|_| app.keeps_downloaded(id));
+    let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album).map(|_| app.wants_downloaded(id));
+    let logged_in = app.logged_in;
+    let lib_has_album = app.library.as_ref().is_some_and(|l| l.albums.iter().any(|card| matches!(&card.target, Target::Album(cid) if cid == id)));
+    let lib_has_playlist = app.library.as_ref().is_some_and(|l| l.playlists.iter().any(|card| matches!(&card.target, Target::Playlist(cid) if cid == id)));
+    let has_playlist_profile = app.playlist_profiles.get(id).is_some();
+    let backup_slot = app.backup_pick_pending.clone();
+    let backend_ref = app.backend.clone();
+    let audio_prof = crate::addons::PlaylistProfile {
+        eq_on: app.eq_on,
+        eq_gains: app.eq_gains,
+        speed: app.speed,
+        transpose: app.transpose,
+        reverb: app.reverb,
+    };
+    let mut pending_toast: Option<String> = None;
+    let mut save_profile = false;
+    let mut clear_profile = false;
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
@@ -1452,7 +1736,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         let img = if look.app.header_art_hover != 1.0 { Rect::from_center_size(img.center(), img.size() * (1.0 + (look.app.header_art_hover - 1.0) * theme::anim_bool(ui.ctx(), "header-art-h", img_resp.hovered(), 0.2))) } else { img };
         let [sy, sb, sa] = look.app.header_art_shadow.unwrap_or([0.0, 40.0, 0.5]);
         widgets::soft_shadow(ui, img.translate(vec2(0.0, sy)), 10.0, sb, sa);
-        paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
+        if !is_album {
+            widgets::paint_playlist_cover(ui, img, id, &c.thumbs, theme::card_radius() + 2.0, 1.0);
+        } else {
+            paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
+        }
         widgets::download_veil(ui, img, theme::card_radius() + 2.0, id);
         // Over the download's veil, so the pencil isn't split by it.
         if editable {
@@ -1513,7 +1801,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     }
                     if let Some(first) = tracks.first()
                         && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
-                            acts.push(Action::Radio(first.clone()));
+                            acts.push(radio(first, &c.mix));
                         }
                     if !tracks.is_empty() {
                         select_pill(ui, selection, page);
@@ -1521,11 +1809,8 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     // Liked Music and Episodes for later are the account's own lists: they can't be
                     // saved, removed, edited or deleted.
                     let auto = matches!(id, "LM" | "SE");
-                    if app.logged_in && !auto {
-                        let saved = app.library.as_ref().is_some_and(|l| {
-                            let cards = if is_album { &l.albums } else { &l.playlists };
-                            cards.iter().any(|card| card.target == target)
-                        });
+                    if logged_in && !auto {
+                        let saved = if is_album { lib_has_album } else { lib_has_playlist };
                         // Saving only applies to someone else's playlist or an album.
                         let save_id = if is_album { c.save_id.clone() } else { (!c.owned).then(|| id.to_owned()) };
                         if let Some(save_id) = save_id
@@ -1548,10 +1833,18 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
-                    let own = app.logged_in && !auto && !is_album && c.owned;
+                    let own = logged_in && !auto && !is_album && c.owned;
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
                         widgets::menu_body(ui, 190.0);
+                        if !tracks.is_empty() {
+                            if widgets::menu_action(ui, Some(icon::SKIP_FORWARD), crate::tr!("player-play-next")) {
+                                acts.push(Action::QueueCollection(target.clone(), true));
+                            }
+                            if widgets::menu_action(ui, Some(icon::LIST_MUSIC), crate::tr!("ui-add-queue")) {
+                                acts.push(Action::QueueCollection(target.clone(), false));
+                            }
+                        }
                         if super::actions::shareable(&target) && widgets::menu_action(ui, Some(icon::LINK), crate::tr!("ui-share")) {
                             acts.push(Action::Share(target.clone()));
                         }
@@ -1572,6 +1865,49 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         }
                         if !is_album {
                             widgets::menu_divider(ui);
+                            if widgets::menu_action(ui, Some(icon::DOWNLOAD), "Export tracklist (.csv / .m3u / .txt)") {
+                                let title_copy = c.title.clone();
+                                let tracks_copy = tracks.to_vec();
+                                let slot = backup_slot.clone();
+                                let backend = backend_ref.clone();
+                                std::thread::spawn(move || {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Export playlist tracklist")
+                                        .set_file_name(format!("{}.csv", title_copy.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
+                                        .add_filter("CSV spreadsheet", &["csv"])
+                                        .add_filter("M3U playlist", &["m3u"])
+                                        .add_filter("Plain text", &["txt"])
+                                        .save_file()
+                                    {
+                                        let res = crate::addons::export_playlist_file(&path, &title_copy, &tracks_copy)
+                                            .map(|n| (false, format!("Exported {n} track(s)")))
+                                            .map_err(|e| e.to_string());
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                        backend.wake();
+                                    }
+                                });
+                            }
+                            if widgets::menu_action(ui, Some(icon::CHECK), "Playlist health check") {
+                                let h = crate::addons::check_playlist_health(tracks);
+                                pending_toast = Some(if h.exact_dupes == 0 && h.similar_dupes == 0 && h.missing_duration == 0 {
+                                    format!("Health check ({} tracks): all clean — no duplicates or issues", h.total)
+                                } else {
+                                    format!(
+                                        "Health check ({} tracks): {} exact dupes, {} similar, {} missing duration",
+                                        h.total, h.exact_dupes, h.similar_dupes, h.missing_duration
+                                    )
+                                });
+                            }
+                            if widgets::menu_action(ui, Some(icon::SETTINGS), "Save current EQ & preset for playlist") {
+                                save_profile = true;
+                                pending_toast = Some("Saved default EQ & audio preset for this playlist".to_owned());
+                            }
+                            if has_playlist_profile
+                                && widgets::menu_action(ui, Some(icon::TRASH_2), "Clear saved playlist EQ")
+                            {
+                                clear_profile = true;
+                                pending_toast = Some("Cleared saved playlist EQ preset".to_owned());
+                            }
                             if widgets::menu_action(ui, Some(icon::SETTINGS), "Change cover image") {
                                 acts.push(Action::SetPlaylistImage(id.to_owned()));
                             }
@@ -1602,6 +1938,15 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own }, acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
+    }
+    if save_profile {
+        app.playlist_profiles.set(id, audio_prof, app.backend.data_dir());
+    }
+    if clear_profile {
+        app.clear_playlist_profile(id);
+    }
+    if let Some(msg) = pending_toast {
+        app.toast(msg);
     }
 }
 
@@ -1734,9 +2079,10 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if scrim > 0.002 {
         super::shell::picture_wash(ui.painter(), hero, egui::CornerRadius::same(14), 14.0, egui::Rangef::new(base.y - 210.0, base.y - 110.0), 0.0, scrim);
     }
-    ui.painter().text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &a.name, theme::bold(58.0), Color32::WHITE);
+    let hero_painter = ui.painter_at(hero);
+    hero_painter.text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &a.name, theme::bold(58.0), Color32::WHITE);
     if let Some(s) = a.subscribers {
-        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s))), theme::regular(14.0), theme::text_dim());
+        hero_painter.text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, crate::tr!("status-subscribers", count = s, shown = crate::i18n::decimal(&compact(s))), theme::regular(14.0), Color32::from_white_alpha(190));
     }
     ui.add_space(18.0);
     ui.horizontal(|ui| {
@@ -1747,7 +2093,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         }
         if let Some(first) = header_tracks.first()
             && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
-                acts.push(Action::Radio(first.clone()));
+                acts.push(radio(first, &a.mix));
             }
         // Greyed out while a subscribe or unsubscribe runs: a click then wouldn't count.
         if a.channel_id.is_some()
@@ -1826,6 +2172,19 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let library: Vec<&Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
     if !library.is_empty() {
         cards_shelf(ui, &app.liked, acts, &format!("a-lib-{id}"), crate::tr!("nav-from-library"), None, None, &library);
+        // The shelf's songs as one queue: the cards only play one each.
+        let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+        if !songs.is_empty() {
+            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), false).clicked() {
+                    acts.push(Action::Play(songs.clone(), 0));
+                }
+                if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    acts.push(Action::Shuffle(songs));
+                }
+            }));
+        }
     }
     card_row(ui, &format!("a-pl-{id}"), crate::tr!("nav-featured-on"), &a.playlists, acts);
     card_row(ui, &format!("a-sim-{id}"), crate::tr!("nav-similar-artists"), &a.similar, acts);
@@ -2202,10 +2561,43 @@ thread_local! {
     static FILTER: RefCell<SettingsFilter> = RefCell::default();
 }
 
-/// Every word is in `text` or the name of its section. `words` are lowercase.
+/// Every word is in `text` or the name of its section, as it's spelt there or in either
+/// spelling. As spelt, so a word half typed ("colou") still finds "colours". `words` are
+/// lowercase.
 fn words_match(words: &[String], section: &str, text: &str) -> bool {
+    words_in(words, section, text, false)
+}
+
+/// [`words_match`] for a theme's card. Its description is prose, which has a short word
+/// inside a longer one often ("mini" in "Minimal"), so there a short word must be a
+/// whole one.
+fn theme_match(words: &[String], section: &str, text: &str) -> bool {
+    words_in(words, section, text, true)
+}
+
+fn words_in(words: &[String], section: &str, text: &str, whole: bool) -> bool {
     let (section, text) = (section.to_lowercase(), text.to_lowercase());
-    words.iter().all(|w| section.contains(w.as_str()) || text.contains(w.as_str()))
+    let (section_one, text_one) = (one_spelling(&section), one_spelling(&text));
+    words.iter().enumerate().all(|(i, w)| {
+        let (one, last) = (one_spelling(w), i + 1 == words.len());
+        let found = |s: &&String, w: &str| if whole { word_in(s, w, last) } else { s.contains(w) };
+        [&section, &text].iter().any(|s| found(s, w)) || [&section_one, &text_one].iter().any(|s| found(s, &one))
+    })
+}
+
+/// Whether `w` is in `s`, a short word as a whole one there, or with an "s", unless it's
+/// the `last` word, which may be half typed: then as the start of one.
+fn word_in(s: &str, w: &str, last: bool) -> bool {
+    if w.len() > 4 || !w.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return s.contains(w);
+    }
+    s.split(|c: char| !c.is_alphanumeric()).any(|t| if last { t.starts_with(w) } else { t == w || t.strip_suffix('s') == Some(w) })
+}
+
+/// British and American spellings as one, so "centred" finds "Centered" and "color"
+/// finds "Colours".
+fn one_spelling(s: &str) -> String {
+    s.replace("centred", "centered").replace("centre", "center").replace("colour", "color")
 }
 
 pub(super) fn filtering() -> bool {
@@ -2254,9 +2646,13 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
     if e <= 0.001 {
         // Opened again, a narrow window starts at the list of categories.
         app.settings_page = false;
+        app.shortcut_capture = None;
         return;
     }
     let words: Vec<String> = app.settings_query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() && app.settings_tab != SettingsTab::Shortcuts {
+        app.shortcut_capture = None;
+    }
     FILTER.set(SettingsFilter { words, ..Default::default() });
     let narrow = region.width() < SETTINGS_NARROW;
     // Clear of the window's own buttons, which stay over it.
@@ -2608,7 +3004,7 @@ fn settings_search(app: &mut App, ui: &mut Ui) {
         ui.painter().rect_stroke(key, 4.0, egui::Stroke::new(1.0, theme::glass(0.16)), egui::StrokeKind::Inside);
         ui.painter().text(key.center(), Align2::CENTER_CENTER, "/", theme::semibold(11.0), theme::text_faint());
     }
-    if field.clicked() || (!ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Slash))) {
+    if field.clicked() || (app.shortcut_capture.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Slash))) {
         edit.request_focus();
     }
     // Esc takes the focus from a text box: it clears this one too.
@@ -3367,7 +3763,7 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
     // Not a card of rows, so it's narrowed here: to the themes that match.
     let shown: Vec<&crate::preset::Preset> = FILTER.with_borrow_mut(|f| {
         f.section = tr!("settings-themes").to_owned();
-        crate::preset::all().iter().filter(|p| f.words.is_empty() || words_match(&f.words, &f.section, &format!("{} {} {}", p.name, p.creators.join(" "), p.blurb))).collect()
+        crate::preset::all().iter().filter(|p| f.words.is_empty() || theme_match(&f.words, &f.section, &format!("{} {} {}", p.name, p.creators.join(" "), p.blurb))).collect()
     });
     if !shown.is_empty() {
         FILTER.with_borrow_mut(|f| f.total += shown.len());
@@ -4114,6 +4510,7 @@ fn settings_shortcuts(ui: &mut Ui) {
             (tr!("settings-search"), &[tr!("settings-ctrl"), "F"]),
             (tr!("settings-shortcut-find-in-list"), &[tr!("settings-ctrl"), tr!("settings-shift"), "F"]),
             (tr!("settings-lyrics-and-now-playing"), &["L"]),
+            (tr!("settings-shortcut-queue"), &["Q"]),
             (tr!("settings-shortcut-full-screen"), &["F / F11"]),
             (tr!("settings-shortcut-video-fill"), &["Z"]),
             (tr!("settings-mini-player-on-off"), &[tr!("settings-ctrl"), "M"]),
@@ -4230,44 +4627,6 @@ fn settings_rating_shortcuts(app: &mut App, ui: &mut Ui) {
             }
         },
     );
-    settings_section(ui, tr!("settings-keyboard-shortcuts"), None, None, |ui| {
-        let keys: &[(&str, &[&str])] = &[
-            (tr!("settings-play-pause"), &[tr!("settings-space")]),
-            (tr!("settings-next-previous-song"), &[tr!("settings-ctrl"), "→ / ←"]),
-            (tr!("settings-volume-up-down"), &[tr!("settings-ctrl"), "↑ / ↓"]),
-            (tr!("settings-shortcut-command-palette"), &[tr!("settings-ctrl"), "K"]),
-            (tr!("settings-search"), &[tr!("settings-ctrl"), "F"]),
-            (tr!("settings-shortcut-find-in-list"), &[tr!("settings-ctrl"), tr!("settings-shift"), "F"]),
-            (tr!("settings-lyrics-and-now-playing"), &["L"]),
-            (tr!("settings-shortcut-full-screen"), &["F / F11"]),
-            (tr!("settings-shortcut-video-fill"), &["Z"]),
-            (tr!("settings-mini-player-on-off"), &[tr!("settings-ctrl"), "M"]),
-            (tr!("settings-back-forward"), &[tr!("settings-alt"), "← / →"]),
-            (tr!("settings-shortcut-back-forward-mouse"), &[tr!("settings-side-buttons")]),
-            (tr!("settings-refresh-the-page"), &[tr!("settings-f5-ctrl-r")]),
-            (tr!("settings-zoom-in-out"), &[tr!("settings-ctrl"), "+ / −"]),
-            (tr!("settings-shortcut-zoom-reset"), &[tr!("settings-ctrl"), "0"]),
-            (tr!("settings-shortcut-leave"), &[tr!("settings-esc")]),
-        ];
-        for (i, (what, combo)) in keys.iter().enumerate() {
-            if !filter_show(ui, &format!("{what} {}", combo.join(" "))) {
-                continue;
-            }
-            if i > 0 {
-                divider(ui);
-            }
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-            ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, *what, theme::regular(14.0), theme::text());
-            let mut x = rect.right();
-            for (j, k) in combo.iter().enumerate().rev() {
-                x = keycap(ui, pos2(x, rect.center().y), k) - 6.0;
-                if j > 0 {
-                    let plus = ui.painter().text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
-                    x = plus.left() - 6.0;
-                }
-            }
-        }
-    });
 }
 
 /// Settings › About.
@@ -4383,7 +4742,7 @@ fn network(app: &mut App, ui: &mut Ui) {
     });
     if let Some(s) = pick {
         app.proxy_error = None;
-        *app.proxy_test.lock().unwrap() = None;
+        *app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()) = None;
         app.proxy_mode = s.clone();
         // System and Off take effect as picked; a custom address once it's saved.
         if !matches!(s, Setting::Custom(_)) {
@@ -4415,7 +4774,7 @@ fn network(app: &mut App, ui: &mut Ui) {
             };
             setting_row(ui, if cfg!(windows) { tr!("settings-windows-proxy") } else { tr!("settings-system-proxy") }, Some(&desc), |_| {});
         }
-        Setting::Custom(_) if !filter_hit(tr!("settings-proxy-address")) => {}
+        Setting::Custom(_) if !filter_show(ui, &format!("{} {}", tr!("settings-proxy-address"), tr!("settings-address"))) => {}
         Setting::Custom(_) => {
             divider(ui);
             ui.add_space(12.0);
@@ -4448,7 +4807,7 @@ fn network(app: &mut App, ui: &mut Ui) {
         ui.add_space(8.0);
     }
     divider(ui);
-    let result = app.proxy_test.lock().unwrap().clone();
+    let result = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let desc = match &result {
         Some(Some((_, msg))) => msg.clone(),
         Some(None) => tr!("settings-checking").to_owned(),
@@ -4463,13 +4822,13 @@ fn network(app: &mut App, ui: &mut Ui) {
                 other => other.clone(),
             };
             let (slot, b) = (app.proxy_test.clone(), app.backend.clone());
-            *slot.lock().unwrap() = Some(None);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
             app.backend.spawn(async move {
                 let out = match proxy::test(&s).await {
                     Ok(t) => (true, tr!("settings-test-working", ms = t.as_millis() as u64)),
                     Err(e) => (false, tr!("settings-test-failed", error = format!("{e:#}"))),
                 };
-                *slot.lock().unwrap() = Some(Some(out));
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(out));
                 b.wake();
             });
         }
@@ -4684,7 +5043,7 @@ fn app_icon_tile(
     let is_empty_custom = crate::appicon::is_custom_slot(v.id) && !crate::appicon::has_custom_icon(v.id);
     if drop_over {
         painter.circle_filled(icon_rect.center(), 26.0, theme::with_alpha(accent, 0.22));
-        widgets::icon_at(ui, icon_rect.center(), icon::PLUS, 24.0, Color32::WHITE);
+        widgets::icon_at(ui, icon_rect.center(), icon::PLUS, 24.0, theme::text());
     } else if is_empty_custom {
         painter.circle_filled(icon_rect.center(), 26.0, theme::glass(0.07));
         painter.circle_stroke(icon_rect.center(), 26.0, egui::Stroke::new(1.5, theme::glass(0.18)));
@@ -5086,25 +5445,76 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                 }
             });
             if custom_for_song {
-                let mut song_gains = app.song_eq.get(&cur_id).copied().unwrap_or(app.eq_gains);
-                let mut song_changed = false;
-                divider(ui);
-                setting_row(ui, "Song preset", Some(&format!("Applies only to \"{cur_title}\"")), |ui| {
-                    if let Some(g) = eq_preset_picker(app, ui, &song_gains, 180.0) {
-                        song_gains = g;
-                        song_changed = true;
+                ui.add_enabled_ui(app.eq_on, |ui| {
+                    let mut song_gains = app.song_eq.get(&cur_id).copied().unwrap_or(app.eq_gains);
+                    let mut song_changed = false;
+                    divider(ui);
+                    setting_row(ui, "Song preset", Some(&format!("Applies only to \"{cur_title}\"")), |ui| {
+                        if let Some(g) = eq_preset_picker(app, ui, &song_gains, 180.0) {
+                            song_gains = g;
+                            song_changed = true;
+                        }
+                    });
+                    if filter_show(ui, tr!("settings-equalizer-search-words")) {
+                        divider(ui);
+                        if eq_bands(ui, "song-eq", &mut song_gains) {
+                            song_changed = true;
+                        }
+                    }
+                    if song_changed {
+                        app.save_song_eq_gains(&cur_id, song_gains);
                     }
                 });
-                if filter_show(ui, tr!("settings-equalizer-search-words")) {
-                    divider(ui);
-                    if eq_bands(ui, "song-eq", &mut song_gains) {
-                        song_changed = true;
-                    }
-                }
-                if song_changed {
-                    app.save_song_eq_gains(&cur_id, song_gains);
-                }
             }
+        }
+        // Live output level & peak meter + AutoEQ (.txt) importer
+        if filter_show(ui, &format!("{} output level clip autoeq import", tr!("settings-equalizer-search-words"))) {
+            divider(ui);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if app.playing() {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                let lvl = app.audio.status.level().clamp(0.0, 1.0);
+                let clipping = lvl >= 0.96;
+                ui.label(RichText::new("Output level").font(theme::regular(12.5)).color(theme::text_dim()));
+                let (mr, _) = ui.allocate_exact_size(vec2(140.0, 8.0), Sense::hover());
+                ui.painter().rect_filled(mr, 4.0, theme::glass(0.08));
+                let col = if clipping { theme::RED } else { app.accent_color() };
+                ui.painter().rect_filled(Rect::from_min_size(mr.min, vec2(mr.width() * lvl, mr.height())), 4.0, col);
+                if clipping {
+                    ui.label(RichText::new("CLIP").font(theme::bold(11.0)).color(theme::RED));
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if pill(ui, "Import AutoEQ (.txt)", None, false).clicked() {
+                        let slot = app.autoeq_pick_pending.clone();
+                        let backend = app.backend.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Import AutoEQ / EqualizerAPO profile")
+                                .add_filter("AutoEQ text", &["txt"])
+                                .pick_file()
+                            {
+                                let res = std::fs::read_to_string(&path)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|txt| {
+                                        let gains = crate::addons::parse_autoeq_txt(&txt)
+                                            .ok_or_else(|| "No valid Parametric or GraphicEQ filters found".to_owned())?;
+                                        let name = path
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("AutoEQ")
+                                            .to_owned();
+                                        Ok((name, gains))
+                                    });
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                backend.wake();
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.0);
         }
         ui.add_enabled_ui(app.eq_on, |ui| {
             divider(ui);
@@ -5219,6 +5629,25 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                 step_slider(ui, &mut v, (-max, max, 1.0), Some(0.0), |v| semitones(v.round() as i32), tr!("settings-transpose"));
                 app.transpose = v.round() as i32;
             });
+            divider(ui);
+            setting_row_wide(ui, tr!("settings-reverb"), Some(tr!("settings-reverb-desc")), SLIDER_W, |ui| {
+                let mut v = app.reverb as f32;
+                step_slider(ui, &mut v, (0.0, 100.0, 5.0), Some(0.0), |v| reverb_amount(v.round() as u8), tr!("settings-reverb"));
+                app.reverb = v.round() as u8;
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-reverb-room-size"), None, |ui| {
+                let btn = dropdown_button(ui, app.reverb_room.label(), 120.0, tr!("settings-reverb-room-size"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 120.0);
+                    for room in crate::audio::reverb::RoomSize::ALL {
+                        if option_row(ui, room.label(), room == app.reverb_room).clicked() {
+                            app.reverb_room = room;
+                            ui.close();
+                        }
+                    }
+                });
+            });
         });
     });
 }
@@ -5230,6 +5659,11 @@ pub(super) fn tempo_in_jam() -> &'static str {
 /// A speed as it's shown: 1×, 1.5×, 1.25×.
 pub(super) fn times(v: f32) -> String {
     format!("{}×", (v * 100.0).round() / 100.0)
+}
+
+/// A reverb amount as it's shown: Off, 40%.
+pub(super) fn reverb_amount(n: u8) -> String {
+    if n == 0 { tr!("ui-off").to_owned() } else { format!("{n}%") }
 }
 
 /// A transpose as it's shown: 0, +2, −3.
@@ -5761,7 +6195,7 @@ fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, ac
         painter.rect_filled(img, 10.0, theme::glass(0.06 * h));
     }
     if s > 0.0 {
-        painter.rect_stroke(img.expand(2.0), 12.0, egui::Stroke::new(2.5, theme::with_alpha(Color32::WHITE, s)), egui::StrokeKind::Outside);
+        painter.rect_stroke(img.expand(2.0), 12.0, egui::Stroke::new(2.5, theme::with_alpha(theme::text(), s)), egui::StrokeKind::Outside);
         let badge = pos2(img.right() - 18.0, img.top() + 18.0);
         painter.circle_filled(badge, 12.0 * s, Color32::WHITE);
         widgets::icon_at(ui, badge, icon::CHECK, 14.0 * s, Color32::from_gray(15));
@@ -5782,6 +6216,39 @@ mod settings_search_tests {
 
     fn words(q: &str) -> Vec<String> {
         q.to_lowercase().split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn either_spelling_finds_the_search_bar_and_no_theme() {
+        for q in ["centered", "centred", "centred search bar"] {
+            assert!(words_match(&words(q), "Appearance", "Centered search bar"), "{q}");
+            // Skip the fork-only `spotify` preset whose blurb intentionally mentions centered player controls.
+            assert!(
+                !crate::preset::all()
+                    .iter()
+                    .filter(|p| p.id != "spotify")
+                    .any(|p| words_match(&words(q), "Themes", &format!("{} {} {}", p.name, p.creators.join(" "), p.blurb))),
+                "{q}"
+            );
+        }
+        assert!(words_match(&words("color"), "Appearance", "Accent colour"));
+        // Half typed, as it's spelt there.
+        assert!(words_match(&words("colou"), "Themes", "Album-art colours"));
+    }
+
+    /// "mini" isn't found inside "Minimal" in a theme's description, unless it's the word
+    /// still being typed. A setting's name still has words inside others.
+    #[test]
+    fn a_short_word_is_a_whole_word_in_a_theme() {
+        let q = words("pill mini player");
+        assert!(words_match(&q, "Window", "Pill mini player"));
+        assert!(!crate::preset::all().iter().any(|p| theme_match(&q, "Themes", &format!("{} {} {}", p.name, p.creators.join(" "), p.blurb))));
+        assert!(theme_match(&words("pill mini"), "Themes", "Minimal dark skin with a pill player bar"));
+        assert!(theme_match(&words("tab bar"), "Themes", "Tabs in the top bar"));
+        assert!(!theme_match(&words("tab bar"), "Themes", "Table in the top bar"));
+        assert!(words_match(&words("auto play"), "Playback", "Autoplay"));
+        assert!(words_match(&words("fade length"), "Playback", "Crossfade length"));
+        assert!(words_match(&words("速度"), "再生", "再生速度"));
     }
 
     #[test]
@@ -5921,7 +6388,10 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
             "Queue duplicate remover",
             Some("Automatically remove duplicate upcoming tracks from the queue and radio autoplay."),
             |ui| {
-                if toggle(ui, &mut app.addon_dedupe_queue, "Queue duplicate remover").changed() && app.addon_dedupe_queue {
+                if toggle(ui, &mut app.addon_dedupe_queue, "Queue duplicate remover").changed()
+                    && app.addon_dedupe_queue
+                    && !app.jam.guest()
+                {
                     let removed = app.queue.remove_upcoming_duplicates();
                     app.dedupe_last_len = app.queue.entries.len();
                     if removed > 0 {
@@ -5934,16 +6404,20 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
         if app.addon_dedupe_queue {
             setting_row(ui, "Clean current queue", Some("Remove any duplicate upcoming songs right now."), |ui| {
                 if pill(ui, "Remove duplicates", None, false).clicked() {
-                    let removed = app.queue.remove_upcoming_duplicates();
-                    app.dedupe_last_len = app.queue.entries.len();
-                    if removed > 0 {
-                        app.prefetch_next();
-                    }
-                    app.toast(if removed == 0 {
-                        "No duplicates in queue".to_owned()
+                    if app.jam.guest() {
+                        app.toast(crate::tr!("jam-host-only-queue"));
                     } else {
-                        format!("Removed {removed} duplicate track(s)")
-                    });
+                        let removed = app.queue.remove_upcoming_duplicates();
+                        app.dedupe_last_len = app.queue.entries.len();
+                        if removed > 0 {
+                            app.prefetch_next();
+                        }
+                        app.toast(if removed == 0 {
+                            "No duplicates in queue".to_owned()
+                        } else {
+                            format!("Removed {removed} duplicate track(s)")
+                        });
+                    }
                 }
             });
         }
@@ -5979,7 +6453,7 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
             });
             let mut load_idx: Option<usize> = None;
             let mut del_idx: Option<usize> = None;
-            if filter_show(ui, "queue snapshots save load restore") {
+            if !app.queue_snapshots.is_empty() && filter_show(ui, "queue snapshots save load restore") {
                 for (i, snap) in app.queue_snapshots.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6002,7 +6476,7 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
             {
                 let start = snap.index.min(snap.tracks.len().saturating_sub(1));
                 app.queue_source = None;
-                app.radio_pending = false;
+                app.radio_pending = None;
                 app.play_list(snap.tracks, start);
                 app.toast("Queue snapshot restored");
             }
@@ -6070,6 +6544,260 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.addon_listening_stats, "Local listening stats");
             },
         );
+        divider(ui);
+        setting_row(
+            ui,
+            "Game Mode (auto low-resource)",
+            Some("Automatically pause animated shaders and visualizer while a fullscreen game is in focus."),
+            |ui| {
+                toggle(ui, &mut app.addon_game_mode, "Game Mode");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Smart artist shuffle",
+            Some("Space out songs by the same artist when shuffling so they don't play back-to-back."),
+            |ui| {
+                toggle(ui, &mut app.addon_smart_artist_shuffle, "Smart artist shuffle");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Freshness filter (24h)",
+            Some("Automatically skip songs you already played in the last 24 hours."),
+            |ui| {
+                toggle(ui, &mut app.addon_freshness_filter, "Freshness filter");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "8D Audio auto-pan",
+            Some("Gently sweep stereo balance left and right while playing (best with headphones + reverb)."),
+            |ui| {
+                toggle(ui, &mut app.addon_8d_pan, "8D Audio auto-pan");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Night Mode (soft loudness compression)",
+            Some("Lifts quiet vocals and gently tames sudden loud peaks for late-night listening."),
+            |ui| {
+                toggle(ui, &mut app.addon_night_mode, "Night Mode");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Micro-fade on play / skip",
+            Some("Smooth 180 ms volume fade-in when resuming or switching songs."),
+            |ui| {
+                toggle(ui, &mut app.addon_micro_fade, "Micro-fade");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Auto-duck on microphone / voice call",
+            Some("Automatically lower music to ~22% while another app uses your mic (Discord, Zoom, Teams)."),
+            |ui| {
+                toggle(ui, &mut app.addon_auto_duck, "Auto-duck on mic");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Floating click-through lyrics strip",
+            Some("Show a minimal transparent always-on-top synced lyrics bar (auto-hides when paused or in Game Mode)."),
+            |ui| {
+                toggle(ui, &mut app.addon_floating_lyrics, "Floating lyrics");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Blocked artists & title keywords",
+            Some("Auto-skip tracks by muted artists or matching unwanted keywords (e.g. karaoke, sped up)."),
+            |ui| {
+                let mut add_a = false;
+                let te_a = ui.add(egui::TextEdit::singleline(&mut app.blocked_artist_input).desired_width(110.0).hint_text("Artist…"));
+                if te_a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    add_a = true;
+                }
+                if pill(ui, "+ Artist", None, false).clicked() {
+                    add_a = true;
+                }
+                if add_a && !app.blocked_artist_input.trim().is_empty() {
+                    let s = app.blocked_artist_input.clone();
+                    app.blocked_filters.add_artist(&s, app.backend.data_dir());
+                    app.blocked_artist_input.clear();
+                }
+                let mut add_k = false;
+                let te_k = ui.add(egui::TextEdit::singleline(&mut app.blocked_keyword_input).desired_width(110.0).hint_text("Keyword…"));
+                if te_k.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    add_k = true;
+                }
+                if pill(ui, "+ Word", None, false).clicked() {
+                    add_k = true;
+                }
+                if add_k && !app.blocked_keyword_input.trim().is_empty() {
+                    let s = app.blocked_keyword_input.clone();
+                    app.blocked_filters.add_keyword(&s, app.backend.data_dir());
+                    app.blocked_keyword_input.clear();
+                }
+            },
+        );
+        if (!app.blocked_filters.artists.is_empty() || !app.blocked_filters.keywords.is_empty())
+            && filter_hit("blocked artists title keywords muted")
+        {
+            let mut del_a = None;
+            let mut del_k = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (i, a) in app.blocked_filters.artists.iter().enumerate() {
+                    if chip(ui, &format!("Artist: {a} ×"), false).clicked() {
+                        del_a = Some(i);
+                    }
+                }
+                for (i, k) in app.blocked_filters.keywords.iter().enumerate() {
+                    if chip(ui, &format!("Word: {k} ×"), false).clicked() {
+                        del_k = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = del_a {
+                app.blocked_filters.remove_artist(i, app.backend.data_dir());
+            }
+            if let Some(i) = del_k {
+                app.blocked_filters.remove_keyword(i, app.backend.data_dir());
+            }
+        }
+        divider(ui);
+        let cap_desc = if app.volume_cap_pct >= 100 {
+            "Off (full 100% volume allowed).".to_owned()
+        } else {
+            format!("Volume capped at {}% to protect your ears.", app.volume_cap_pct)
+        };
+        setting_row(ui, "Volume safe-guard cap", Some(&cap_desc), |ui| {
+            let mut cap = app.volume_cap_pct as f32;
+            if ui.add(egui::Slider::new(&mut cap, 50.0..=100.0).step_by(5.0).suffix("%")).changed() {
+                app.volume_cap_pct = cap.round() as u8;
+            }
+        });
+        divider(ui);
+        let pomo_desc = match app.pomodoro.phase {
+            crate::addons::PomodoroPhase::Off => format!("Focus timer ({}m work / {}m break). Auto-pauses on break.", app.pomodoro.work_mins, app.pomodoro.break_mins),
+            crate::addons::PomodoroPhase::Work => {
+                let s = app.pomodoro.remaining_secs();
+                format!("Working — {:02}:{:02} left", s / 60, s % 60)
+            }
+            crate::addons::PomodoroPhase::Break => {
+                let s = app.pomodoro.remaining_secs();
+                format!("On break — {:02}:{:02} left", s / 60, s % 60)
+            }
+        };
+        setting_row(ui, "Pomodoro focus timer", Some(&pomo_desc), |ui| {
+            if app.pomodoro.phase == crate::addons::PomodoroPhase::Off {
+                if pill(ui, "25/5", None, app.pomodoro.work_mins == 25).clicked() {
+                    app.pomodoro.work_mins = 25;
+                    app.pomodoro.break_mins = 5;
+                }
+                if pill(ui, "50/10", None, app.pomodoro.work_mins == 50).clicked() {
+                    app.pomodoro.work_mins = 50;
+                    app.pomodoro.break_mins = 10;
+                }
+                if pill(ui, "Start", None, true).clicked() {
+                    app.pomodoro.start_work();
+                    if !app.playing() && app.current().is_some() {
+                        app.toggle();
+                    }
+                }
+            } else if pill(ui, "Stop", None, false).clicked() {
+                app.pomodoro.stop();
+            }
+        });
+        divider(ui);
+        let alarm_desc = format!("Start playback daily at {:02}:{:02} (local time) with a 30s volume fade-in.", app.alarm.hour, app.alarm.minute);
+        setting_row(ui, "Scheduled auto-play alarm", Some(&alarm_desc), |ui| {
+            let mut hr = app.alarm.hour as i32;
+            let mut mn = app.alarm.minute as i32;
+            toggle(ui, &mut app.alarm.enabled, "Scheduled alarm");
+            ui.add(egui::DragValue::new(&mut mn).range(0..=59).suffix("m"));
+            ui.add(egui::DragValue::new(&mut hr).range(0..=23).suffix("h"));
+            app.alarm.hour = hr.clamp(0, 23) as u8;
+            app.alarm.minute = mn.clamp(0, 59) as u8;
+        });
+        divider(ui);
+        setting_row(
+            ui,
+            "Per-output-device EQ & volume memory",
+            Some("Remember separate EQ presets and volume levels for each audio output device."),
+            |ui| {
+                toggle(ui, &mut app.addon_device_profiles, "Per-device EQ & volume");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "OBS / Streamer Now-Playing file",
+            Some("Write the current song to obs/now_playing.txt for OBS & Streamlabs overlays."),
+            |ui| {
+                if app.addon_obs_export && pill(ui, "Open folder", Some(icon::FOLDER_OPEN), false).clicked() {
+                    let dir = crate::addons::obs_dir(app.backend.data_dir());
+                    let _ = std::fs::create_dir_all(&dir);
+                    crate::downloads::show_file(&dir);
+                }
+                toggle(ui, &mut app.addon_obs_export, "OBS Now-Playing export");
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            "Backup & restore settings (.zip)",
+            Some("Export or restore your Recap stats, per-song EQ, bookmarks, device profiles, and custom covers."),
+            |ui| {
+                if pill(ui, "Restore…", None, false).clicked() {
+                    let slot = app.backup_pick_pending.clone();
+                    let data_dir = app.backend.data_dir().to_path_buf();
+                    let backend = app.backend.clone();
+                    std::thread::spawn(move || {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Restore YouTube Music backup")
+                            .add_filter("Backup ZIP", &["zip"])
+                            .pick_file()
+                        {
+                            let res = crate::addons::import_backup_zip(&path, &data_dir)
+                                .map(|n| (true, format!("Restored {n} file(s) from backup")))
+                                .map_err(|e| e.to_string());
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            backend.wake();
+                        }
+                    });
+                }
+                if pill(ui, "Export…", None, false).clicked() {
+                    let slot = app.backup_pick_pending.clone();
+                    let data_dir = app.backend.data_dir().to_path_buf();
+                    let backend = app.backend.clone();
+                    std::thread::spawn(move || {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Export YouTube Music backup")
+                            .set_file_name("youtube-music-backup.zip")
+                            .add_filter("Backup ZIP", &["zip"])
+                            .save_file()
+                        {
+                            let res = crate::addons::export_backup_zip(&data_dir, &path)
+                                .map(|n| (false, format!("Exported {n} file(s) to backup ZIP")))
+                                .map_err(|e| e.to_string());
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            backend.wake();
+                        }
+                    });
+                }
+            },
+        );
     });
 }
 
@@ -6087,33 +6815,107 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
     };
     let accent = app.accent_color();
     settings_section(ui, "Local Recap", None, Some("Your listening history, tracked privately on this PC."), |ui| {
-        ui.add_space(6.0);
-        // 3 KPI summary cards
-        let gap = 10.0;
-        let avail = ui.available_width();
-        let card_w = ((avail - gap * 2.0) / 3.0).max(110.0);
-        let kpis = [
-            ("Listening time", fmt_dur(app.stats.total_secs)),
-            ("Total plays", thousands(app.stats.total_plays)),
-            ("Unique tracks", thousands(app.stats.tracks.len() as u64)),
-        ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (label, value) in kpis {
-                egui::Frame::new()
-                    .fill(theme::glass(0.055))
-                    .stroke(egui::Stroke::new(1.0, theme::glass(0.08)))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        ui.set_width((card_w - 28.0).max(80.0));
-                        ui.label(RichText::new(value).font(theme::bold(22.0)).color(theme::text()));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(label).font(theme::regular(12.0)).color(theme::text_dim()));
-                    });
+        if filter_show(ui, "recap summary today streak total plays timeframe daily goal listening activity hour") {
+            ui.add_space(6.0);
+            // KPI summary cards
+            let gap = 10.0;
+            let avail = ui.available_width();
+            let streak = app.stats.streak_days();
+            let (period_label, period_secs) = match app.recap_timeframe {
+                2 => ("Last 7 days", app.stats.secs_in_last_days(7)),
+                3 => ("Last 30 days", app.stats.secs_in_last_days(30)),
+                _ => ("All time", app.stats.total_secs),
+            };
+            let kpis = [
+                ("Today", fmt_dur(app.stats.today_secs())),
+                (period_label, fmt_dur(period_secs)),
+                ("Streak", format!("{streak} {}", if streak == 1 { "day" } else { "days" })),
+                ("Total plays", thousands(app.stats.total_plays)),
+            ];
+            let cols = if avail < 440.0 { 2 } else { 4 };
+            let kpi_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(96.0);
+            for row_chunk in kpis.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value) in row_chunk {
+                        let (kr, _) = ui.allocate_exact_size(vec2(kpi_w, 72.0), Sense::hover());
+                        ui.painter().rect(
+                            kr,
+                            12.0,
+                            theme::glass(0.055),
+                            egui::Stroke::new(1.0, theme::glass(0.08)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let vg = widgets::galley(ui, value, theme::bold(22.0), theme::text(), (kpi_w - 24.0).max(40.0));
+                        ui.painter().galley(pos2(kr.left() + 14.0, kr.top() + 12.0), vg, theme::text());
+                        let lg = widgets::galley(ui, label, theme::regular(12.0), theme::text_dim(), (kpi_w - 24.0).max(40.0));
+                        ui.painter().galley(pos2(kr.left() + 14.0, kr.top() + 44.0), lg, theme::text_dim());
+                    }
+                });
+                if cols == 2 {
+                    ui.add_space(gap);
+                }
             }
-        });
-        ui.add_space(12.0);
+            ui.add_space(10.0);
+            // Timeframe selector + Daily Listening Goal
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (idx, lbl) in [(0u8, "All time"), (1, "Today"), (2, "7 days"), (3, "30 days")] {
+                    if chip(ui, lbl, app.recap_timeframe == idx).clicked() {
+                        app.recap_timeframe = idx;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Daily goal:").font(theme::regular(12.0)).color(theme::text_dim()));
+                for (mins, lbl) in [(0u32, "Off"), (30, "30m"), (60, "60m"), (120, "2h")] {
+                    if chip(ui, lbl, app.recap_goal_mins == mins).clicked() {
+                        app.recap_goal_mins = mins;
+                    }
+                }
+            });
+            if app.recap_goal_mins > 0 {
+                ui.add_space(6.0);
+                let goal_s = u64::from(app.recap_goal_mins) * 60;
+                let done_s = app.stats.today_secs();
+                let pct = (done_s as f32 / goal_s as f32).clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Daily goal: {} / {} ({}%)", fmt_dur(done_s), fmt_dur(goal_s), (pct * 100.0).round() as u32))
+                            .font(theme::regular(12.0))
+                            .color(theme::text_dim()),
+                    );
+                });
+                let (gr, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 6.0), Sense::hover());
+                ui.painter().rect_filled(gr, 3.0, theme::glass(0.08));
+                ui.painter().rect_filled(Rect::from_min_size(gr.min, vec2(gr.width() * pct, gr.height())), 3.0, accent);
+            }
+            ui.add_space(12.0);
+            // 24-hour listening activity bar chart
+            if app.stats.hourly_secs.iter().any(|&s| s > 0) {
+                egui::Frame::new()
+                    .fill(theme::glass(0.04))
+                    .stroke(egui::Stroke::new(1.0, theme::glass(0.07)))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Listening activity by hour").font(theme::semibold(12.5)).color(theme::text_dim()));
+                        ui.add_space(6.0);
+                        let max_h = app.stats.hourly_secs.iter().copied().max().unwrap_or(1).max(1);
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 46.0), Sense::hover());
+                        let step = r.width() / 24.0;
+                        for (hr, &secs) in app.stats.hourly_secs.iter().enumerate() {
+                            let frac = (secs as f32 / max_h as f32).clamp(0.06, 1.0);
+                            let bh = if secs == 0 { 2.0 } else { (r.height() * frac).max(4.0) };
+                            let x0 = r.left() + hr as f32 * step + 1.5;
+                            let bw = (step - 3.0).max(2.0);
+                            let bar = Rect::from_min_max(pos2(x0, r.bottom() - bh), pos2(x0 + bw, r.bottom()));
+                            let col = if secs == 0 { theme::glass(0.10) } else { theme::with_alpha(accent, 0.45 + 0.55 * frac) };
+                            ui.painter().rect_filled(bar, 2.0, col);
+                        }
+                    });
+                ui.add_space(10.0);
+            }
+        }
         if filter_show(ui, "recap top songs artists stats") {
             // Segmented tab bar + Clear stats action on right
             ui.horizontal(|ui| {
@@ -6124,20 +6926,47 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
                     app.recap_artists_tab = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if app.stats.total_plays > 0
+                    if (app.stats.total_secs > 0 || app.stats.total_plays > 0)
                         && pill(ui, "Clear stats", Some(icon::TRASH_2), false).clicked()
                     {
                         app.stats.clear(app.backend.data_dir());
                         app.toast("Local listening stats cleared");
                     }
+                    if app.stats.total_secs > 0
+                        && pill(ui, "Export PNG", Some(icon::DOWNLOAD), false).clicked()
+                    {
+                        let stats_snap = app.stats.clone();
+                        let slot = app.backup_pick_pending.clone();
+                        let backend = app.backend.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Export Local Recap Card")
+                                .set_file_name("youtube-music-recap.png")
+                                .add_filter("PNG image", &["png"])
+                                .save_file()
+                            {
+                                let res = crate::addons::export_recap_png(&path, &stats_snap)
+                                    .map(|()| (false, "Exported Recap card PNG".to_owned()))
+                                    .map_err(|e| e.to_string());
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                backend.wake();
+                            }
+                        });
+                    }
                 });
             });
             ui.add_space(10.0);
 
+            let max_age = match app.recap_timeframe {
+                1 => Some(86_400),
+                2 => Some(7 * 86_400),
+                3 => Some(30 * 86_400),
+                _ => None,
+            };
             let empty = if app.recap_artists_tab {
-                app.stats.top_artists(1).is_empty()
+                app.stats.top_artists_since(max_age, 1).is_empty()
             } else {
-                app.stats.top_tracks(1).is_empty()
+                app.stats.top_tracks_since(max_age, 1).is_empty()
             };
             if empty {
                 egui::Frame::new()
@@ -6158,7 +6987,7 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
                         });
                     });
             } else if app.recap_artists_tab {
-                let artists = app.stats.top_artists(10);
+                let artists = app.stats.top_artists_since(max_age, 10);
                 let max_secs = artists.first().map_or(1, |a| a.2.max(1));
                 for (i, (artist, plays, secs)) in artists.into_iter().enumerate() {
                     let frac = (secs as f32 / max_secs as f32).clamp(0.04, 1.0);
@@ -6182,14 +7011,14 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
                                 ui.painter().text(br.center(), Align2::CENTER_CENTER, format!("{}", i + 1), theme::bold(13.0), rank_fg);
                                 ui.add_space(8.0);
                                 ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::Label::new(RichText::new(&artist).font(theme::semibold(13.5)).color(theme::text())).truncate());
-                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{} · {} {}", fmt_dur(secs), plays, if plays == 1 { "play" } else { "plays" }))
-                                                    .font(theme::regular(12.0))
-                                                    .color(theme::text_dim()),
-                                            );
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} · {} {}", fmt_dur(secs), plays, if plays == 1 { "play" } else { "plays" }))
+                                                .font(theme::regular(12.0))
+                                                .color(theme::text_dim()),
+                                        );
+                                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(&artist).font(theme::semibold(13.5)).color(theme::text())).truncate());
                                         });
                                     });
                                     ui.add_space(4.0);
@@ -6203,9 +7032,9 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
                     ui.add_space(5.0);
                 }
             } else {
-                let tracks = app.stats.top_tracks(10);
-                let max_secs = tracks.first().map_or(1, |t| t.3.max(1));
-                for (i, &(title, artist, plays, secs)) in tracks.iter().enumerate() {
+                let tracks = app.stats.top_tracks_since(max_age, 10);
+                let max_secs = tracks.first().map_or(1, |t| t.4.max(1));
+                for (i, &(_, title, artist, plays, secs)) in tracks.iter().enumerate() {
                     let frac = (secs as f32 / max_secs as f32).clamp(0.04, 1.0);
                     let rank_bg = if i == 0 {
                         theme::with_alpha(accent, 0.24)
@@ -6227,14 +7056,14 @@ fn settings_recap(app: &mut App, ui: &mut Ui) {
                                 ui.painter().text(br.center(), Align2::CENTER_CENTER, format!("{}", i + 1), theme::bold(13.0), rank_fg);
                                 ui.add_space(8.0);
                                 ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(13.5)).color(theme::text())).truncate());
-                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{} · {} {}", fmt_dur(secs), plays, if plays == 1 { "play" } else { "plays" }))
-                                                    .font(theme::regular(12.0))
-                                                    .color(theme::text_dim()),
-                                            );
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} · {} {}", fmt_dur(secs), plays, if plays == 1 { "play" } else { "plays" }))
+                                                .font(theme::regular(12.0))
+                                                .color(theme::text_dim()),
+                                        );
+                                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(title).font(theme::semibold(13.5)).color(theme::text())).truncate());
                                         });
                                     });
                                     if !artist.is_empty() {

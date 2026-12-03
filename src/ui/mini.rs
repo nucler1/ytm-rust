@@ -194,8 +194,11 @@ mod shape {
         }
         // SAFETY: the window's own message, passed on as it came.
         let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        let shape = *super::SHAPE.lock().unwrap();
-        let Some((ratio, min, max)) = shape.filter(|_| msg == WM_SIZING) else { return result };
+        if msg != WM_SIZING {
+            return result;
+        }
+        let shape = *super::SHAPE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((ratio, min, max)) = shape else { return result };
         let (mut outer, mut inner) = (RECT::default(), RECT::default());
         // SAFETY: the app's own window; the rectangles are ours.
         if unsafe { GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut inner).is_err() } {
@@ -542,6 +545,11 @@ pub struct Mini {
     pub video_shape: Option<f32>,
     /// Picture in picture's last size in the video's shape, to tell which side a resize changed.
     shaped: Option<Vec2>,
+    /// The card's ⋮ as last drawn, so a right-click anywhere on the card can open its menu.
+    menu_button: Option<egui::Id>,
+    /// While the card's menu lists playlists to add a song to: that song (the one playing
+    /// as it opened, not whichever plays by the click), and what's searched for.
+    picking: Option<(crate::model::Track, String)>,
     /// The window's size, and since when it's had it.
     sized: Option<(Vec2, f64)>,
     /// A size the video's shape was asked for from, so a desktop that says no isn't asked again.
@@ -557,8 +565,8 @@ impl Mini {
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
             cover_bg: get("mini_cover_bg").is_none_or(|v| v == "1"),
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
-            cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
-            cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
+            cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(3.0).clamp(0.0, 10.0),
+            cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(69.0).clamp(0.0, 100.0),
             cover_tex: None,
             pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
@@ -595,6 +603,8 @@ impl Mini {
             card_at: f64::NEG_INFINITY,
             video_shape: None,
             shaped: None,
+            menu_button: None,
+            picking: None,
             sized: None,
             asked_from: None,
         }
@@ -612,7 +622,7 @@ impl Mini {
         #[cfg(windows)]
         {
             let px = ctx.pixels_per_point();
-            *SHAPE.lock().unwrap() = ratio.map(|r| (r, VIDEO_MIN * px, VIDEO_MAX * px));
+            *SHAPE.lock().unwrap_or_else(|e| e.into_inner()) = ratio.map(|r| (r, VIDEO_MIN * px, VIDEO_MAX * px));
         }
         let Some(ratio) = ratio else {
             if !self.showing() {
@@ -1191,7 +1201,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     if vresp.hovered() {
         let scroll = super::autoscroll::wheel_y(ui);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, app.max_volume()));
         }
     }
     if vresp.clicked() {
@@ -1222,7 +1232,8 @@ fn play_glyph(app: &App, ui: &Ui, c: Pos2, k: f32, glyph: Color32, now: f64) {
 pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let r = ctx.content_rect();
-    if app.mini.card && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // Escape with the card's menu open closes just the menu.
+    if app.mini.card && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
         app.mini.set_card(&ctx, false);
     }
     let card_on = app.mini.card;
@@ -1362,6 +1373,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
     } else {
         inside.multiply_opacity(grow * 2.0 - 1.0);
         card_body(app, &mut inside, card, now);
+        card_right_click(app, &inside, card);
     }
 }
 
@@ -1585,6 +1597,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
         lyrics.provider.key().hash(&mut h);
+        lyrics.unison.hash(&mut h);
         "lucid".hash(&mut h);
         13.0_f32.to_bits().hash(&mut h);
         h.finish()
@@ -1773,7 +1786,9 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         app.mini.chrome_at = now;
     }
     let lingering = now - app.mini.chrome_at < 0.35;
-    let target = !autohide || hovered || lingering || app.toast.is_some();
+    // The menu stays with the ⋮ it opened from, pointer or not.
+    let menu_open = menu_open(app, &ctx);
+    let target = !autohide || hovered || lingering || app.toast.is_some() || menu_open;
     // One value drives both bars and the lyric area, so they leave and the line recentres
     // as a single motion. Not auto-hiding, it's held fully out.
     let chrome = theme::anim_bool(&ctx, "mini-chrome", target, if wants_autohide { 0.32 } else { 0.0 }).clamp(0.0, 1.0);
@@ -1812,7 +1827,11 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         if button(ui, mic, icon::MIC_VOCAL, 14.0, crate::tr!("settings-lyrics"), lyrics) && enabled {
             app.mini.lyrics = !lyrics;
         }
-        let head_w = rt - 134.0 - l;
+        match &track {
+            Some(t) => card_menu(app, ui, pos2(rt - 144.0, head), t, hovered || menu_open),
+            None => app.mini.menu_button = None,
+        }
+        let head_w = rt - 168.0 - l;
         // A toast ("Only the host can shuffle the jam", "Sign in to like songs") takes the header's place while
         // it lasts, kept through its fade-out.
         let toast_id = egui::Id::unique("card-toast");
@@ -1887,7 +1906,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
         let scroll = if zresp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
         if scroll != 0.0 {
-            let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
+            let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, app.max_volume());
             app.audio.set_volume(vol);
             app.mini.volume_at = now + theme::secs(1.2);
         }
@@ -2024,6 +2043,146 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
 }
 
+/// The card's menu, narrow enough to sit inside the card with room on both sides.
+const MENU_W: f32 = 232.0;
+
+fn menu_open(app: &App, ctx: &egui::Context) -> bool {
+    app.mini.menu_button.is_some_and(|id| egui::Popup::is_id_open(ctx, id.with("popup")))
+}
+
+/// The card's ⋮, beside the lyrics button: only while the card is pointed at (`shown`),
+/// like the lyrics' bars, or while it has the keyboard's focus. Its menu is what's heard,
+/// kept short for the small window: the first actions as icons, then the album and
+/// artist, which open in the full window. Add to playlist lists the playlists in it.
+fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown: bool) {
+    let ctx = ui.ctx().clone();
+    let focused = app.mini.menu_button.is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+    let k = theme::anim_bool(&ctx, "card-menu-shown", shown || focused, 0.15);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, Vec2::splat(30.0))));
+    child.multiply_opacity(k);
+    let resp = widgets::icon_button(&mut child, icon::ELLIPSIS_VERTICAL, 14.0, crate::tr!("ui-options"), false);
+    app.mini.menu_button = Some(resp.id);
+    if !menu_open(app, &ctx) {
+        app.mini.picking = None;
+    }
+    // What's heard, as the card's like button has it: a song version standing in for the video.
+    let t = app.playing_track().cloned().unwrap_or_else(|| t.clone());
+    let mut pick = None;
+    // Centered under the ⋮, the one place the whole menu fits inside the card.
+    widgets::menu_popup(&resp).align(egui::RectAlign::BOTTOM).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        widgets::menu_body(ui, MENU_W);
+        if let Some((song, query)) = app.mini.picking.take() {
+            app.mini.picking = pick_playlist(app, ui, &song, query).map(|q| (song, q));
+            return;
+        }
+        let asked = app.actions.len();
+        super::nowplaying::heard_action_icons(app, ui, &t);
+        // The full window's dialog doesn't show here: the menu lists the playlists instead.
+        // Signed out, the action stays to say why it can't.
+        if app.logged_in
+            && let Some(i) = app.actions[asked..].iter().position(|a| matches!(a, Action::AddToPlaylist(_)))
+        {
+            app.actions.remove(asked + i);
+            pick = Some(t.clone());
+        }
+        let album = t.album.as_ref().and_then(|a| a.id.clone());
+        let artist = t.first_artist_id().map(str::to_owned);
+        if album.is_some() || artist.is_some() {
+            widgets::menu_divider(ui);
+        }
+        if let Some(id) = album
+            && widgets::menu_action(ui, Some(icon::DISC_3), crate::tr!("player-go-to-album"))
+        {
+            app.actions.push(Action::Mini(false));
+            app.actions.push(Action::Open(crate::model::Target::Album(id)));
+        }
+        if let Some(id) = artist
+            && widgets::menu_action(ui, Some(icon::USER), crate::tr!("player-go-to-artist"))
+        {
+            app.actions.push(Action::Mini(false));
+            app.actions.push(Action::Open(crate::model::Target::Artist(id)));
+        }
+    });
+    // Its icons close the menu as they're clicked: open again, as the list.
+    if let Some(song) = pick {
+        app.mini.picking = Some((song, String::new()));
+        egui::Popup::open_id(&ctx, resp.id.with("popup"));
+    }
+}
+
+/// The card menu's playlists, searchable, in the room the card has below the ⋮: a click
+/// adds the song to one and closes the menu, and the back row goes back to the menu.
+/// The query, while it's still listing.
+fn pick_playlist(app: &mut App, ui: &mut Ui, t: &crate::model::Track, mut query: String) -> Option<String> {
+    if pick_row(ui, None, Some(icon::CHEVRON_LEFT), crate::tr!("ui-add-playlist")) {
+        return None;
+    }
+    ui.add_space(4.0);
+    let changed = super::dialogs::search_field(ui, &mut query, 30.0);
+    ui.add_space(4.0);
+    let cards = app.playlists_to_add_to(&query);
+    if cards.is_empty() {
+        ui.add_space(6.0);
+        if !query.trim().is_empty() {
+            ui.label(egui::RichText::new(crate::tr!("nav-no-results")).font(theme::regular(13.0)).color(theme::text_dim()));
+        }
+        ui.add_space(6.0);
+        return Some(query);
+    }
+    // Down to the card's foot, less the menu's margin and the card's rounded corners.
+    let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 22.0;
+    let mut list = egui::ScrollArea::vertical().max_height(room.max(64.0)).auto_shrink([false, true]);
+    if changed {
+        list = list.vertical_scroll_offset(0.0);
+    }
+    let mut added = false;
+    list.show(ui, |ui| {
+        for card in &cards {
+            let crate::model::Target::Playlist(id) = &card.target else { continue };
+            // Keyed by playlist, so a row the list shifts under a press isn't clicked in its place.
+            if ui.push_id(id, |ui| pick_row(ui, Some(&card.thumbs), None, &card.title)).inner {
+                app.add_to_playlist(id.clone(), std::slice::from_ref(t), crate::ytm::Duplicates::Ask);
+                added = true;
+            }
+        }
+    });
+    if added {
+        ui.close();
+        return None;
+    }
+    Some(query)
+}
+
+/// A row of the card's playlist list, the menu's rows' height with a small cover.
+fn pick_row(ui: &mut Ui, thumbs: Option<&[crate::model::Thumb]>, glyph: Option<char>, label: &str) -> bool {
+    let m = crate::preset::active().app.menu_look;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.row_px.max(30.0)), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, m.row_radius, theme::glass(m.hover));
+    }
+    let art = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), Vec2::splat(22.0));
+    match (thumbs, glyph) {
+        (Some(thumbs), _) => paint_cover(ui, art, thumbs, 4.0, 1.0),
+        (None, Some(glyph)) => icon_at(ui, art.center(), glyph, 16.0, if resp.hovered() { theme::text() } else { theme::text_dim() }),
+        _ => {}
+    }
+    let x = rect.left() + 40.0;
+    text_at(ui, pos2(x, rect.center().y - 9.0), label, theme::regular(14.0), theme::text(), rect.right() - x - 8.0);
+    resp.clicked()
+}
+
+/// A right-click anywhere on the card opens the ⋮'s menu, under the ⋮, where it fits.
+/// Not over the seek bar, whose own menu sets a loop.
+fn card_right_click(app: &App, ui: &Ui, card: Rect) {
+    let Some(id) = app.mini.menu_button.filter(|_| ui.is_enabled()) else { return };
+    let resp = ui.interact(card, ui.scope_id().with("card-right-click"), Sense::hover());
+    let popup = id.with("popup");
+    if resp.container_secondary_clicked() && (!egui::Popup::is_any_open(ui.ctx()) || egui::Popup::is_id_open(ui.ctx(), popup)) {
+        egui::Popup::open_id(ui.ctx(), popup);
+    }
+}
+
 /// Mute, keeping the volume to go back to, or go back to it.
 pub(super) fn toggle_mute(app: &mut App, ui: &Ui) {
     let vol = app.audio.volume();
@@ -2032,7 +2191,8 @@ pub(super) fn toggle_mute(app: &mut App, ui: &Ui) {
         ui.data_mut(|d| d.insert_temp(stash, vol));
         app.audio.set_volume(0.0);
     } else {
-        app.audio.set_volume(ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
+        let restored = ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6).min(app.max_volume());
+        app.audio.set_volume(restored);
     }
 }
 
@@ -2071,8 +2231,8 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
     } else {
         ui.painter().galley(r.min, g, theme::text_faint());
     }
-    let at = |p: Pos2| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * total;
-    if total > 0.0
+    let at = |p: Pos2| if bar.width() > 0.0 { ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * total } else { 0.0 };
+    if total > 0.0 && bar.width() > 0.0
         && let Some(p) = resp.interact_pointer_pos()
     {
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -2216,8 +2376,8 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
     ui.painter().rect_filled(Rect::from_min_size(line.min, vec2(line.width() * frac, thick)), 0.0, app.accent_color());
     super::ab_loop::paint_loop(app, ui, line, total, pos, 0.0, theme::text());
     super::ab_loop::loop_menu(app, ui, &resp, line, total, pos);
-    let at = |p: Pos2| ((p.x - r.left()) / r.width()).clamp(0.0, 1.0) * total;
-    if h > 0.0
+    let at = |p: Pos2| if r.width() > 0.0 { ((p.x - r.left()) / r.width()).clamp(0.0, 1.0) * total } else { 0.0 };
+    if h > 0.0 && r.width() > 0.0
         && let Some(p) = resp.hover_pos().or(resp.interact_pointer_pos())
     {
         // With the time left on, what would be left from there.
@@ -2229,7 +2389,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
         ui.painter().rect_filled(bg, 5.0, theme::shade(0.8).gamma_multiply(h));
         ui.painter().galley(bg.min + vec2(6.0, 2.5), g, Color32::WHITE.gamma_multiply(h));
     }
-    if total > 0.0
+    if total > 0.0 && r.width() > 0.0
         && let Some(p) = resp.interact_pointer_pos()
     {
         if resp.dragged_by(egui::PointerButton::Primary) {

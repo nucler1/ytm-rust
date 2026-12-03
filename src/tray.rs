@@ -27,6 +27,7 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
+    LikeToggle,
     Recognize,
     Quit,
 }
@@ -70,6 +71,7 @@ struct Now {
     /// "Title — Artist", or None when nothing's playing.
     song: Option<String>,
     playing: bool,
+    liked: bool,
 }
 
 /// The icon and the menu items that change.
@@ -78,6 +80,7 @@ struct Icon {
     play: MenuItem,
     next: MenuItem,
     prev: MenuItem,
+    like: MenuItem,
     toggle: MenuItem,
 }
 
@@ -97,6 +100,7 @@ impl Tray {
                 "play" => push(Cmd::PlayPause, &wake),
                 "next" => push(Cmd::Next, &wake),
                 "prev" => push(Cmd::Prev, &wake),
+                "like" => push(Cmd::LikeToggle, &wake),
                 "recognize" => push(Cmd::Recognize, &wake),
                 "toggle" => push(Cmd::Toggle, &wake),
                 "quit" => push(Cmd::Quit, &wake),
@@ -127,9 +131,9 @@ impl Tray {
     }
 
     /// The song (title and artists) in the menu and the tooltip, and "Pause" while it plays.
-    pub fn set_now(&mut self, song: Option<(&str, &str)>, playing: bool) {
+    pub fn set_now(&mut self, song: Option<(&str, &str)>, playing: bool, liked: bool) {
         let song = song.map(|(title, artist)| if artist.is_empty() { title.to_owned() } else { format!("{title} — {artist}") });
-        let now = Now { song, playing };
+        let now = Now { song, playing, liked };
         if now == self.now {
             return;
         }
@@ -148,8 +152,9 @@ impl Icon {
 
     fn set_now(&self, now: &Now) {
         self.play.set_text(if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
+        self.like.set_text(if now.liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") });
         // Nothing to play, skip or go back to.
-        for item in [&self.play, &self.next, &self.prev] {
+        for item in [&self.play, &self.next, &self.prev, &self.like] {
             item.set_enabled(now.song.is_some());
         }
         let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
@@ -204,11 +209,13 @@ fn build(png: image::RgbaImage) -> anyhow::Result<Icon> {
     let play = MenuItem::with_id("play", crate::tr!("ui-play"), false, None);
     let next = MenuItem::with_id("next", crate::tr!("ui-next"), false, None);
     let prev = MenuItem::with_id("prev", crate::tr!("ui-previous"), false, None);
+    let like = MenuItem::with_id("like", crate::tr!("ui-like"), false, None);
     let toggle = MenuItem::with_id("toggle", crate::tr!("window-tray-show"), true, None);
     let menu = Menu::with_items(&[
         &play,
         &next,
         &prev,
+        &like,
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None),
         &toggle,
@@ -230,7 +237,7 @@ fn build(png: image::RgbaImage) -> anyhow::Result<Icon> {
         builder = builder.with_temp_dir_path(dir);
     }
     let icon = builder.build()?;
-    Ok(Icon { icon, play, next, prev, toggle })
+    Ok(Icon { icon, play, next, prev, like, toggle })
 }
 
 /// Where a Flatpak keeps the icon's picture. The tray, outside the sandbox, reads it from
@@ -365,13 +372,13 @@ mod gtk_thread {
 }
 
 fn push(cmd: Cmd, wake: &impl Fn()) {
-    PENDING.lock().unwrap().push(cmd);
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
     wake();
 }
 
 /// Clicks since the last call.
 pub fn take() -> Vec<Cmd> {
-    std::mem::take(&mut *PENDING.lock().unwrap())
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]

@@ -243,6 +243,7 @@ fn list_id(page: &Page) -> Option<String> {
         Page::Library(LibTab::Downloads) => "downloads",
         Page::Library(LibTab::Playlists) => "playlists",
         Page::Library(LibTab::Albums) => "albums",
+        Page::Library(LibTab::Artists) => "artists",
         Page::Library(LibTab::Podcasts) => "podcasts",
         _ => return None,
     };
@@ -474,7 +475,7 @@ mod tests {
     }
 
     fn card(title: &str) -> Card {
-        Card { title: title.into(), subtitle: String::new(), thumbs: vec![], target: Target::Playlist(title.into()), round: false, links: vec![] }
+        Card { title: title.into(), subtitle: String::new(), thumbs: vec![], target: Target::Playlist(title.into()), round: false, links: vec![], album: None }
     }
 
     #[test]
@@ -490,5 +491,10 @@ mod tests {
         // A renamed playlist isn't left in its old place.
         cards[1].title = "Aardvark".into();
         assert_eq!(f.cards(&page, &cards), vec![0, 2, 1]);
+
+        let artists = Page::Library(LibTab::Artists);
+        f.set_sort(&artists, Sort::Title);
+        assert_eq!(f.sort(&artists), Sort::Title);
+        assert_eq!(f.cards(&artists, &cards), vec![1, 2, 0]);
     }
 }

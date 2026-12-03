@@ -34,6 +34,9 @@ fn is_http(uri: &str) -> bool {
     uri.starts_with("https://") || uri.starts_with("http://")
 }
 
+/// A downloaded song's cover, read from its file: this and the song's id.
+pub const FILE_COVER: &str = "song-cover://";
+
 pub struct HttpImages {
     backend: Backend,
     cache: Arc<Mutex<HashMap<String, Entry>>>,
@@ -45,8 +48,11 @@ pub struct HttpImages {
 impl HttpImages {
     pub fn new(backend: Backend) -> Self {
         let dir = backend.data_dir().join("thumbs");
-        let _ = std::fs::create_dir_all(&dir);
-        trim(&dir);
+        let dir_init = dir.clone();
+        std::thread::Builder::new().name("thumbs-trim".into()).spawn(move || {
+            let _ = std::fs::create_dir_all(&dir_init);
+            trim(&dir_init);
+        }).ok();
         Self { backend, cache: Default::default(), dir, turns: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)) }
     }
 }
@@ -55,7 +61,7 @@ impl HttpImages {
 /// become a texture (one that can't be decoded) would otherwise stay: past the budget,
 /// others go. One still wanted just comes again, mostly from the disk.
 fn store(cache: &Mutex<HashMap<String, Entry>>, uri: &str, entry: Entry) {
-    let mut cache = cache.lock().unwrap();
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let Some(slot) = cache.get_mut(uri) else { return };
     *slot = entry;
     let mut total: usize = cache.values().map(|e| if let Entry::Ready(b, _) = e { b.len() } else { 0 }).sum();
@@ -67,7 +73,7 @@ fn store(cache: &Mutex<HashMap<String, Entry>>, uri: &str, entry: Entry) {
         if total <= BYTES_BUDGET || k == uri {
             return true;
         }
-        total -= b.len();
+        total = total.saturating_sub(b.len());
         false
     });
 }
@@ -97,7 +103,7 @@ fn trim(dir: &std::path::Path) {
             break;
         }
         if std::fs::remove_file(path).is_ok() {
-            total -= len;
+            total = total.saturating_sub(len);
         }
     }
 }
@@ -108,10 +114,10 @@ impl BytesLoader for HttpImages {
     }
 
     fn load(&self, _ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if !is_http(uri) {
+        if !is_http(uri) && !uri.starts_with(FILE_COVER) {
             return Err(LoadError::NotSupported);
         }
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache.get(uri) {
             Some(Entry::Ready(bytes, mime)) => {
                 return Ok(BytesPoll::Ready {
@@ -132,11 +138,30 @@ impl BytesLoader for HttpImages {
         let turns = self.turns.clone();
         let file = disk_path(&self.dir, &uri);
         self.backend.spawn(async move {
-            if std::fs::metadata(&file).is_ok_and(|m| m.len() <= BYTES_BUDGET as u64)
-                && let Ok(bytes) = std::fs::read(&file)
+            // From the song's file, which is kept anyway: not copied to the disk cache.
+            if let Some(id) = uri.strip_prefix(FILE_COVER).map(str::to_owned) {
+                let entry = match tokio::task::spawn_blocking(move || crate::downloads::cover(&id)).await {
+                    Ok(Some(bytes)) => Entry::Ready(Arc::from(bytes), None),
+                    _ => Entry::Failed("no cover in the file".into(), Instant::now()),
+                };
+                store(&cache, &uri, entry);
+                backend.wake();
+                return;
+            }
+            let file_read = file.clone();
+            if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
+                if std::fs::metadata(&file_read).is_ok_and(|m| m.len() <= BYTES_BUDGET as u64)
+                    && let Ok(bytes) = std::fs::read(&file_read)
+                {
+                    // Touch it, so trimming drops pictures that aren't used any more.
+                    let _ = std::fs::File::options().write(true).open(&file_read).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                    Some(bytes)
+                } else {
+                    None
+                }
+            })
+            .await
             {
-                // Touch it, so trimming drops pictures that aren't used any more.
-                let _ = std::fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 store(&cache, &uri, Entry::Ready(Arc::from(bytes), None));
                 backend.wake();
                 return;
@@ -165,7 +190,8 @@ impl BytesLoader for HttpImages {
             let entry = match res {
                 Ok((bytes, mime)) => {
                     if bytes.len() <= DISK_MAX_FILE {
-                        let _ = write_atomic(&file, &bytes);
+                        let bytes_copy = bytes.clone();
+                        let _ = tokio::task::spawn_blocking(move || write_atomic(&file, &bytes_copy)).await;
                     }
                     Entry::Ready(Arc::from(bytes), mime)
                 }
@@ -178,17 +204,17 @@ impl BytesLoader for HttpImages {
     }
 
     fn forget(&self, uri: &str) {
-        self.cache.lock().unwrap().remove(uri);
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
     }
 
     fn forget_all(&self) {
-        self.cache.lock().unwrap().clear();
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn byte_size(&self) -> usize {
         self.cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|e| match e {
                 Entry::Ready(b, _) => b.len(),
@@ -198,7 +224,7 @@ impl BytesLoader for HttpImages {
     }
 
     fn has_pending(&self) -> bool {
-        self.cache.lock().unwrap().values().any(|e| matches!(e, Entry::Pending))
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).values().any(|e| matches!(e, Entry::Pending))
     }
 }
 
@@ -243,11 +269,11 @@ impl TextureLoader for Textures {
     fn load(&self, ctx: &egui::Context, uri: &str, options: TextureOptions, size_hint: SizeHint) -> TextureLoadResult {
         // Also the bundled theme covers and icon previews: egui's own loader would keep
         // each one decoded, as well as its texture, until the app closes.
-        if !is_http(uri) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
+        if !is_http(uri) && !uri.starts_with(FILE_COVER) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
             return Err(LoadError::NotSupported);
         }
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let pass = state.pass;
             if let Some(t) = state.cache.get_mut(uri).filter(|t| t.options == options) {
                 t.last_used = pass;
@@ -255,7 +281,20 @@ impl TextureLoader for Textures {
                 return Ok(TexturePoll::Ready { texture: SizedTexture::new(t.handle.id(), t.size) });
             }
         }
-        match ctx.try_load_image(uri, size_hint)? {
+        let polled = match ctx.try_load_image(uri, size_hint) {
+            Ok(p) => p,
+            Err(e) => {
+                let loaders = ctx.loaders();
+                for l in loaders.bytes.lock().iter() {
+                    l.forget(uri);
+                }
+                for l in loaders.image.lock().iter() {
+                    l.forget(uri);
+                }
+                return Err(e);
+            }
+        };
+        match polled {
             ImagePoll::Pending { size } => Ok(TexturePoll::Pending { size }),
             ImagePoll::Ready { image } => {
                 let size = image.source_size;
@@ -268,7 +307,7 @@ impl TextureLoader for Textures {
                 for l in loaders.image.lock().iter() {
                     l.forget(uri);
                 }
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let last_used = state.pass;
                 state.cache.insert(uri.to_owned(), Texture { handle, options, size, last_used, drawn: Instant::now() });
                 Ok(TexturePoll::Ready { texture })
@@ -277,15 +316,15 @@ impl TextureLoader for Textures {
     }
 
     fn forget(&self, uri: &str) {
-        self.state.lock().unwrap().cache.remove(uri);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).cache.remove(uri);
     }
 
     fn forget_all(&self) {
-        self.state.lock().unwrap().cache.clear();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
     }
 
     fn end_pass(&self, pass_index: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.pass = pass_index;
         state.cache.retain(|_, t| t.handle.byte_size() < BIG || t.drawn.elapsed() < BIG_UNUSED);
         let mut total = state.cache.values().map(|t| t.handle.byte_size()).sum::<usize>();
@@ -300,13 +339,13 @@ impl TextureLoader for Textures {
                 break;
             }
             if let Some(t) = state.cache.remove(&uri) {
-                total -= t.handle.byte_size();
+                total = total.saturating_sub(t.handle.byte_size());
             }
         }
     }
 
     fn byte_size(&self) -> usize {
-        self.state.lock().unwrap().cache.values().map(|t| t.handle.byte_size()).sum()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).cache.values().map(|t| t.handle.byte_size()).sum()
     }
 }
 
@@ -374,6 +413,31 @@ pub fn init_playlist_covers(data_dir: &std::path::Path) {
     let _ = PLAYLIST_COVERS.set(Mutex::new(PlaylistCoverState { dir, versions }));
 }
 
+/// Re-scan `<data_dir>/playlist_covers/` after a backup restore and bump versions so egui reloads.
+pub fn reload_playlist_covers() {
+    let Some(lock) = cover_state() else {
+        return;
+    };
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = std::collections::HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&st.dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("png")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                let key = sanitize_playlist_id(stem);
+                if !key.is_empty() {
+                    found.insert(key.clone());
+                    let next = st.versions.get(&key).copied().unwrap_or(0) + 1;
+                    st.versions.insert(key, next);
+                }
+            }
+        }
+    }
+    st.versions.retain(|k, _| found.contains(k));
+}
+
 /// Return the `bytes://playlist-cover/...` URI if playlist `id` has a custom local cover.
 pub fn playlist_cover_uri(id: &str) -> Option<String> {
     let key = sanitize_playlist_id(id);
@@ -396,7 +460,10 @@ fn save_playlist_cover_img(id: &str, img: image::DynamicImage) -> anyhow::Result
         anyhow::bail!("Invalid playlist ID");
     }
     let (w, h) = (img.width(), img.height());
-    let side = w.min(h).max(1);
+    if w == 0 || h == 0 {
+        anyhow::bail!("Image has zero dimensions");
+    }
+    let side = w.min(h);
     let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
     let resized = if side > PLAYLIST_COVER_MAX_PX {
         cropped.resize_exact(PLAYLIST_COVER_MAX_PX, PLAYLIST_COVER_MAX_PX, image::imageops::FilterType::Lanczos3)
@@ -431,7 +498,6 @@ pub fn set_playlist_cover(id: &str, src_path: &std::path::Path) -> anyhow::Resul
 
 /// Decode image `bytes` (PNG/JPEG/WebP), center-crop and resize to at most 512x512 PNG, and save
 /// as the custom cover for playlist `id` (used when importing playlists from Spotify).
-#[allow(dead_code)]
 pub fn set_playlist_cover_bytes(id: &str, bytes: &[u8]) -> anyhow::Result<(Option<String>, String)> {
     let img = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.decode()?;
     save_playlist_cover_img(id, img)

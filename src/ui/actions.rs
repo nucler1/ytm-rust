@@ -10,7 +10,7 @@ use crate::model::{Target, Track};
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, Unlike, jam, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, SongCredits, Unlike, jam, palette, transfer};
 
 impl App {
     pub(super) fn heard_like_action(&self, like: bool) -> Option<Action> {
@@ -108,6 +108,8 @@ impl App {
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),
             Action::PlayCollection(target, shuffle) => {
+                // Its answer plays it, and doesn't also queue it for a request of before that failed.
+                self.queue_pending.retain(|(p, _)| *p != target);
                 self.toast(crate::tr!("status-starting-playback"));
                 self.drop_pending_play();
                 self.play_pending = Some((target.clone(), shuffle));
@@ -116,27 +118,31 @@ impl App {
                     target => self.backend.request(Req::PlayCollection { target }),
                 }
             }
+            // All of it here already: at once. Otherwise its songs are fetched in full first.
+            Action::QueueCollection(Target::Album(id) | Target::Playlist(id), next) if self.opened(&id).is_some_and(|o| o.complete) => {
+                let tracks = self.opened(&id).map(|o| o.c.tracks.clone()).unwrap_or_default();
+                self.queue_tracks(tracks, next);
+            }
+            Action::QueueCollection(target, next) => {
+                // One answer each: an ask whose answer never came (it failed) gives way.
+                self.queue_pending.retain(|(p, _)| *p != target);
+                self.queue_pending.push((target.clone(), next));
+                self.backend.request(Req::PlayCollection { target });
+            }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
-            // Radio from the song playing: it goes on playing, and the radio replaces what
-            // was to come, as YouTube Music's Start radio does. Clicking its card (which
-            // starts a song's radio) does the same rather than starting it over.
-            Action::Open(Target::Song(t)) | Action::Radio(t) if self.playing_song().is(&t.id) => {
-                let Some(cur) = self.queue.keep_current() else { return };
-                super::jam::queue_replaced(self);
-                self.queue_source = None;
-                if !self.radio_pending {
-                    self.radio_pending = true;
-                    self.backend.request(Req::Radio { song_of: self.song_of(&cur), seed: cur.id, smart: false });
+            // Hosting a jam, a song clicked plays now and what people queued stays after it.
+            // Its Radio button and Start radio still put a radio in the queue's place.
+            Action::Open(Target::Song(t)) if self.jam.is_host() => {
+                if self.playing_song().is(&t.id) {
+                    return;
                 }
+                let entry = super::jam::host_entry(self, t, false);
+                self.queue.play_now(entry);
+                super::jam::reorder(self);
+                self.play_current();
             }
-            Action::Open(Target::Song(t)) | Action::Radio(t) => {
-                self.queue_source = None;
-                self.play_for_radio(t.clone());
-                if !self.radio_pending {
-                    self.radio_pending = true;
-                    self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, smart: false });
-                }
-            }
+            Action::Open(Target::Song(t)) | Action::Radio(t) => self.start_radio(t, None),
+            Action::Mix(first, mix) => self.start_radio(first, Some(mix)),
             Action::Open(Target::Album(id)) => self.go(Page::Album(id)),
             // Library › Songs is a tab, not a playlist page.
             Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),
@@ -171,6 +177,13 @@ impl App {
                     return;
                 }
                 self.drop_pending_play();
+                self.queue.queued = self.queue.index.map_or(0, |cur| {
+                    if i > cur && i <= cur.saturating_add(self.queue.queued) {
+                        self.queue.queued.saturating_sub(i - cur)
+                    } else {
+                        0
+                    }
+                });
                 self.queue.index = Some(i);
                 self.queue.drop_explicit();
                 self.picked = true;
@@ -331,13 +344,24 @@ impl App {
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false, kept: None });
             }
             Action::CancelDownload(key) => {
-                self.pause_kept_download(&key);
+                // Kept downloaded, it would start again at the next launch.
+                if self.wants_downloaded(&key) {
+                    self.keep_downloaded(&key, false);
+                }
                 self.backend.cancel_downloads(&key);
             }
             Action::KeepDownloaded(id, on) => self.keep_downloaded(&id, on),
             Action::AddToPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
-                else { self.toast(crate::tr!("status-sign-in-edit")); }
+                if !self.logged_in { return self.toast(crate::tr!("status-sign-in-edit")); }
+                // One song: YouTube Music says which playlists have it, to tick them.
+                let ticks = match &tracks[..] {
+                    [t] => {
+                        self.backend.request(Req::PlaylistsWith(t.id.clone()));
+                        super::dialogs::Ticks::new(super::dialogs::Membership::Asking)
+                    }
+                    _ => super::dialogs::Ticks::new(super::dialogs::Membership::AddOnly),
+                };
+                self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new(), ticks });
             }
             Action::RemoveFromPlaylist(mut rows) => {
                 let Some(c) = self.current_collection().filter(|c| c.owned && !c.is_album) else { return };
@@ -404,6 +428,20 @@ impl App {
                     self.backend.request(Req::Collaboration(id.clone()));
                     self.dialog = Some(Dialog::Collaborate { id, info: None, busy: true, confirm_off: false });
                 }
+            }
+            Action::SongInfo(mut t) => {
+                // Some home feed songs have no length until they play: then the stream's.
+                if t.duration.is_none() && self.playing_id() == Some(t.id.as_str()) {
+                    t.duration = self.audio.status.stream_duration(self.generation).map(|d| d.as_secs() as u32);
+                }
+                // Uploads have none to ask for.
+                let credits = if crate::ytm::upload_entity(&t.id).is_none() {
+                    self.backend.request(Req::Credits(t.clone()));
+                    SongCredits::Loading
+                } else {
+                    SongCredits::None
+                };
+                self.dialog = Some(Dialog::SongInfo { track: t, credits });
             }
             Action::DeleteUpload(t) => {
                 if let Some(entity) = crate::ytm::upload_entity(&t.id) {
@@ -505,7 +543,7 @@ impl App {
             (Link::Page(target), _) => return self.apply(Action::Open(target.clone())),
             (Link::Jam(code), _) => return jam::open_link(self, code.clone()),
             (Link::Song { .. }, Some(t)) if queue => return self.apply(Action::Enqueue(t)),
-            (Link::Song { list: None, .. }, Some(t)) => return self.play_linked(t),
+            (Link::Song { list: None, .. }, Some(t)) => return self.play_from_link(&link, |app| app.play_linked(t)),
             (Link::Song { .. }, _) if queue => return self.backend.request(Req::Link { link, to: LinkUse::Queue }),
             (Link::Song { list, .. }, _) => {
                 // A whole playlist takes a moment.
@@ -518,6 +556,63 @@ impl App {
         }
         self.link_pending = Some(link.clone());
         self.backend.request(Req::Link { link, to: LinkUse::Open });
+    }
+
+    /// Play what `link` led to with `play`, its song starting where the link says (#597).
+    pub(super) fn play_from_link(&mut self, link: &Link, play: impl FnOnce(&mut Self)) {
+        // Someone else's jam plays at the host's position.
+        if let Link::Song { id, start: Some(s), .. } = link
+            && !self.jam.guest()
+        {
+            self.link_start = Some((id.clone(), Duration::from_secs((*s).into())));
+            // Last session's song, not loaded yet: it starts there, not where it was left
+            // (a seek once it starts would come before there's anything to seek).
+            if self.resume_at.is_some() {
+                self.seek_to_link_start();
+            }
+        }
+        play(self);
+        // Not started over, as it was on already: it goes there instead.
+        self.seek_to_link_start();
+        self.link_start = None;
+    }
+
+    fn seek_to_link_start(&mut self) {
+        if let Some((id, _)) = &self.link_start
+            && self.playing_song().is(id)
+        {
+            let (id, length) = (id.clone(), self.playing_track().and_then(|t| t.duration));
+            if let Some(at) = self.link_start(&id, length) {
+                self.seek_to(at);
+            }
+        }
+    }
+
+    /// Where song `id` starts, if a link playing it says and that's within its `length`:
+    /// past its end, or with no length known, it plays from the start.
+    pub(super) fn link_start(&mut self, id: &str, length: Option<u32>) -> Option<Duration> {
+        let (_, at) = self.link_start.take_if(|(linked, _)| linked == id)?;
+        length.is_some_and(|d| at < Duration::from_secs(d.into())).then_some(at)
+    }
+
+    /// An album's or playlist's songs after the current one (`next`), in their order, or at
+    /// the end of the queue. Nothing playing, they start.
+    pub(super) fn queue_tracks(&mut self, tracks: Vec<Track>, next: bool) {
+        let hidden = self.hide_explicit;
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        if tracks.is_empty() {
+            return;
+        }
+        // In a jam, the first is the host's Play next, as a song's is: By listener keeps it next.
+        let entries: Vec<_> = tracks.into_iter().enumerate().map(|(i, t)| jam::host_entry(self, t, next && i == 0)).collect();
+        let start = self.queue.add_many(entries, next);
+        jam::reorder(self);
+        self.toast(if next { crate::tr!("status-playing-next") } else { crate::tr!("status-added-queue") });
+        if start {
+            self.play_current();
+        } else if next {
+            self.prefetch_next();
+        }
     }
 
     /// The song of a link: as from its card, but one that's on and paused goes on too.
@@ -559,7 +654,9 @@ impl App {
                 ctrl(egui::Key::ArrowRight),
                 ctrl(egui::Key::ArrowLeft),
                 k(egui::Key::L),
+                k(egui::Key::Q),
                 k(egui::Key::F) || k(egui::Key::F11),
+                k(egui::Key::P),
                 i.key_pressed(egui::Key::Escape),
                 ctrl(egui::Key::ArrowUp),
                 ctrl(egui::Key::ArrowDown),
@@ -568,7 +665,11 @@ impl App {
                 // Once per press too: holding it doesn't fire a request every repeat.
                 i.events.iter().any(|e| {
                     matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                        if !editing && (*key == egui::Key::F5 || (*key == egui::Key::R && modifiers.ctrl)))
+                        if !editing && (*key == egui::Key::F5 || (*key == egui::Key::R && modifiers.ctrl && !modifiers.shift)))
+                }),
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: egui::Key::R, pressed: true, repeat: false, modifiers, .. }
+                        if !editing && modifiers.ctrl && modifiers.shift)
                 }),
                 // Quits for real, with Close to tray on too: GNOME has no tray to quit from (#143).
                 i.modifiers.command && i.key_pressed(egui::Key::Q),
@@ -578,7 +679,17 @@ impl App {
                 !editing && combo_pressed(i, &self.shortcut_quick_like),
             )
         });
-        let (space, back, fwd, next, prev, lyr, full, esc, vol_up, vol_down, mini, refresh, quit, undo, dislike_skip, quick_like) = i;
+        let (space, back, fwd, next, prev, lyr, queue, full, poster, esc, vol_up, vol_down, mini, refresh, surprise, quit, undo, dislike_skip, quick_like) = i;
+        if surprise {
+            self.surprise_me();
+        }
+        if poster && self.np_open {
+            self.poster_mode = !self.poster_mode;
+        }
+        if esc && self.poster_mode {
+            self.poster_mode = false;
+            return;
+        }
         if dislike_skip
             && let Some(heard) = self.playing_track().cloned()
         {
@@ -635,8 +746,8 @@ impl App {
         }
         // The mini player has no pages or now playing to go to, nor does a window on
         // its way back until it's there.
-        let (back, fwd, lyr, full, esc, refresh) =
-            if self.mini.busy() { (false, false, false, false, false, false) } else { (back, fwd, lyr, full, esc, refresh) };
+        let (back, fwd, lyr, queue, full, esc, refresh) =
+            if self.mini.busy() { (false, false, false, false, false, false, false) } else { (back, fwd, lyr, queue, full, esc, refresh) };
         if refresh {
             self.refresh();
         }
@@ -657,6 +768,9 @@ impl App {
         }
         if lyr {
             self.toggle_lyrics();
+        }
+        if queue {
+            self.toggle_queue();
         }
         if full && self.np_open {
             self.toggle_fullscreen(ctx);
@@ -683,11 +797,17 @@ impl App {
         }
     }
 
-    /// Now playing with its lyrics, or back out of it (L).
+    /// Now playing on its lyrics, or, on them already, on its art (L and the lyrics button).
+    /// It stays open, as for Q, so full screen stays too.
     pub(super) fn toggle_lyrics(&mut self) {
-        if self.current().is_some() {
-            self.np_open = !self.np_open;
-            self.np_tab = NpTab::Lyrics;
+        if self.current().is_none() {
+            return;
+        }
+        // Not on for a song without lyrics: now playing shows its artwork instead.
+        if self.np_open && self.np_tab == NpTab::Lyrics && !self.no_lyrics() {
+            self.np_tab = NpTab::Art;
+        } else {
+            (self.np_open, self.np_tab) = (true, NpTab::Lyrics);
         }
     }
 
@@ -717,7 +837,7 @@ impl App {
     }
 
     pub(super) fn nudge_volume(&self, up: bool) {
-        let v = (self.audio.volume() + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+        let v = (self.audio.volume() + if up { 0.05 } else { -0.05 }).clamp(0.0, self.max_volume());
         self.audio.set_volume(v);
     }
 

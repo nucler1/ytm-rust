@@ -357,6 +357,7 @@ fn uninstall(quiet: bool) {
     delete_reg_tree(windows::Win32::System::Registry::HKEY_CURRENT_USER, &app_paths_key);
 
     delete_reg_tree(windows::Win32::System::Registry::HKEY_CURRENT_USER, r"Software\Classes\youtube-music");
+    delete_reg_tree(windows::Win32::System::Registry::HKEY_CURRENT_USER, r"Software\Classes\ytm-rs");
 
     // 4. Notify user before spawning the delayed directory removal so the modal dialog
     // doesn't hold the running executable locked while the cleanup script runs.

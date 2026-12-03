@@ -29,8 +29,18 @@ async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
         return Ok(resp);
     }
     let body = resp.text().await.unwrap_or_default();
+    Err(status_error(status, &body))
+}
+
+fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let said: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-    anyhow::bail!("HTTP {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") })
+    anyhow::anyhow!("HTTP {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") })
+}
+
+/// Whether an upload failed because the account already has that file: YouTube's upload
+/// server answers 409 Conflict to the same file a second time (#455).
+pub fn already_uploaded(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with(&format!("HTTP {}", reqwest::StatusCode::CONFLICT))
 }
 
 /// The signed-in Google session: the youtube.com cookies the sign-in window captured,
@@ -267,14 +277,14 @@ impl Session {
 
     /// The `Set-Cookie` lines collected since the last call.
     pub fn take_replaced(&self) -> Vec<String> {
-        std::mem::take(&mut *self.replaced.lock().unwrap())
+        std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Note a response's `Set-Cookie` lines for the API to take in.
     pub fn note_replaced(&self, headers: &reqwest::header::HeaderMap) {
         let lines: Vec<String> = headers.get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect();
         if !lines.is_empty() {
-            self.replaced.lock().unwrap().extend(lines);
+            self.replaced.lock().unwrap_or_else(|e| e.into_inner()).extend(lines);
         }
     }
 
@@ -309,7 +319,13 @@ impl Session {
     pub async fn upload(&self, http: &reqwest::Client, path: &Path) -> anyhow::Result<()> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let p = path.to_owned();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(p)).await??;
+        let name2 = name.clone();
+        let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let len = std::fs::metadata(&p)?.len();
+            anyhow::ensure!(len <= 300 * 1024 * 1024, "{name2} is larger than 300 MB");
+            Ok(std::fs::read(p)?)
+        })
+        .await??;
         anyhow::ensure!(bytes.len() <= 300 * 1024 * 1024, "{name} is larger than 300 MB");
         let start = format!("https://upload.youtube.com/upload/usermusic/http?authuser={}", self.session_index);
         self.resumable(http, &start, "https://music.youtube.com/", format!("filename={name}"), bytes, 600).await?;
@@ -476,7 +492,7 @@ fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
     let duration_ms = f["approxDurationMs"]
         .as_str()
         .and_then(|d| d.parse().ok())
-        .or_else(|| resp["videoDetails"]["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).map(|s| s * 1000))
+        .or_else(|| resp["videoDetails"]["lengthSeconds"].as_str().and_then(|s| s.parse::<u64>().ok()).map(|s| s.saturating_mul(1000)))
         .unwrap_or(0);
     Ok(Some(Feed { url: url.to_owned(), duration_ms }))
 }
@@ -502,6 +518,12 @@ fn is_opus(format: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_conflict_reads_as_already_uploaded() {
+        assert!(already_uploaded(&status_error(reqwest::StatusCode::CONFLICT, "")));
+        assert!(!already_uploaded(&status_error(reqwest::StatusCode::BAD_REQUEST, "")));
+    }
+
     use super::*;
 
     #[test]

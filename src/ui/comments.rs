@@ -65,6 +65,8 @@ enum Load {
 
 #[derive(Default)]
 struct State {
+    /// Incremented on every song switch so late replies from an earlier song are ignored.
+    session: u64,
     /// The song these are for: another one starts over.
     video: Option<String>,
     load: Load,
@@ -74,8 +76,8 @@ struct State {
     /// The tokens for Top and Newest, and which is showing.
     sort: [Option<String>; 2],
     newest: bool,
-    /// The sort being fetched: its page replaces the list.
-    sorting: Option<String>,
+    /// The sort being fetched (token and target `newest`): its page replaces the list.
+    sorting: Option<(String, bool)>,
     root: Vec<Node>,
     /// A top-level comment's replies, by its id, once opened.
     threads: HashMap<String, Vec<Node>>,
@@ -241,8 +243,11 @@ fn open_thread(st: &mut State, app: &App, id: &str, token: String) {
 /// What came back for a `Req::Comments`, `Req::CommentsPage` or `Req::CommentAction`, by
 /// its tag (`None`: it failed).
 pub fn on_page(tag: &str, page: Option<Value>) {
-    let mut guard = STATE.lock().unwrap();
-    let st = &mut *guard;
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    on_page_state(&mut guard, tag, page);
+}
+
+fn on_page_state(st: &mut State, tag: &str, page: Option<Value>) {
     st.pending.remove(tag);
     if let Some(video) = tag.strip_prefix("video:") {
         if st.video.as_deref() == Some(video) {
@@ -254,55 +259,64 @@ pub fn on_page(tag: &str, page: Option<Value>) {
         }
         return;
     }
-    if st.sorting.as_deref() == Some(tag) {
-        st.sorting = None;
+    if st.sorting.as_ref().is_some_and(|(t, _)| t == tag) {
+        let Some((_, newest)) = st.sorting.take() else { return };
         match page {
-            Some(v) => fill(st, &v),
+            Some(v) => {
+                st.newest = newest;
+                fill(st, &v);
+            }
             None => st.note = Some(crate::tr!("comment-sort-failed").into()),
         }
         return;
     }
-    if let Some(rest) = tag.strip_prefix("like:") {
-        let (id, _) = rest.rsplit_once(':').unwrap_or((rest, ""));
-        if page.is_none() {
-            st.liked.remove(id);
-            st.note = Some(crate::tr!("comment-like-failed").into());
-        }
-        return;
-    }
-    if tag == "posted" || tag.starts_with("replied:") {
-        st.sending = false;
-        let thread = tag.strip_prefix("replied:");
-        let Some(v) = page else {
-            st.note = Some(if thread.is_some() { crate::tr!("comment-reply-failed") } else { crate::tr!("comment-post-failed") }.into());
+    if let Some(rest) = tag.strip_prefix("act:") {
+        let Some((sess, action_tag)) = rest.split_once(':') else { return };
+        if sess.parse::<u64>().ok() != Some(st.session) {
             return;
-        };
-        // The new comment comes back under actions[].create…Action.contents.
-        let items: Vec<Value> = v["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object)
-            .flat_map(|o| o.values())
-            .filter(|x| !x["contents"].is_null())
-            .map(|x| x["contents"].clone())
-            .collect();
-        let mut fresh = Vec::new();
-        nodes(&items, &mutations(&v), if thread.is_some() { 1 } else { 0 }, &mut fresh);
-        if let Some(thread) = thread {
-            st.reply_to = None;
-            st.reply_draft.clear();
-            if let Some(list) = st.threads.get_mut(thread) {
-                list.splice(0..0, fresh);
-                st.open.insert(thread.to_owned());
-            }
-            st.note = Some(crate::tr!("comment-reply-posted").into());
-        } else {
-            st.draft.clear();
-            st.root.splice(0..0, fresh);
-            st.note = Some(crate::tr!("comment-posted").into());
         }
-        return;
+        if let Some(rest) = action_tag.strip_prefix("like:") {
+            let (id, _) = rest.rsplit_once(':').unwrap_or((rest, ""));
+            if page.is_none() {
+                st.liked.remove(id);
+                st.note = Some(crate::tr!("comment-like-failed").into());
+            }
+            return;
+        }
+        if action_tag == "posted" || action_tag.starts_with("replied:") {
+            st.sending = false;
+            let thread = action_tag.strip_prefix("replied:");
+            let Some(v) = page else {
+                st.note = Some(if thread.is_some() { crate::tr!("comment-reply-failed") } else { crate::tr!("comment-post-failed") }.into());
+                return;
+            };
+            // The new comment comes back under actions[].create…Action.contents.
+            let items: Vec<Value> = v["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .flat_map(|o| o.values())
+                .filter(|x| !x["contents"].is_null())
+                .map(|x| x["contents"].clone())
+                .collect();
+            let mut fresh = Vec::new();
+            nodes(&items, &mutations(&v), if thread.is_some() { 1 } else { 0 }, &mut fresh);
+            if let Some(thread) = thread {
+                st.reply_to = None;
+                st.reply_draft.clear();
+                if let Some(list) = st.threads.get_mut(thread) {
+                    list.splice(0..0, fresh);
+                    st.open.insert(thread.to_owned());
+                }
+                st.note = Some(crate::tr!("comment-reply-posted").into());
+            } else {
+                st.draft.clear();
+                st.root.splice(0..0, fresh);
+                st.note = Some(crate::tr!("comment-posted").into());
+            }
+            return;
+        }
     }
     // A "Show more": the page takes its place.
     let Some(v) = page else {
@@ -346,11 +360,12 @@ enum Act {
 /// The panel: the count and Top / Newest, the comment box, then the comments.
 pub fn panel(app: &mut App, ui: &mut Ui) {
     let Some(video) = app.playing_id().map(str::to_owned) else { return };
-    let mut guard = STATE.lock().unwrap();
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *guard;
     // Another song: its own comments, asked for only now that the panel shows.
     if st.video.as_deref() != Some(video.as_str()) {
-        *st = State { video: Some(video.clone()), ..Default::default() };
+        let session = st.session.wrapping_add(1);
+        *st = State { session, video: Some(video.clone()), ..Default::default() };
         app.backend.request(Req::Comments { video_id: video });
     }
     let mut acts = Vec::new();
@@ -390,8 +405,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                     && st.newest != newest
                     && st.sorting.is_none()
                 {
-                    st.newest = newest;
-                    st.sorting = Some(token.clone());
+                    st.sorting = Some((token.clone(), newest));
                     app.backend.request(Req::CommentsPage { token });
                 }
             }
@@ -410,7 +424,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 Some(p) if app.logged_in => {
                     st.sending = true;
                     let body = json!({ "createReplyParams": p, "commentText": st.reply_draft.trim() });
-                    app.backend.request(Req::CommentAction { endpoint: "comment/create_comment_reply".into(), body, tag: format!("replied:{thread}") });
+                    app.backend.request(Req::CommentAction { endpoint: "comment/create_comment_reply".into(), body, tag: format!("act:{}:replied:{thread}", st.session) });
                     st.note = Some(crate::tr!("comment-posting-reply").into());
                 }
                 _ => st.note = Some(crate::tr!("comment-replies-unavailable").into()),
@@ -420,7 +434,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 Some(p) if app.logged_in => {
                     st.sending = true;
                     let body = json!({ "createCommentParams": p, "commentText": st.draft.trim() });
-                    app.backend.request(Req::CommentAction { endpoint: "comment/create_comment".into(), body, tag: "posted".into() });
+                    app.backend.request(Req::CommentAction { endpoint: "comment/create_comment".into(), body, tag: format!("act:{}:posted", st.session) });
                     st.note = Some(crate::tr!("comment-posting").into());
                 }
                 _ => st.note = Some(crate::tr!("comment-unavailable").into()),
@@ -431,7 +445,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 Some(a) => {
                     st.liked.insert(id.clone(), on);
                     let body = json!({ "actions": [a] });
-                    app.backend.request(Req::CommentAction { endpoint: "comment/perform_comment_action".into(), body, tag: format!("like:{id}:{}", u8::from(on)) });
+                    app.backend.request(Req::CommentAction { endpoint: "comment/perform_comment_action".into(), body, tag: format!("act:{}:like:{id}:{}", st.session, u8::from(on)) });
                 }
                 None => st.note = Some(crate::tr!("comment-like-unavailable").into()),
             },
@@ -579,8 +593,12 @@ fn comment_row(ui: &mut Ui, st: &mut State, c: &Comment, thread: &str, depth: u8
     let tw = (ui.max_rect().right() - pad - x).max(60.0);
     let fmt = |font| egui::TextFormat { font_id: font, color: theme::text(), line_height: Some(20.0), ..Default::default() };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&c.text[..c.mention], 0.0, fmt(theme::semibold(14.0)));
-    job.append(&c.text[c.mention..], 0.0, fmt(theme::regular(14.0)));
+    if let (Some(lead), Some(rest)) = (c.text.get(..c.mention), c.text.get(c.mention..)) {
+        job.append(lead, 0.0, fmt(theme::semibold(14.0)));
+        job.append(rest, 0.0, fmt(theme::regular(14.0)));
+    } else {
+        job.append(&c.text, 0.0, fmt(theme::regular(14.0)));
+    }
     job.wrap.max_width = tw;
     job.wrap.max_rows = 6;
     let body = ui.fonts_mut(|f| f.layout_job(job));
@@ -746,4 +764,41 @@ fn more_row(ui: &mut Ui, st: &State, token: &str, label: &str, depth: u8, row: &
         acts.push(Act::Fetch(token.to_owned()));
     }
     ui.allocate_rect(Rect::from_min_size(pos2(x, top), vec2(200.0, 34.0)), Sense::hover());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sort_keeps_previous_sort_so_retry_stays_enabled() {
+        let mut st = State {
+            session: 1,
+            video: Some("v1".into()),
+            load: Load::Ready,
+            newest: false,
+            sorting: Some(("tok-newest".into(), true)),
+            ..Default::default()
+        };
+        on_page_state(&mut st, "tok-newest", None);
+        assert!(!st.newest);
+        assert!(st.sorting.is_none());
+        assert!(st.note.is_some());
+    }
+
+    #[test]
+    fn stale_comment_action_from_previous_song_is_ignored() {
+        let mut st = State {
+            session: 5,
+            video: Some("v2".into()),
+            load: Load::Ready,
+            draft: "new song draft".into(),
+            sending: true,
+            ..Default::default()
+        };
+        on_page_state(&mut st, "act:4:posted", Some(json!({ "actions": [] })));
+        assert_eq!(st.draft, "new song draft");
+        assert!(st.sending);
+        assert!(st.note.is_none());
+    }
 }

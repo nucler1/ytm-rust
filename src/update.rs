@@ -528,7 +528,7 @@ impl Updater {
         if self.nightly.swap(nightly, Relaxed) == nightly {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, State::Checking | State::Downloading { .. }) {
             *state = State::Idle;
         }
@@ -537,11 +537,11 @@ impl Updater {
     }
 
     pub fn state(&self) -> State {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn set(&self, s: State) {
-        *self.state.lock().unwrap() = s;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
         (self.wake)();
     }
 
@@ -550,7 +550,7 @@ impl Updater {
     pub fn notes(&self, version: &str) -> Option<String> {
         let version = version.trim_start_matches('v').to_owned();
         {
-            let mut notes = self.notes.lock().unwrap();
+            let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = notes.get(&version) {
                 return n.clone();
             }
@@ -571,7 +571,7 @@ impl Updater {
                 Err(_) => None,
             };
             if body.is_some() {
-                this.notes.lock().unwrap().insert(version.clone(), body);
+                this.notes.lock().unwrap_or_else(|e| e.into_inner()).insert(version.clone(), body);
                 (this.wake)();
             }
         });
@@ -583,7 +583,7 @@ impl Updater {
     /// background the first time it's asked for; `None` until it arrives.
     pub fn downloads(&self) -> Option<u64> {
         {
-            let mut d = self.downloads.lock().unwrap();
+            let mut d = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = *d {
                 return n;
             }
@@ -606,7 +606,7 @@ impl Updater {
             let total = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(fetch));
             match total {
                 Ok(n) => {
-                    *this.downloads.lock().unwrap() = Some(Some(n));
+                    *this.downloads.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(n));
                     (this.wake)();
                 }
                 Err(e) => log::warn!("update: download count: {e:#}"),
@@ -661,7 +661,7 @@ impl Updater {
         let release = pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))?;
         let tag = release["tag_name"].as_str().unwrap_or_default();
         if let Some(body) = release["body"].as_str() {
-            self.notes.lock().unwrap().insert(tag.trim_start_matches('v').to_owned(), Some(body.to_owned()));
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).insert(tag.trim_start_matches('v').to_owned(), Some(body.to_owned()));
         }
         let current = current_version();
         if !wanted(tag, &current, nightly) {

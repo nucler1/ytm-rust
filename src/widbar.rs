@@ -40,6 +40,19 @@ struct CacheFile {
 }
 
 #[cfg(windows)]
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn system_exe(rel: &str, fallback: &str) -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join(rel))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(fallback))
+}
+
+#[cfg(windows)]
 fn cache_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -48,11 +61,8 @@ fn cache_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn load_cache_file() -> CacheFile {
+fn parse_cache_file(path: &std::path::Path) -> CacheFile {
     let mut cf = CacheFile::default();
-    let Some(path) = cache_path() else {
-        return cf;
-    };
     let Ok(text) = std::fs::read_to_string(path) else {
         return cf;
     };
@@ -82,10 +92,16 @@ fn load_cache_file() -> CacheFile {
 }
 
 #[cfg(windows)]
-fn save_cache_file(cf: &CacheFile) {
+fn load_cache_file() -> CacheFile {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = cache_path() else {
-        return;
+        return CacheFile::default();
     };
+    parse_cache_file(&path)
+}
+
+#[cfg(windows)]
+fn write_cache_file(path: &std::path::Path, cf: &CacheFile) {
     let mut out = String::new();
     if let Some(app_id) = &cf.status.widbar_app_id {
         out.push_str(&format!("APP={app_id}\n"));
@@ -99,7 +115,16 @@ fn save_cache_file(cf: &CacheFile) {
     if cf.auto_start {
         out.push_str("AUTO_START=1\n");
     }
-    let _ = std::fs::write(path, out);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("txt.tmp.{}.{}", std::process::id(), seq));
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(path, &out);
+        }
+    } else {
+        let _ = std::fs::write(path, &out);
+    }
 }
 
 #[cfg(windows)]
@@ -111,9 +136,13 @@ fn load_cache() -> Option<Status> {
 
 #[cfg(windows)]
 fn save_cache(st: &Status) {
-    let mut cf = load_cache_file();
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = cache_path() else {
+        return;
+    };
+    let mut cf = parse_cache_file(&path);
     cf.status = st.clone();
-    save_cache_file(&cf);
+    write_cache_file(&path, &cf);
 }
 
 /// Persist the `Auto-start WidBar` toggle to the fast cache file so `early_auto_start()`
@@ -121,10 +150,14 @@ fn save_cache(st: &Status) {
 pub fn set_auto_start_pref(enabled: bool) {
     #[cfg(windows)]
     {
-        let mut cf = load_cache_file();
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = cache_path() else {
+            return;
+        };
+        let mut cf = parse_cache_file(&path);
         if cf.auto_start != enabled {
             cf.auto_start = enabled;
-            save_cache_file(&cf);
+            write_cache_file(&path, &cf);
         }
     }
     #[cfg(not(windows))]
@@ -147,7 +180,8 @@ pub fn early_auto_start() {
 #[cfg(windows)]
 fn run_ps(script: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell.exe")
+    let ps = system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    let out = std::process::Command::new(ps)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -287,11 +321,13 @@ fn shell_open(target_str: &str) -> bool {
 pub fn launch_widbar(app_id: &str) -> bool {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let target = format!("shell:AppsFolder\\{app_id}");
         if shell_open(&target) {
             return true;
         }
-        std::process::Command::new("explorer.exe").arg(target).spawn().is_ok()
+        let explorer = system_exe("explorer.exe", "explorer.exe");
+        std::process::Command::new(explorer).arg(target).creation_flags(CREATE_NO_WINDOW).spawn().is_ok()
     }
     #[cfg(not(windows))]
     {
@@ -334,8 +370,10 @@ pub fn open_or_download_async(require_media: bool, store_url: &'static str, slot
 fn open_store_url(url: &str) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         if !shell_open(url) {
-            let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+            let explorer = system_exe("explorer.exe", "explorer.exe");
+            let _ = std::process::Command::new(explorer).arg(url).creation_flags(CREATE_NO_WINDOW).spawn();
         }
     }
     #[cfg(not(windows))]
@@ -501,15 +539,16 @@ pub fn on_app_exit(auto_close: bool) {
     }
 }
 
-/// Fast native Win32 close (< 5 ms when cached): terminates all WidBar windows/processes
-/// without waiting for PowerShell; falls back to PowerShell only if no cached location exists.
+/// Fast native Win32 close (< 5 ms when not running): posts `WM_CLOSE` to WidBar windows
+/// first so its tray icon cleans up, waits briefly, then terminates any lingering processes.
+/// Never runs PowerShell synchronously on the UI exit path.
 pub fn close_widbar() {
     #[cfg(windows)]
     {
         use std::collections::HashSet;
-        use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+        use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
         use windows::core::BOOL;
 
         let cached = load_cache();
@@ -518,6 +557,7 @@ pub fn close_widbar() {
         struct Ctx<'a> {
             loc_lower: Option<&'a str>,
             pids: HashSet<u32>,
+            windows: Vec<HWND>,
         }
 
         unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -527,55 +567,41 @@ pub fn close_widbar() {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
             if pid != 0
-                && !ctx.pids.contains(&pid)
                 && let Some(path) = process_image_path(pid)
                 && is_widbar_path(&path, ctx.loc_lower)
             {
                 ctx.pids.insert(pid);
+                ctx.windows.push(hwnd);
             }
             BOOL(1)
         }
 
-        let mut ctx = Ctx { loc_lower: loc_lower.as_deref(), pids: HashSet::new() };
+        let mut ctx = Ctx { loc_lower: loc_lower.as_deref(), pids: HashSet::new(), windows: Vec::new() };
         unsafe {
             let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
         }
-        let mut killed_any = false;
-        for pid in ctx.pids {
-            if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
-                unsafe {
-                    let _ = TerminateProcess(h, 0);
-                    let _ = CloseHandle(h);
-                }
-                killed_any = true;
-            }
-        }
-        if killed_any {
+        if ctx.pids.is_empty() {
             return;
         }
-        let script = r#"
-$apps = @(Get-StartApps | Where-Object {
-    $_.Name -like '*WidBar*' -or $_.Name -like '*Widget Taskbar*' -or $_.AppID -like '*WidBar*' -or $_.AppID -like '*WidgetTaskbar*'
-})
-$pfns = @($apps | ForEach-Object { ($_.AppID -split '!')[0] } | Where-Object { $_ } | Select-Object -Unique)
-$locs = @(Get-AppxPackage | Where-Object {
-    ($pfns -contains $_.PackageFamilyName) -or $_.Name -like '*WidBar*' -or $_.Name -like '*WidgetTaskbar*' -or $_.PackageFamilyName -like '*WidBar*'
-} | ForEach-Object { $_.InstallLocation } | Where-Object { $_ })
-$pids = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $p = $_
-    $matchName = ($p.Name -like '*WidBar*')
-    $matchPath = $false
-    if ($p.ExecutablePath) {
-        foreach ($l in $locs) {
-            if ($p.ExecutablePath.StartsWith($l, [System.StringComparison]::OrdinalIgnoreCase)) { $matchPath = $true; break }
+        for hwnd in ctx.windows {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
-    }
-    $matchName -or $matchPath
-} | ForEach-Object { $_.ProcessId })
-foreach ($id in $pids) {
-    Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
-}
-"#;
-        let _ = run_ps(script);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        for pid in ctx.pids {
+            if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) } {
+                let wait_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+                let exited = unsafe { WaitForSingleObject(h, wait_ms) } == WAIT_OBJECT_0;
+                if !exited {
+                    unsafe {
+                        let _ = TerminateProcess(h, 0);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
     }
 }

@@ -218,6 +218,8 @@ pub struct Transfer {
     batch_queue: Mutex<std::collections::VecDeque<(Source, Dest, String)>>,
     batch_progress: Mutex<(usize, usize)>,
     batch_auto: AtomicBool,
+    save_seq: Arc<std::sync::atomic::AtomicU64>,
+    save_io: Arc<Mutex<()>>,
     data_dir: PathBuf,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -239,6 +241,8 @@ struct Saved {
     liked: usize,
     #[serde(default)]
     reviewed: bool,
+    #[serde(default)]
+    account_scope: Option<String>,
 }
 
 const SAVED_VERSION: u32 = 1;
@@ -258,10 +262,12 @@ impl Transfer {
             batch_queue: Default::default(),
             batch_progress: Default::default(),
             batch_auto: AtomicBool::new(false),
+            save_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            save_io: Arc::new(Mutex::new(())),
             data_dir: data_dir.to_owned(),
             wake,
         });
-        *this.resumable.lock().unwrap() = this.find_resumable();
+        *this.resumable.lock().unwrap_or_else(|e| e.into_inner()) = this.find_resumable();
         this
     }
 
@@ -270,16 +276,29 @@ impl Transfer {
     }
 
     fn find_resumable(&self) -> Option<Resumable> {
-        let newest = std::fs::read_dir(self.dir()).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
-        let s: Saved = serde_json::from_slice(&std::fs::read(newest.path()).ok()?).ok()?;
-        let source = if s.key == "liked" { Source::Liked } else { Source::Playlist(s.key.clone()) };
-        Some(Resumable {
-            source,
-            name: s.name,
-            dest: s.dest,
-            searched: s.results.iter().filter(|r| **r != Search::Pending).count(),
-            total: s.tracks.len(),
-        })
+        let mut files: Vec<_> = std::fs::read_dir(self.dir())
+            .ok()?
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path())))
+            .collect();
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, path) in files {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(s) = serde_json::from_slice::<Saved>(&bytes) else { continue };
+            if s.version != SAVED_VERSION || s.results.len() != s.tracks.len() {
+                continue;
+            }
+            let source = if s.key == "liked" { Source::Liked } else { Source::Playlist(s.key.clone()) };
+            return Some(Resumable {
+                source,
+                name: s.name,
+                dest: s.dest,
+                searched: s.results.iter().filter(|r| **r != Search::Pending).count(),
+                total: s.tracks.len(),
+            });
+        }
+        None
     }
 
     fn wake(&self) {
@@ -287,7 +306,7 @@ impl Transfer {
     }
 
     pub fn running(&self) -> bool {
-        self.job.lock().unwrap().as_ref().is_some_and(|j| j.phase.running())
+        self.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|j| j.phase.running())
     }
 
     /// Sign the Spotify side in or out; `None` signs out.
@@ -295,7 +314,7 @@ impl Transfer {
         match sp_dc {
             Some(c) => {
                 if let Err(e) = crate::vault::set(VAULT, &self.data_dir, c.as_bytes()) {
-                    *self.account.lock().unwrap() = Account::Failed(crate::tr!("transfer-error-save-sign-in", error = e.to_string()));
+                    *self.account.lock().unwrap_or_else(|e| e.into_inner()) = Account::Failed(crate::tr!("transfer-error-save-sign-in", error = e.to_string()));
                     return;
                 }
                 self.load_account(rt);
@@ -304,7 +323,7 @@ impl Transfer {
                 self.account_gen.fetch_add(1, Ordering::Relaxed);
                 crate::vault::delete(VAULT, &self.data_dir);
                 crate::login::forget(&self.spotify_profile());
-                *self.account.lock().unwrap() = Account::SignedOut;
+                *self.account.lock().unwrap_or_else(|e| e.into_inner()) = Account::SignedOut;
             }
         }
     }
@@ -321,10 +340,10 @@ impl Transfer {
     /// Read the signed-in Spotify account and its playlists.
     pub fn load_account(self: &Arc<Self>, rt: &crate::backend::Backend) {
         let Some(cookie) = self.cookie() else {
-            *self.account.lock().unwrap() = Account::SignedOut;
+            *self.account.lock().unwrap_or_else(|e| e.into_inner()) = Account::SignedOut;
             return;
         };
-        *self.account.lock().unwrap() = Account::Loading;
+        *self.account.lock().unwrap_or_else(|e| e.into_inner()) = Account::Loading;
         let generation = self.account_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let this = self.clone();
         rt.spawn(async move {
@@ -333,7 +352,7 @@ impl Transfer {
                 client.account().await
             }
             .await;
-            let mut account = this.account.lock().unwrap();
+            let mut account = this.account.lock().unwrap_or_else(|e| e.into_inner());
             if this.account_gen.load(Ordering::Relaxed) != generation {
                 return; // signed out or in again meanwhile
             }
@@ -355,7 +374,7 @@ impl Transfer {
 
     /// Read the account the first time something shows it.
     pub fn ensure_account(self: &Arc<Self>, rt: &crate::backend::Backend) {
-        if matches!(*self.account.lock().unwrap(), Account::Unknown) {
+        if matches!(*self.account.lock().unwrap_or_else(|e| e.into_inner()), Account::Unknown) {
             self.load_account(rt);
         }
     }
@@ -364,7 +383,7 @@ impl Transfer {
     pub fn look_up(self: &Arc<Self>, rt: &crate::backend::Backend, link: &str) {
         let link = link.trim().to_owned();
         {
-            let mut slot = self.lookup.lock().unwrap();
+            let mut slot = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|(l, _)| *l == link) {
                 return;
             }
@@ -391,7 +410,7 @@ impl Transfer {
             }
             .await
             .map_err(|e| e.to_string());
-            let mut slot = this.lookup.lock().unwrap();
+            let mut slot = this.lookup.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|(l, _)| *l == link) {
                 *slot = Some((link, Some(res)));
             }
@@ -401,7 +420,7 @@ impl Transfer {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        if let Some(j) = self.job.lock().unwrap().as_mut() {
+        if let Some(j) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             j.paused = paused;
         }
     }
@@ -479,7 +498,7 @@ impl Transfer {
 
     /// Close a finished or failed transfer, back to the start screen.
     pub fn dismiss(&self) {
-        let mut job = self.job.lock().unwrap();
+        let mut job = self.job.lock().unwrap_or_else(|e| e.into_inner());
         if job.as_ref().is_some_and(|j| !j.phase.running()) {
             *job = None;
         }
@@ -487,8 +506,8 @@ impl Transfer {
 
     /// Record a review decision for the current doubt.
     pub fn decide(&self, doubt: usize, decision: Decision) {
-        let mut guard = self.job.lock().unwrap();
-        let Some(job) = guard.as_mut() else { return };
+        let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = guard.as_mut().filter(|j| j.phase == Phase::Review) else { return };
         if let Some(d) = job.doubts.get_mut(doubt) {
             d.decision = Some(decision);
             if job.current_doubt().is_none() {
@@ -501,7 +520,7 @@ impl Transfer {
     /// the candidates and is picked.
     pub fn decide_with(&self, doubt: usize, track: YtTrack) {
         {
-            let mut guard = self.job.lock().unwrap();
+            let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = guard.as_mut().filter(|j| j.phase == Phase::Review) else { return };
             let Some(d) = job.doubts.get_mut(doubt) else { return };
             let k = match d.candidates.iter().position(|c| c.id == track.id) {
@@ -526,19 +545,21 @@ impl Transfer {
     /// kept unless another is picked) and its alternatives are searched. Returns its place
     /// in the review.
     pub fn edit_match(self: &Arc<Self>, rt: &crate::backend::Backend, index: usize) -> Option<usize> {
-        let track = {
-            let mut guard = self.job.lock().unwrap();
-            let job = guard.as_mut()?;
+        let (track, doubt_idx) = {
+            let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+            let job = guard.as_mut().filter(|j| j.phase == Phase::Review)?;
             if let Some(k) = job.doubts.iter().position(|d| d.index == index) {
                 return Some(k);
             }
+            let track = job.tracks.get(index)?.clone();
+            let doubt_idx = job.doubts.len();
             job.doubts.push(Doubt { index, candidates: Vec::new(), videos: Vec::new(), decision: None, loading: true });
-            job.tracks.get(index)?.clone()
+            (track, doubt_idx)
         };
         let (this, api) = (self.clone(), rt.api());
         rt.spawn(async move {
             let found = candidates(&api, &track).await.unwrap_or_default();
-            if let Some(job) = this.job.lock().unwrap().as_mut()
+            if let Some(job) = this.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 && let Some(d) = job.doubts.iter_mut().find(|d| d.index == index)
             {
                 (d.candidates, d.videos) = found.into_iter().unzip();
@@ -546,13 +567,13 @@ impl Transfer {
             }
             this.wake();
         });
-        Some(self.job.lock().unwrap().as_ref()?.doubts.len() - 1)
+        Some(doubt_idx)
     }
 
     /// Keep the current picks for every song not reviewed yet.
     pub fn finish_review(&self) {
-        let mut guard = self.job.lock().unwrap();
-        let Some(job) = guard.as_mut() else { return };
+        let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = guard.as_mut().filter(|j| j.phase == Phase::Review) else { return };
         for d in &mut job.doubts {
             d.decision.get_or_insert(Decision::Keep);
         }
@@ -569,8 +590,8 @@ impl Transfer {
             self.forget(&source);
         }
         self.cancel.store(false, Ordering::Relaxed);
-        *self.resumable.lock().unwrap() = None;
-        *self.job.lock().unwrap() = Some(Job {
+        *self.resumable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Job {
             name: String::new(),
             source: source.clone(),
             dest,
@@ -594,10 +615,10 @@ impl Transfer {
             reviewed: false,
         });
         let (this, api) = (self.clone(), rt.api());
-        *self.pinned.lock().unwrap() = Some((api.clone(), api.epoch()));
+        *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some((api.clone(), api.epoch()));
         rt.spawn(async move {
             let res = this.run(&api).await;
-            let mut guard = this.job.lock().unwrap();
+            let mut guard = this.job.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = guard.as_mut() {
                 match res {
                     Ok(()) => {}
@@ -610,7 +631,7 @@ impl Transfer {
                         let saved = !job.tracks.is_empty();
                         job.phase = Phase::Failed(if saved { crate::tr!("transfer-error-progress-saved", error = e.to_string()) } else { e.to_string() });
                         drop(guard);
-                        *this.resumable.lock().unwrap() = this.find_resumable();
+                        *this.resumable.lock().unwrap_or_else(|e| e.into_inner()) = this.find_resumable();
                     }
                 }
             }
@@ -623,18 +644,27 @@ impl Transfer {
     }
 
     fn forget(&self, source: &Source) {
+        self.save_seq.fetch_add(1, Ordering::Release);
+        let _io = self.save_io.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(self.path(source));
     }
 
     /// Throw away a stopped transfer's progress.
     pub fn discard_saved(&self, source: &Source) {
         self.forget(source);
-        *self.resumable.lock().unwrap() = self.find_resumable();
+        *self.resumable.lock().unwrap_or_else(|e| e.into_inner()) = self.find_resumable();
     }
 
     fn save(&self) {
+        let account_scope = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(api, _)| api.account())
+            .map(|s| format!("{}:{:?}", s.cache_id(), s.channel()));
         let saved = {
-            let guard = self.job.lock().unwrap();
+            let guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
             let Some(j) = guard.as_ref() else { return };
             if j.tracks.is_empty() {
                 return;
@@ -651,18 +681,35 @@ impl Transfer {
                 added: j.added,
                 liked: j.liked,
                 reviewed: j.reviewed,
+                account_scope,
             }
         };
+        let Ok(bytes) = serde_json::to_vec(&saved) else { return };
         let path = self.path(&Source::parse_key(&saved.key));
-        let write = || -> Result<()> {
-            std::fs::create_dir_all(self.dir())?;
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec(&saved)?)?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
+        let dir = self.dir();
+        let seq = self.save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let save_seq = self.save_seq.clone();
+        let save_io = self.save_io.clone();
+        let write = move || {
+            let _io = save_io.lock().unwrap_or_else(|e| e.into_inner());
+            if save_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
+            let res = (|| -> Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(&tmp, &path)?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                log::warn!("couldn't save transfer progress: {e:#}");
+            }
         };
-        if let Err(e) = write() {
-            log::warn!("couldn't save transfer progress: {e:#}");
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn_blocking(write);
+        } else {
+            write();
         }
     }
 
@@ -672,7 +719,7 @@ impl Transfer {
     }
 
     fn with_job<R>(&self, f: impl FnOnce(&mut Job) -> R) -> R {
-        f(self.job.lock().unwrap().as_mut().expect("transfer job"))
+        f(self.job.lock().unwrap_or_else(|e| e.into_inner()).as_mut().expect("transfer job"))
     }
 
     /// Cancelled: stop. Paused: wait here.
@@ -682,7 +729,7 @@ impl Transfer {
                 bail!("cancelled");
             }
             // The rest would go to another account or channel than the part done.
-            if self.pinned.lock().unwrap().as_ref().is_some_and(|(api, epoch)| api.epoch() != *epoch) {
+            if self.pinned.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(api, epoch)| api.epoch() != *epoch) {
                 bail!(crate::tr!("transfer-error-account-changed"));
             }
             if !self.with_job(|j| j.paused) {
@@ -698,16 +745,20 @@ impl Transfer {
 
         // ---- read the Spotify side, or pick up saved progress (for the same destination)
         let dest = self.with_job(|j| j.dest.clone());
+        let cur_scope = api.account().map(|s| format!("{}:{:?}", s.cache_id(), s.channel()));
         match self.load_saved(&source).filter(|s| s.dest == dest) {
             Some(s) => self.with_job(|j| {
+                let same_account = s.account_scope.as_ref().is_none_or(|saved| cur_scope.as_ref() == Some(saved));
                 j.read = (s.tracks.len(), s.tracks.len());
                 j.name = s.name;
                 j.tracks = s.tracks;
                 j.results = s.results;
                 j.not_songs = s.not_songs;
-                j.created = s.created;
-                j.added = s.added;
-                j.liked = s.liked;
+                if same_account {
+                    j.created = s.created;
+                    j.added = s.added;
+                    j.liked = s.liked;
+                }
                 j.reviewed = s.reviewed;
             }),
             None => {
@@ -1011,7 +1062,10 @@ impl Transfer {
                 tokio::time::sleep(crate::backend::LIKE_GAP).await;
             }
         }
-        self.with_job(|j| j.redo = None);
+        self.with_job(|j| {
+            j.liked = j.liked.min(ids.len());
+            j.redo = None;
+        });
         self.save();
         Ok((ids.len() - todo.len() - gone).saturating_sub(earlier))
     }
@@ -1019,9 +1073,13 @@ impl Transfer {
     /// Like one song; `count`: it adds to the transfer's liked songs (not when it's one
     /// liked once already that YouTube Music dropped).
     async fn like_one(&self, api: &Api, id: &str, count: bool) -> Result<()> {
-        self.checkpoint().await?;
         let (mut tries, mut hung) = (0, 0);
         loop {
+            self.checkpoint().await?;
+            if api.limited() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
             // Refusals are held seconds before they're answered: send a slow one again
             // right away (it isn't a refusal yet, so no pause).
             let Ok(sent) = tokio::time::timeout(crate::backend::LIKE_WAIT, ytm::set_like(api, id, true)).await else {

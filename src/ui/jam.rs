@@ -655,15 +655,28 @@ fn apply_state(app: &mut App, state: RoomState, at: Instant) {
     // The host's queue, in the host's order.
     app.queue.clear_shuffle();
     app.play_pending = None;
+    app.queue_pending.clear();
     if state.queue.is_empty() {
         app.queue.entries.clear();
         app.queue.index = None;
+        app.queue.queued = 0;
         app.jam.loaded = None;
+        app.jam.load_started = None;
+        app.clear_staged();
+        app.gen_counter += 1;
+        app.generation = app.gen_counter;
+        app.audio.status.wanted_gen.store(app.generation, Ordering::Relaxed);
         app.audio.send(AudioCmd::Stop);
+        app.buffering = false;
+        app.resume_at = None;
+        app.resume_counts = false;
+        app.ended = false;
+        app.seek_drag = None;
         app.jam.last = None;
         return;
     }
     app.queue.index = Some(state.index.min(state.queue.len() - 1));
+    app.queue.queued = 0;
     app.queue.entries = room_entries(state);
     app.jam.last = Some((tick, at));
     sync(app);
@@ -709,8 +722,14 @@ fn sync(app: &mut App) {
             app.play_current_at(target + ahead, report);
         } else if app.jam.loaded.as_deref() != Some(tick.vid.as_str()) || app.resume_at != Some(target) {
             // Paused: show the song at the host's position without loading it.
+            app.clear_staged();
+            app.gen_counter += 1;
+            app.generation = app.gen_counter;
+            app.audio.status.wanted_gen.store(app.generation, Ordering::Relaxed);
             app.audio.send(AudioCmd::Stop);
+            app.buffering = false;
             app.jam.loaded = None;
+            app.jam.load_started = None;
             app.resume_at = Some(target);
             app.audio.status.position_ms.store(target.as_millis() as u64, Ordering::Relaxed);
             app.audio.status.duration_ms.store(app.current().and_then(|t| t.duration).map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
@@ -797,9 +816,9 @@ pub fn guest_action(app: &mut App, a: Action) -> Option<Action> {
                 }
             }
         }
-        Action::Open(Target::Song(t)) | Action::Radio(t) | Action::Enqueue(t) => request(app, Cmd::Add { track: t }),
+        Action::Open(Target::Song(t)) | Action::Radio(t) | Action::Mix(t, _) | Action::Enqueue(t) => request(app, Cmd::Add { track: t }),
         Action::PlayNext(t) => request(app, Cmd::Next { track: t }),
-        Action::PlayCollection(..) | Action::Shuffle(_) => app.toast(crate::tr!("jam-add-one")),
+        Action::PlayCollection(..) | Action::QueueCollection(..) | Action::Shuffle(_) => app.toast(crate::tr!("jam-add-one")),
         Action::QueueJump(i) => request(app, Cmd::Jump { index: i }),
         Action::QueueRemove(_) => app.toast(crate::tr!("jam-host-only-queue")),
         Action::QueueClear => app.toast(crate::tr!("jam-host-only-queue")),

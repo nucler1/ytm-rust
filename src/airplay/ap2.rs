@@ -459,7 +459,9 @@ const PORTS_WAIT: Duration = Duration::from_secs(20);
 impl Ports {
     fn take() -> anyhow::Result<Self> {
         let (held, freed) = &PORTS;
-        let (mut held, _) = freed.wait_timeout_while(held.lock().unwrap(), PORTS_WAIT, |h| *h).unwrap();
+        let (mut held, _) = freed
+            .wait_timeout_while(held.lock().unwrap_or_else(|e| e.into_inner()), PORTS_WAIT, |h| *h)
+            .unwrap_or_else(|e| e.into_inner());
         if *held {
             return Err(anyhow!("another connection to a speaker still has them").context(Failure::ClockPorts));
         }
@@ -471,7 +473,7 @@ impl Ports {
 impl Drop for Ports {
     fn drop(&mut self) {
         let (held, freed) = &PORTS;
-        *held.lock().unwrap() = false;
+        *held.lock().unwrap_or_else(|e| e.into_inner()) = false;
         freed.notify_all();
     }
 }
@@ -501,7 +503,7 @@ impl Clock {
                         if let Ok((n, sender)) = s.recv_from(&mut buf)
                             && sender.ip() == from
                         {
-                            heard(&mut state.lock().unwrap(), &buf[..n], Instant::now());
+                            heard(&mut state.lock().unwrap_or_else(|e| e.into_inner()), &buf[..n], Instant::now());
                         }
                     }
                 }
@@ -526,7 +528,7 @@ impl Clock {
 
     /// Its identity, and what it reads now.
     fn now(&self) -> Option<(u64, f64)> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (time, at) = state.reading?;
         Some((state.identity?, time + at.elapsed().as_secs_f64()))
     }

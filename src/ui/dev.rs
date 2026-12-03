@@ -15,7 +15,7 @@ impl App {
         // When the current song started playing, and how many songs have been skipped.
         static STATE: Mutex<(Option<f64>, usize)> = Mutex::new((None, 0));
         ctx.request_repaint_after(Duration::from_millis(500));
-        let mut state = STATE.lock().unwrap();
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !self.playing() || self.buffering {
             return;
         }
@@ -80,7 +80,7 @@ impl App {
 pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
     let Some(path) = dev_var("YTM_SCREENSHOT") else { return };
     let at: f64 = dev_var("YTM_SCREENSHOT_AT").and_then(|v| v.parse().ok()).unwrap_or(8.0);
-    if let Some(n) = dev_var("YTM_SCREENSHOT_BURST").and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(n) = dev_var("YTM_SCREENSHOT_BURST").and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
         static FRAMES: std::sync::Mutex<Vec<(f64, Arc<egui::ColorImage>)>> = std::sync::Mutex::new(Vec::new());
         static REQUESTED: AtomicUsize = AtomicUsize::new(0);
         static DONE: AtomicBool = AtomicBool::new(false);
@@ -91,18 +91,18 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
             REQUESTED.fetch_add(1, Ordering::Relaxed);
             let c = ctx.clone();
             ctx.request_screenshot(move |img| {
-                FRAMES.lock().unwrap().push((now, img));
+                FRAMES.lock().unwrap_or_else(|e| e.into_inner()).push((now, img));
                 c.request_repaint();
             });
             ctx.request_repaint();
         } else if now < at {
             ctx.request_repaint_after(Duration::from_secs_f64(at - now));
-        } else if FRAMES.lock().unwrap().len() == n {
+        } else if FRAMES.lock().unwrap_or_else(|e| e.into_inner()).len() == n {
             let path = std::path::PathBuf::from(path);
-            let shots = std::mem::take(&mut *FRAMES.lock().unwrap());
+            let shots = std::mem::take(&mut *FRAMES.lock().unwrap_or_else(|e| e.into_inner()));
             DONE.store(true, Ordering::Relaxed);
             std::thread::spawn(move || {
-                let t0 = shots[0].0;
+                let Some(&(t0, _)) = shots.first() else { return };
                 for (i, (t, img)) in shots.iter().enumerate() {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -134,7 +134,7 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
 
 /// Dev hook: `YTM_SCRIPT="<secs>:<step>;…"` drives a test window that has no mouse or
 /// keyboard, with seconds from the first frame. Steps: `m:x,y` moves the pointer, `c:x,y`
-/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
+/// clicks, `d:x,y` and `u:x,y` press and let go there (a drag, with moves between), `md:x,y` and `mu:x,y` the same with the middle button, `r:w,h` resizes, `t:text` types, `k:esc` presses Esc (`k:f` F, `k:enter` Enter, `k:ArrowLeft` ←, and so on), `w:n` scrolls n lines (down), `f:n` flicks a touchpad n pixels (down) over 0.1 s, as Wayland sends it, `s:name` saves `<YTM_SCRIPT_DIR>/name.png`, `q` quits.
 pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -169,10 +169,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 ("u" | "mu", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), false))]),
                 ("r", Some(p)) => steps.push((at, Step::Resize(p))),
                 ("t", _) => steps.push((at, Step::Text(value))),
-                ("k", _) if egui::Key::from_name(&value.to_uppercase()).is_some() || value == "esc" => {
-                    let key = if value == "esc" { egui::Key::Escape } else { egui::Key::from_name(&value.to_uppercase()).unwrap_or(egui::Key::Escape) };
-                    steps.push((at, Step::Key(key)));
-                }
+                ("k", _) if let Some(key) = script_key(value) => steps.push((at, Step::Key(key))),
                 ("w", _) if value.parse::<f32>().is_ok() => steps.push((at, Step::Wheel(value.parse().unwrap_or(0.0)))),
                 ("f", _) if value.parse::<f32>().is_ok() => {
                     // 6 moves 20 ms apart, then the fingers lift (Wayland's axis stop).
@@ -240,6 +237,14 @@ fn shot_file(name: &str) -> String {
     if name.ends_with(".png") { name.to_owned() } else { format!("{name}.png") }
 }
 
+/// `YTM_SCRIPT`'s `k:<key>`: a key by egui's name for it, the first letter in either case.
+/// Uppercasing the whole name found letters but no longer "Enter", "Tab" or the arrows.
+fn script_key(name: &str) -> Option<egui::Key> {
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    egui::Key::from_name(name).or_else(|| egui::Key::from_name(&format!("{}{}", first.to_uppercase(), chars.as_str())))
+}
+
 /// A `YTM_*` dev hook, read once: several are checked every frame.
 pub(super) fn dev_var(name: &str) -> Option<&'static str> {
     static VARS: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
@@ -261,7 +266,7 @@ pub(super) fn dev_probe(ctx: &egui::Context) {
     static LAST: Mutex<Option<egui::Pos2>> = Mutex::new(None);
     let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if *last == Some(p) {
             return;
         }
@@ -282,7 +287,7 @@ pub(super) fn dev_memory(ctx: &egui::Context, now: f64) {
     let Some(every) = dev_var("YTM_MEM").and_then(|v| v.parse::<f64>().ok()) else { return };
     static LAST: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if now - *last < every {
             ctx.request_repaint_after(Duration::from_secs_f64(every - (now - *last)));
             return;
@@ -328,4 +333,24 @@ fn process_memory() -> String {
         .map(|(k, v)| format!("{k} {}", v.trim()))
         .collect();
     if fields.is_empty() { String::new() } else { format!("; {}", fields.join(", ")) }
+}
+
+#[cfg(test)]
+mod script_key_tests {
+    use super::script_key;
+    use egui::Key;
+
+    #[test]
+    fn a_key_is_found_by_its_name_in_either_case() {
+        assert_eq!(script_key("f"), Some(Key::F));
+        assert_eq!(script_key("esc"), Some(Key::Escape));
+        assert_eq!(script_key("enter"), Some(Key::Enter));
+        assert_eq!(script_key("Enter"), Some(Key::Enter));
+        assert_eq!(script_key("tab"), Some(Key::Tab));
+        assert_eq!(script_key("space"), Some(Key::Space));
+        assert_eq!(script_key("ArrowLeft"), Some(Key::ArrowLeft));
+        assert_eq!(script_key("F11"), Some(Key::F11));
+        assert_eq!(script_key("nope"), None);
+        assert_eq!(script_key(""), None);
+    }
 }

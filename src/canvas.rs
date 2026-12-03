@@ -91,7 +91,7 @@ fn jwt_expiry(jwt: &str) -> Option<u64> {
 async fn apple_token(http: &reqwest::Client) -> Option<String> {
     let now = crate::unix_secs();
     {
-        let t = TOKEN.lock().unwrap();
+        let t = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(j) = t.jwt.as_ref().filter(|_| now + 60 < t.expires) {
             return Some(j.clone());
         }
@@ -100,11 +100,11 @@ async fn apple_token(http: &reqwest::Client) -> Option<String> {
         }
     }
     let found = async {
-        let html = http.get("https://music.apple.com/us/browse").header("User-Agent", UA).send().await.ok()?.text().await.ok()?;
+        let html = http.get("https://music.apple.com/us/browse").header("User-Agent", UA).timeout(Duration::from_secs(15)).send().await.ok()?.text().await.ok()?;
         let mut scripts: Vec<&str> = html.match_indices("/assets/index").filter_map(|(at, _)| html[at..].split(['"', '\'']).next()).filter(|p| p.ends_with(".js")).collect();
         scripts.dedup();
         for path in scripts {
-            let Ok(js) = async { http.get(format!("https://music.apple.com{path}")).header("User-Agent", UA).send().await?.text().await }.await else { continue };
+            let Ok(js) = async { http.get(format!("https://music.apple.com{path}")).header("User-Agent", UA).timeout(Duration::from_secs(15)).send().await?.text().await }.await else { continue };
             let pick = js.match_indices("eyJ").find_map(|(at, _)| {
                 let jwt: String = js[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
                 (jwt.split('.').count() == 3).then_some(())?;
@@ -117,7 +117,7 @@ async fn apple_token(http: &reqwest::Client) -> Option<String> {
         None
     }
     .await;
-    let mut t = TOKEN.lock().unwrap();
+    let mut t = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
     match found {
         Some((jwt, expires)) => {
             *t = Token { jwt: Some(jwt.clone()), expires, retry_after: 0 };
@@ -204,7 +204,7 @@ struct Index {
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
 
 fn with_index<R>(data_dir: &Path, f: impl FnOnce(&mut Index) -> R) -> R {
-    let mut g = INDEX.lock().unwrap();
+    let mut g = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     let index = g.get_or_insert_with(|| {
         let path = data_dir.join("animated_covers.json");
         let songs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -220,32 +220,43 @@ pub async fn find(http: &reqwest::Client, data_dir: &Path, track: &Track) -> Opt
         return Some(url);
     }
     let now = crate::unix_secs();
-    if let Some(e) = with_index(data_dir, |i| i.songs.get(&track.id).filter(|e| e.fresh(now)).cloned()) {
+    let dir = data_dir.to_owned();
+    let id = track.id.clone();
+    if let Ok(Some(e)) = tokio::task::spawn_blocking(move || with_index(&dir, |i| i.songs.get(&id).filter(|e| e.fresh(now)).cloned())).await {
         return e.clip;
     }
     let clip = apple(http, track).await;
     log::info!("animated cover of {}: {}", track.id, if clip.is_some() { "found" } else { "none" });
-    let snapshot = with_index(data_dir, |i| {
-        // Offline or a hiccup: the clip already known stays.
-        if clip.is_some() || i.songs.get(&track.id).is_none_or(|e| e.clip.is_none()) {
-            i.songs.insert(track.id.clone(), Entry { clip: clip.clone(), at: now });
-        }
-        if i.songs.len() > MAX_ENTRIES {
-            let mut by_age: Vec<(u64, String)> = i.songs.iter().map(|(k, e)| (e.at, k.clone())).collect();
-            by_age.sort();
-            for (_, k) in by_age.into_iter().take(i.songs.len() - MAX_ENTRIES) {
-                i.songs.remove(&k);
+    let dir = data_dir.to_owned();
+    let id = track.id.clone();
+    let clip_save = clip.clone();
+    let fallback = tokio::task::spawn_blocking(move || {
+        let snapshot = with_index(&dir, |i| {
+            // Offline or a hiccup: the clip already known stays.
+            if clip_save.is_some() || i.songs.get(&id).is_none_or(|e| e.clip.is_none()) {
+                i.songs.insert(id.clone(), Entry { clip: clip_save.clone(), at: now });
+            }
+            if i.songs.len() > MAX_ENTRIES {
+                let mut by_age: Vec<(u64, String)> = i.songs.iter().map(|(k, e)| (e.at, k.clone())).collect();
+                by_age.sort();
+                for (_, k) in by_age.into_iter().take(i.songs.len() - MAX_ENTRIES) {
+                    i.songs.remove(&k);
+                }
+            }
+            serde_json::to_vec(&i.songs).ok().map(|b| (i.path.clone(), b))
+        });
+        if let Some((path, bytes)) = snapshot {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
-        serde_json::to_vec(&i.songs).ok().map(|b| (i.path.clone(), b))
-    });
-    if let Some((path, bytes)) = snapshot {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-    clip.or_else(|| with_index(data_dir, |i| i.songs.get(&track.id).and_then(|e| e.clip.clone())))
+        with_index(&dir, |i| i.songs.get(&id).and_then(|e| e.clip.clone()))
+    })
+    .await
+    .ok()
+    .flatten();
+    clip.or(fallback)
 }
 
 // ---------------------------------------------------------------------------- the clip
@@ -319,12 +330,15 @@ fn media(playlist: &str) -> Option<(String, Vec<String>)> {
 
 /// Bytes of an MP4 up to the end of its `moov`, the part a decoder sets up from.
 fn head_len(file: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(size) = file.get(at..at + 8).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize) {
-        if size < 8 || at + size > file.len() {
+    let mut at = 0usize;
+    while let Some(end_hdr) = at.checked_add(8)
+        && let Some(size) = file.get(at..end_hdr).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    {
+        let Some(next) = at.checked_add(size) else { break };
+        if size < 8 || next > file.len() {
             break;
         }
-        at += size;
+        at = next;
         if &file[at - size + 4..at - size + 8] == b"moov" {
             return at;
         }
@@ -337,7 +351,7 @@ static LAST: Mutex<Option<(String, u32, Arc<Clip>)>> = Mutex::new(None);
 
 /// Fetches the clip at `url` (an HLS playlist), in the rendition for `side` px.
 pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Result<Arc<Clip>> {
-    if let Some((_, _, clip)) = LAST.lock().unwrap().as_ref().filter(|(u, s, _)| u == url && *s == side) {
+    if let Some((_, _, clip)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(u, s, _)| u == url && *s == side) {
         return Ok(clip.clone());
     }
     let base = url::Url::parse(url)?;
@@ -364,7 +378,7 @@ pub async fn load(http: &reqwest::Client, url: &str, side: u32) -> anyhow::Resul
     };
     log::info!("animated cover: {} file(s), {} KB", files.len(), out.iter().map(Vec::len).sum::<usize>() / 1024);
     let clip = Arc::new(Clip { init, segments: out });
-    *LAST.lock().unwrap() = Some((url.to_owned(), side, clip.clone()));
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_owned(), side, clip.clone()));
     Ok(clip)
 }
 

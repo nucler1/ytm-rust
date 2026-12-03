@@ -369,7 +369,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
     // An episode names its show where a song names its artists.
     if !show_links(detail).is_empty() {
         let t = episode_row(r).filter(|_| podcasts)?;
-        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t) });
+        return Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None });
     }
     let mut t = list_item(r)?;
     // These rows lead with their kind ("Song • Daft Punk • 401M plays"), in the language
@@ -384,7 +384,7 @@ fn suggested_hit(r: &Value, podcasts: bool) -> Option<Card> {
             t.artists.remove(0);
         }
     }
-    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t) })
+    Some(Card { title: t.title.clone(), subtitle: subtitle(), thumbs: t.thumbs.clone(), round: false, links: t.artists.clone(), target: Target::Song(t), album: None })
 }
 
 fn parse_suggestions(v: &Value) -> Vec<Suggestion> {
@@ -823,6 +823,7 @@ fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
         id: id.to_owned(),
         is_album: true,
         save_id,
+        mix: mix(h),
         title,
         subtitle,
         artists,
@@ -909,6 +910,7 @@ fn parse_library_songs(v: &Value) -> (Collection, Option<String>) {
         id: LIBRARY_SONGS.to_owned(),
         is_album: false,
         save_id: None,
+        mix: None,
         title: String::new(),
         subtitle: String::new(),
         artists: Vec::new(),
@@ -955,6 +957,7 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
             id: id.to_owned(),
             is_album: false,
             save_id: None,
+            mix: mix(h),
             title: text(&h["title"])?,
             subtitle: sub.join(" • "),
             count,
@@ -1002,6 +1005,16 @@ fn header(two: &Value) -> Option<&Value> {
     [&c["musicResponsiveHeaderRenderer"], &c["musicEditablePlaylistDetailHeaderRenderer"]["header"]["musicResponsiveHeaderRenderer"]]
         .into_iter()
         .find(|h| !h.is_null())
+}
+
+/// The list's own mix from its header's menu (Start mix: "RDAMPL" and the list's id),
+/// found by its id rather than its label, which is in the app's language. Liked Music,
+/// Library › Songs and uploads have none.
+fn mix(h: &Value) -> Option<String> {
+    arr(&h["buttons"]).iter().flat_map(|b| arr(&b["menuRenderer"]["items"])).find_map(|i| {
+        let id = i["menuNavigationItemRenderer"]["navigationEndpoint"]["watchPlaylistEndpoint"]["playlistId"].as_str()?;
+        id.starts_with("RDAMPL").then(|| id.to_owned())
+    })
 }
 
 /// Your own playlists have the editable header.
@@ -1089,6 +1102,7 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
         subscribers,
         subscribed: sub["subscribed"].as_bool().unwrap_or(false),
         channel_id: sub["channelId"].as_str().map(str::to_owned),
+        mix: h["startRadioButton"]["buttonRenderer"]["navigationEndpoint"]["watchEndpoint"]["playlistId"].as_str().map(str::to_owned),
         asked: std::time::Instant::now(),
         description: text(&h["description"]),
         top: Vec::new(),
@@ -1332,13 +1346,50 @@ fn first_string(v: &Value, key: &str) -> Option<String> {
     }
 }
 
-pub async fn radio(api: &Api, video_id: &str, auth: bool, limit: usize) -> anyhow::Result<Vec<Track>> {    let body = json!({
-        "playlistId": format!("RDAMVM{video_id}"),
-        "params": "wAEB8gECeAE%3D",
-        "enablePersistentPlaylistPanel": true,
-        "isAudioOnly": true,
-        "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
-    });
+/// One line of a song's credits: a role as YouTube Music names it ("Written by", in the
+/// song info language) and who.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Credit {
+    pub role: String,
+    pub names: Vec<String>,
+}
+
+/// A song's credits, as YouTube Music's "View song credits" shows them. Empty when it has
+/// none: music videos and other uploads don't, only songs.
+pub async fn credits(api: &Api, video_id: &str) -> anyhow::Result<Vec<Credit>> {
+    match api.call("browse", json!({ "browseId": format!("MPTC{video_id}") }), false).await {
+        // What it has no credits page for, YouTube Music says isn't there.
+        Err(e) if e.downcast_ref::<crate::ytmapi::ApiError>().is_some_and(|a| a.status == 404) => Ok(Vec::new()),
+        r => Ok(parse_credits(&r?)),
+    }
+}
+
+/// The credits dialog's sections, each a role and its names, one per line.
+fn parse_credits(v: &Value) -> Vec<Credit> {
+    let Some(dialog) = find_key(v, "dismissableDialogRenderer") else { return Vec::new() };
+    arr(&dialog["sections"])
+        .iter()
+        .filter_map(|s| {
+            let s = &s["dismissableDialogContentSectionRenderer"];
+            let names: Vec<String> = text(&s["subtitle"])?.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            (!names.is_empty()).then(|| Credit { role: text(&s["title"]).unwrap_or_default(), names })
+        })
+        .collect()
+}
+
+/// A song's radio, or with `mix` a list's own (an album's, playlist's or artist's, from
+/// its page), as YouTube Music's Start mix plays it.
+pub async fn radio(api: &Api, video_id: &str, mix: Option<&str>, auth: bool, limit: usize) -> anyhow::Result<Vec<Track>> {
+    let body = match mix {
+        Some(mix) => json!({ "playlistId": mix, "params": "wAEB", "enablePersistentPlaylistPanel": true, "isAudioOnly": true }),
+        None => json!({
+            "playlistId": format!("RDAMVM{video_id}"),
+            "params": "wAEB8gECeAE%3D",
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        }),
+    };
     let v = api.call("next", body, auth).await?;
     let panel = &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]
         ["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"];
@@ -1769,7 +1820,7 @@ fn upload_row(r: &Value) -> Option<Track> {
         confirm["confirmButton"]["buttonRenderer"]["command"]["musicDeletePrivatelyOwnedEntityCommand"]["entityId"].as_str()
     });
     if let Some(e) = entity {
-        UPLOAD_ENTITIES.lock().unwrap().insert(t.id.clone(), e.to_owned());
+        UPLOAD_ENTITIES.lock().unwrap_or_else(|e| e.into_inner()).insert(t.id.clone(), e.to_owned());
     }
     Some(t)
 }
@@ -1780,7 +1831,7 @@ static UPLOAD_ENTITIES: std::sync::LazyLock<std::sync::Mutex<std::collections::H
 
 /// What deletes `video_id` from the account's uploads, if it's one of them.
 pub fn upload_entity(video_id: &str) -> Option<String> {
-    UPLOAD_ENTITIES.lock().unwrap().get(video_id).cloned()
+    UPLOAD_ENTITIES.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned()
 }
 
 /// "2020", or with the mark some languages write after it ("2020年", "2020년").
@@ -1813,6 +1864,7 @@ fn parse_upload_album(v: &Value, id: &str) -> Option<(Collection, Option<String>
         is_album: true,
         // Not one to save to the library: it's in your uploads.
         save_id: None,
+        mix: None,
         title,
         subtitle,
         artists,
@@ -1845,6 +1897,7 @@ fn parse_upload_artist(v: &Value, id: &str) -> Option<(ArtistPage, Option<String
         subscribers: None,
         subscribed: false,
         channel_id: None,
+        mix: None,
         asked: std::time::Instant::now(),
         description: None,
         top,
@@ -2068,6 +2121,44 @@ pub async fn add_videos(api: &Api, playlist_id: &str, video_ids: &[String], dupl
     Ok(true)
 }
 
+/// The account's playlists that have the song, as youtube.com's "Save to playlist" ticks
+/// them: one request for all of them. YouTube Music's own answer lists the playlists but
+/// not which have the song; youtube.com's says, for the same account and playlists. It
+/// catches up with an edit some seconds after it's made.
+pub async fn playlists_with(api: &Api, video_id: &str) -> anyhow::Result<HashSet<String>> {
+    let body = json!({"videoIds": [video_id], "excludeWatchLater": true});
+    let value = api.call_youtube_signed_in("playlist/get_add_to_playlist", body).await?;
+    playlists_holding(&value).ok_or_else(|| anyhow::anyhow!("YouTube didn't list the playlists"))
+}
+
+/// The playlists `playlist/get_add_to_playlist` ticks, by id (no "VL"); `None` when it
+/// lists none at all, which is no answer.
+fn playlists_holding(value: &Value) -> Option<HashSet<String>> {
+    fn options<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(m) => match m.get("playlistAddToOptionRenderer") {
+                Some(o) => out.push(o),
+                None => m.values().for_each(|x| options(x, out)),
+            },
+            Value::Array(a) => a.iter().for_each(|x| options(x, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    options(value, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    Some(
+        found
+            .into_iter()
+            .filter(|o| o["containsSelectedVideos"].as_str() == Some("ALL"))
+            .filter_map(|o| o["playlistId"].as_str())
+            .map(|id| id.strip_prefix("VL").unwrap_or(id).to_owned())
+            .collect(),
+    )
+}
+
 /// A refused add that offers to add the songs anyway (a toast for one, a dialog for
 /// more): that offer is the same add with the check skipped, in any language.
 fn asks_about_duplicates(answer: &Value) -> bool {
@@ -2075,6 +2166,7 @@ fn asks_about_duplicates(answer: &Value) -> bool {
 }
 
 pub async fn edit_playlist(api: &Api, id: &str, title: &str, description: &str, privacy: Option<&str>) -> anyhow::Result<()> {
+    let id = id.strip_prefix("VL").unwrap_or(id);
     let mut actions = vec![
         json!({"action": "ACTION_SET_PLAYLIST_NAME", "playlistName": title}),
         json!({"action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description}),
@@ -2088,6 +2180,7 @@ pub async fn edit_playlist(api: &Api, id: &str, title: &str, description: &str, 
 
 /// Make an uploaded picture (`Session::upload_playlist_cover`'s id) a playlist's cover.
 pub async fn set_playlist_cover(api: &Api, id: &str, blob: &str) -> anyhow::Result<()> {
+    let id = id.strip_prefix("VL").unwrap_or(id);
     let image = json!({"imageKey": {"type": "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL", "name": "studio_square_thumbnail"}, "playlistScottyEncryptedBlobId": blob});
     write(api, "browse/edit_playlist", json!({"playlistId": id, "actions": [{"action": "ACTION_SET_CUSTOM_THUMBNAIL", "addedCustomThumbnail": image}]})).await?;
     Ok(())
@@ -2095,14 +2188,22 @@ pub async fn set_playlist_cover(api: &Api, id: &str, blob: &str) -> anyhow::Resu
 
 /// Take a playlist's own picture off, back to YouTube Music's cover.
 pub async fn remove_playlist_cover(api: &Api, id: &str) -> anyhow::Result<()> {
+    let id = id.strip_prefix("VL").unwrap_or(id);
     let image = json!({"type": "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL", "name": "studio_square_thumbnail"});
     write(api, "browse/edit_playlist", json!({"playlistId": id, "actions": [{"action": "ACTION_REMOVE_CUSTOM_THUMBNAIL", "deletedCustomThumbnail": image}]})).await?;
     Ok(())
 }
 
-/// Take entries out of a playlist, `(videoId, setVideoId)` pairs, in one request.
+/// Take entries out of a playlist, `(videoId, setVideoId)` pairs, in one request. Without
+/// a setVideoId (an empty one), the song goes, wherever it is in the playlist.
 pub async fn remove_videos(api: &Api, playlist_id: &str, items: &[(String, String)]) -> anyhow::Result<()> {
-    let actions: Vec<Value> = items.iter().map(|(v, set)| json!({"action": "ACTION_REMOVE_VIDEO", "removedVideoId": v, "setVideoId": set})).collect();
+    let actions: Vec<Value> = items
+        .iter()
+        .map(|(v, set)| match set.is_empty() {
+            true => json!({"action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": v}),
+            false => json!({"action": "ACTION_REMOVE_VIDEO", "removedVideoId": v, "setVideoId": set}),
+        })
+        .collect();
     write(api, "browse/edit_playlist", json!({"playlistId": playlist_id, "actions": actions})).await?;
     Ok(())
 }
@@ -2296,6 +2397,17 @@ fn shelf(s: &Value) -> Option<Shelf> {
     (!empty).then_some(Shelf { title, strapline, strap_thumb, own, kind })
 }
 
+/// The album a menu's Go to album opens: a song card's only mention of its album.
+fn menu_album(menu: &Value) -> Option<String> {
+    // Read as a row's album link is: the item carries its navigation as a text run does.
+    // The first album item with an id wins, so a broken one ahead of it doesn't hide it.
+    arr(&menu["menuRenderer"]["items"])
+        .iter()
+        .map(|i| &i["menuNavigationItemRenderer"])
+        .filter(|i| page_type(i) == Some("MUSIC_PAGE_TYPE_ALBUM"))
+        .find_map(|i| browse_id(i).filter(|id| !id.is_empty()))
+}
+
 /// A square/round card (album, playlist, artist, or a song shown as a card).
 fn two_row(r: &Value) -> Option<Card> {
     let title = text(&r["title"])?;
@@ -2323,7 +2435,8 @@ fn two_row(r: &Value) -> Option<Card> {
         target(nav)?
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]) })
+    let album = matches!(target, Target::Song(_)).then(|| menu_album(&r["menu"])).flatten();
+    Some(Card { title, subtitle, thumbs, target, round, links: artist_links(&r["subtitle"]), album })
 }
 
 /// What a browse endpoint opens.
@@ -2369,7 +2482,7 @@ fn list_card(r: &Value) -> Option<Card> {
         _ => parts.join(" • "),
     };
     let round = matches!(target, Target::Artist(_));
-    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail) })
+    Some(Card { title, subtitle, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), target, round, links: artist_links(detail), album: None })
 }
 
 /// A podcast episode as Home's Podcasts feed and a show's page list it: its show stands
@@ -2405,12 +2518,13 @@ fn spoken_duration(s: &str) -> Option<u32> {
     let (mut total, mut any) = (0u32, false);
     while let (Some(n), Some(unit)) = (words.next(), words.next()) {
         let n: u32 = n.parse().ok()?;
-        total += n * match unit.trim_end_matches('.') {
-            "hr" | "hrs" | "hour" | "hours" | "h" | "Std" | "時間" | "시간" | "ч" => 3600,
+        let mul = match unit.trim_end_matches('.') {
+            "hr" | "hrs" | "hour" | "hours" | "h" | "Std" | "時間" | "시간" | "ч" => 3600u32,
             "min" | "mins" | "Min" | "分" | "분" | "мин" => 60,
             "sec" | "secs" | "s" | "Sek" | "秒" | "초" | "сек" => 1,
             _ => return None,
         };
+        total = total.checked_add(n.checked_mul(mul)?)?;
         any = true;
     }
     any.then_some(total)
@@ -2481,11 +2595,11 @@ fn list_item(r: &Value) -> Option<Track> {
                 match name.trim() {
                     "•" => in_artists = false,
                     _ if joins_names(column, i) => {}
-                    "Song" | "Video" | "Episode" if i == 0 => {}
+                    "Song" | "Video" | "Episode" if i == 0 && kind.is_none() => {}
                     n if kind.is_none_or(|k| k == "MUSIC_PAGE_TYPE_ARTIST" || k == "MUSIC_PAGE_TYPE_USER_CHANNEL") && !looks_like_duration(n) && !n.ends_with(" plays") => {
                         artists.push(Link { name: n.to_owned(), id: id.clone() })
                     }
-                    _ => {}
+                    _ => in_artists = false,
                 }
                 if in_artists {
                     continue;
@@ -2589,7 +2703,7 @@ fn looks_like_duration(s: &str) -> bool {
 }
 
 fn parse_duration(s: &str) -> Option<u32> {
-    s.split(':').try_fold(0u32, |acc, p| Some(acc * 60 + p.trim().parse::<u32>().ok()?))
+    s.split(':').try_fold(0u32, |acc, p| acc.checked_mul(60)?.checked_add(p.trim().parse::<u32>().ok()?))
 }
 
 /// "3.6B plays", "40.1M", "12K subscribers", and as other languages write them ("再生回数
@@ -2725,6 +2839,15 @@ mod tests {
         assert!(asks_about_duplicates(&dialog));
         assert!(!asks_about_duplicates(&json!({"status": "STATUS_FAILED", "actions": []})));
         assert!(!asks_about_duplicates(&json!({"status": "STATUS_SUCCEEDED", "actions": [{"addToToastAction": {}}]})));
+    }
+
+    #[test]
+    fn the_playlists_ticked_for_a_song_are_the_ones_holding_it() {
+        let option = |id: &str, has: &str| json!({"playlistAddToOptionRenderer": {"playlistId": id, "containsSelectedVideos": has}});
+        let answer = json!({"contents": [{"addToPlaylistRenderer": {"playlists": [option("PLa", "ALL"), option("VLPLb", "ALL"), option("PLc", "NONE")]}}]});
+        assert_eq!(playlists_holding(&answer), Some(HashSet::from(["PLa".to_owned(), "PLb".to_owned()])));
+        // Listing none at all isn't an answer: the dialog can't tell which to tick.
+        assert_eq!(playlists_holding(&json!({"contents": []})), None);
     }
 
     #[test]
@@ -3339,7 +3462,8 @@ mod tests {
                 "title": {"runs": [{"text": "After Hours"}]},
                 "subtitle": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "2020"}]},
                 "straplineTextOne": {"runs": [{"text": "The Weeknd", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCw"}}}]},
-                "buttons": [{"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_x"}}}}]
+                "buttons": [{"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "OLAK5uy_x"}}}},
+                    {"menuRenderer": {"items": [{"menuNavigationItemRenderer": {"navigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "RDAMPLOLAK5uy_x"}}}}]}}]
             }}]}}}}],
             "secondaryContents": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": [serde_json::from_str::<Value>(ALBUM_ROW).unwrap()]}}]}}
         }}});
@@ -3347,6 +3471,7 @@ mod tests {
         assert!(videos.is_empty());
         assert_eq!(a.subtitle, "Album • The Weeknd • 2020");
         assert_eq!(a.save_id.as_deref(), Some("OLAK5uy_x"));
+        assert_eq!(a.mix.as_deref(), Some("RDAMPLOLAK5uy_x"));
         let t = &a.tracks[0];
         assert_eq!(t.artists[0].name, "The Weeknd");
         assert_eq!(t.album.as_ref().and_then(|l| l.id.as_deref()), Some("MPREb_x"));
@@ -3646,6 +3771,62 @@ mod tests {
         shelf.finish(Some(parse_artist_releases(&last, Some("PAGE2")).unwrap()), &link);
         assert!(matches!(shelf.load, ArtistReleaseLoad::Exhausted));
         assert!(shelf.start().is_none());
+    }
+
+    #[test]
+    fn song_credits() {
+        let section = |title: &str, names: &[&str]| {
+            let mut runs = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                if i > 0 {
+                    runs.push(json!({"text": "\n"}));
+                }
+                runs.push(json!({"text": n}));
+            }
+            json!({"dismissableDialogContentSectionRenderer": {"title": {"runs": [{"text": title}]}, "subtitle": {"runs": runs}}})
+        };
+        let v = json!({"onResponseReceivedActions": [{"openPopupAction": {"popup": {"dismissableDialogRenderer": {
+            "title": "Song credits",
+            "metadata": {"musicMultiRowListItemRenderer": {"title": {"runs": [{"text": "Hello"}]}}},
+            "sections": [section("Performed by", &["Oasis"]), section("Written by", &["Gary Glitter", "Mike Leander", "Noel Gallagher"]), section("Empty", &[])]
+        }}}}]});
+        assert_eq!(parse_credits(&v), vec![
+            Credit { role: "Performed by".into(), names: vec!["Oasis".into()] },
+            Credit { role: "Written by".into(), names: vec!["Gary Glitter".into(), "Mike Leander".into(), "Noel Gallagher".into()] },
+        ]);
+        // A music video's dialog: the video, and no sections.
+        let video = json!({"onResponseReceivedActions": [{"openPopupAction": {"popup": {"dismissableDialogRenderer": {"title": "Song credits"}}}}]});
+        assert!(parse_credits(&video).is_empty());
+        assert!(parse_credits(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn lists_and_artists_have_their_own_mix() {
+        // A playlist's or album's header menu: Shuffle play (the list itself), Share, Start mix.
+        let item = |list: Option<&str>| json!({"menuNavigationItemRenderer": {"navigationEndpoint": match list {
+            Some(l) => json!({"watchPlaylistEndpoint": {"playlistId": l, "params": "wAEB"}}),
+            None => json!({"shareEntityEndpoint": {}}),
+        }}});
+        let buttons = json!([
+            {"musicPlayButtonRenderer": {"playNavigationEndpoint": {"watchPlaylistEndpoint": {"playlistId": "PLx"}}}},
+            {"menuRenderer": {"items": [item(Some("PLx")), item(None), item(Some("RDAMPLPLx"))]}}
+        ]);
+        assert_eq!(mix(&json!({"buttons": buttons})).as_deref(), Some("RDAMPLPLx"));
+        // Liked Music's has no Start mix.
+        assert_eq!(mix(&json!({"buttons": [{"menuRenderer": {"items": [item(Some("LM"))]}}]})), None);
+        assert_eq!(mix(&json!({})), None);
+
+        let page = json!({"contents": {"twoColumnBrowseResultsRenderer": {
+            "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicResponsiveHeaderRenderer": {
+                "title": {"runs": [{"text": "Mix"}]}, "buttons": buttons
+            }}]}}}}]
+        }}});
+        assert_eq!(parse_playlist(&page, "PLx").unwrap().0.mix.as_deref(), Some("RDAMPLPLx"));
+
+        let artist = |button: Value| json!({"header": {"musicImmersiveHeaderRenderer": {"title": {"runs": [{"text": "Metallica"}]}, "startRadioButton": button}}});
+        let radio = json!({"buttonRenderer": {"navigationEndpoint": {"watchEndpoint": {"playlistId": "RDEMx", "videoId": "v", "params": "wAEB"}}}});
+        assert_eq!(parse_artist(&artist(radio), "UCa").unwrap().mix.as_deref(), Some("RDEMx"));
+        assert_eq!(parse_artist(&artist(Value::Null), "UCa").unwrap().mix, None);
     }
 
     #[test]
@@ -4130,6 +4311,40 @@ mod tests {
             let found = searched_song(&api, &v, false).await.unwrap();
             println!("{} -> {:?}", v.title, found.as_ref().map(|s| (&s.id, &s.title, s.artist_line(), s.duration)));
         }
+    }
+
+    /// A song card names its artists but not its album: the album is in its menu's Go to
+    /// album, as signed-in Home sends it.
+    #[test]
+    fn a_song_card_takes_its_album_from_its_menu() {
+        let nav = |text: &str, id: &str, page: &str| json!({"menuNavigationItemRenderer": {"text": {"runs": [{"text": text}]},
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": page}}}}}});
+        let mut card = json!({"title": {"runs": [{"text": "Dragonborn"}]}, "subtitle": {"runs": [{"text": "Song"}, {"text": " • "}, {"text": "Some Artist"}]},
+            "navigationEndpoint": {"watchEndpoint": {"videoId": "x"}},
+            "menu": {"menuRenderer": {"items": [
+                {"menuNavigationItemRenderer": {"text": {"runs": [{"text": "Start mix"}]}, "navigationEndpoint": {"watchEndpoint": {"videoId": "x"}}}},
+                nav("Go to album", "MPREb_D32wLKu0KkV", "MUSIC_PAGE_TYPE_ALBUM"),
+                nav("Go to artist", "UCX2o_n4Jq2zLqlKDGga2ANw", "MUSIC_PAGE_TYPE_ARTIST"),
+                nav("View song credits", "MPTCrjFF6Jzb0A4", "MUSIC_PAGE_TYPE_TRACK_CREDITS"),
+            ]}}});
+        let c = two_row(&card).unwrap();
+        assert_eq!(c.album.as_deref(), Some("MPREb_D32wLKu0KkV"));
+        // The song itself still names no album: there's no name for it.
+        assert!(matches!(&c.target, Target::Song(t) if t.album.is_none()));
+        // A video's menu has no Go to album.
+        card["menu"]["menuRenderer"]["items"].as_array_mut().unwrap().remove(1);
+        assert_eq!(two_row(&card).unwrap().album, None);
+    }
+
+    /// An album item with no id, or an empty one, doesn't hide a good one after it.
+    #[test]
+    fn a_menu_album_skips_a_broken_album_item() {
+        let album = |id: Value| json!({"menuNavigationItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": id,
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}});
+        let menu = |items: Vec<Value>| json!({"menuRenderer": {"items": items}});
+        assert_eq!(menu_album(&menu(vec![album(json!("")), album(json!("MPREb_good"))])).as_deref(), Some("MPREb_good"));
+        assert_eq!(menu_album(&menu(vec![album(Value::Null), album(json!("MPREb_good"))])).as_deref(), Some("MPREb_good"));
+        assert_eq!(menu_album(&menu(vec![album(json!(""))])), None);
     }
 
     /// A signed-out search for the music videos of a few songs. Run alone:

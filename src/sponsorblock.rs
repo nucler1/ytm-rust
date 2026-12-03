@@ -21,7 +21,7 @@ impl Segment {
     /// Whether it was marked on a cut of this length (in seconds). One marked on a
     /// longer or shorter upload of the same video would skip the wrong part.
     pub fn fits(&self, duration: f64) -> bool {
-        self.video_duration <= 0.0 || (self.video_duration - duration).abs() < 3.0
+        duration.is_finite() && (self.video_duration <= 0.0 || (self.video_duration - duration).abs() < 3.0)
     }
 }
 
@@ -49,7 +49,7 @@ struct Raw {
 pub async fn segments(http: &reqwest::Client, video_id: &str) -> anyhow::Result<Vec<Segment>> {
     let hash = Sha256::digest(video_id.as_bytes());
     let url = url::Url::parse_with_params(&format!("{API}/{:02x}{:02x}", hash[0], hash[1]), [("categories", CATEGORIES), ("actionType", "skip")])?;
-    let resp = http.get(url).send().await?;
+    let resp = http.get(url).timeout(std::time::Duration::from_secs(10)).send().await?;
     // No video with that prefix has any.
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Vec::new());
@@ -59,7 +59,14 @@ pub async fn segments(http: &reqwest::Client, video_id: &str) -> anyhow::Result<
         .into_iter()
         .filter(|v| v.video_id == video_id)
         .flat_map(|v| v.segments)
-        .filter(|s| s.action == "skip" && s.segment[1] > s.segment[0] + 0.5)
+        .filter(|s| {
+            s.action == "skip"
+                && s.segment[0].is_finite()
+                && s.segment[1].is_finite()
+                && s.duration.is_finite()
+                && s.segment[0] >= 0.0
+                && s.segment[1] > s.segment[0] + 0.5
+        })
         .map(|s| Segment { start: s.segment[0], end: s.segment[1], video_duration: s.duration })
         .collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start));

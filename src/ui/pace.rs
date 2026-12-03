@@ -39,7 +39,7 @@ pub(super) fn frame(ctx: &egui::Context) {
         Some(hz) => Some(Duration::from_secs_f64(1.0 / hz)),
         None => crate::fullscreen::refresh_rate().map(|hz| Duration::from_secs_f64(0.9 / hz)),
     };
-    let mut st = STATE.lock().unwrap();
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let p = st.get_or_insert_with(|| Pace { last: now, gap: gap(), gap_checked: now, window: now, frames: 0, worst: Duration::ZERO });
     // The window may have moved to a screen with another refresh rate.
@@ -71,6 +71,6 @@ pub(super) fn frame(ctx: &egui::Context) {
 /// the moment it's asked, partway through the frame, so a whole frame's work and the
 /// drawing would add to it and miss the screen's refresh.
 pub(super) fn repaint_after(ctx: &egui::Context, gap: Duration) {
-    let began = STATE.lock().unwrap().as_ref().map_or_else(Instant::now, |p| p.last);
+    let began = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Instant::now, |p| p.last);
     ctx.request_repaint_after(gap.saturating_sub(began.elapsed()));
 }

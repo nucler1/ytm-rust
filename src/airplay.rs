@@ -71,10 +71,10 @@ static DAEMON: Mutex<Option<mdns_sd::ServiceDaemon>> = Mutex::new(None);
 pub fn set_allowed(on: bool) {
     ALLOWED.store(on, Ordering::Relaxed);
     if !on {
-        if let Some(d) = DAEMON.lock().unwrap().take() {
+        if let Some(d) = DAEMON.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = d.shutdown();
         }
-        SPEAKERS.lock().unwrap().clear();
+        SPEAKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         BROWSING.store(false, Ordering::Relaxed);
     }
 }
@@ -95,11 +95,26 @@ pub fn discover() {
                 return;
             }
         };
-        *DAEMON.lock().unwrap() = Some(daemon.clone());
+        {
+            let mut slot = DAEMON.lock().unwrap_or_else(|e| e.into_inner());
+            if !ALLOWED.load(Ordering::Relaxed) {
+                let _ = daemon.shutdown();
+                BROWSING.store(false, Ordering::Relaxed);
+                return;
+            }
+            if slot.is_some() {
+                let _ = daemon.shutdown();
+                return;
+            }
+            *slot = Some(daemon.clone());
+        }
         let events = match daemon.browse(SERVICE) {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("airplay: can't look for speakers: {e}");
+                *DAEMON.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                BROWSING.store(false, Ordering::Relaxed);
+                let _ = daemon.shutdown();
                 return;
             }
         };
@@ -120,7 +135,7 @@ pub fn discover() {
                             buffered: features(txt("ft").or(txt("features"))) & (1 << 40) != 0,
                             auth_setup: txt("et").is_some_and(|et| et.split(',').any(|v| v.trim() == "4")),
                         });
-                    let mut all = SPEAKERS.lock().unwrap();
+                    let mut all = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner());
                     // Turned off meanwhile: the speakers were just forgotten.
                     if !ALLOWED.load(Ordering::Relaxed) {
                         break;
@@ -139,7 +154,7 @@ pub fn discover() {
                     }
                 }
                 mdns_sd::ServiceEvent::ServiceRemoved(_, fullname) => {
-                    SPEAKERS.lock().unwrap().remove(&fullname);
+                    SPEAKERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&fullname);
                 }
                 _ => {}
             }
@@ -155,7 +170,7 @@ pub fn discover() {
 
 /// The speakers on the network, by name.
 pub fn speakers() -> Vec<Speaker> {
-    let mut all: Vec<Speaker> = SPEAKERS.lock().unwrap().values().cloned().collect();
+    let mut all: Vec<Speaker> = SPEAKERS.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     all.sort_by_key(|s| s.name.to_lowercase());
     all
 }

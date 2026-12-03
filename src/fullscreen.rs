@@ -217,7 +217,7 @@ mod imp {
     pub fn set(on: bool) -> bool {
         let Some(&h) = WINDOW.get() else { return false };
         let hwnd = HWND(h as *mut _);
-        let mut saved = SAVED.lock().unwrap();
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         if on == saved.is_some() {
             return true;
         }

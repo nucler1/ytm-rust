@@ -100,13 +100,21 @@ async fn fetch(http: &reqwest::Client, bin: &Path, repo: &str, asset: &str) -> a
     let got = format!("{:x}", Sha256::digest(&bytes));
     anyhow::ensure!(got == want, "{asset}'s SHA-256 is {got}, not {want}");
     let tmp = bin.with_extension("part");
-    std::fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&tmp, bin)?;
+    let bin_owned = bin.to_owned();
+    let bytes_vec = bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        std::fs::write(&tmp, &bytes_vec)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&bin_owned);
+        std::fs::rename(&tmp, &bin_owned)?;
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -172,8 +180,10 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
 /// when there's no Node or Deno on the `PATH` for it to find.
 fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
     // Unique name per call; removed on every exit path by the guard below.
+    static JAR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = JAR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let jar = data_dir.join(format!("cookies-{nonce}.txt"));
+    let jar = data_dir.join(format!("cookies-{nonce}-{seq}.txt"));
     struct Remove<'a>(&'a Path);
     impl Drop for Remove<'_> {
         fn drop(&mut self) {
@@ -184,7 +194,11 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
     let mut txt = String::from("# Netscape HTTP Cookie File\n");
     for kv in cookie.split(';') {
         if let Some((k, v)) = kv.trim().split_once('=') {
-            txt.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
+            let k = k.replace(['\r', '\n', '\t'], "");
+            let v = v.replace(['\r', '\n', '\t'], "");
+            if !k.is_empty() {
+                txt.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
+            }
         }
     }
     std::fs::write(&jar, txt)?;
@@ -221,14 +235,15 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
     // A stuck run (yt-dlp or its Node child hung on the network) would leave the song
     // buffering for good: give it a minute and a half, then end its process tree.
     let child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-    let (pid, done) = (child.id(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let pid = child.id();
+    let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let watch = done.clone();
     std::thread::spawn(move || {
-        for _ in 0..90 {
-            std::thread::sleep(Duration::from_secs(1));
-            if watch.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
+        let (lock, cv) = &*watch;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv.wait_timeout_while(guard, Duration::from_secs(90), |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
         }
         log::warn!("yt-dlp took too long; stopping it");
         #[cfg(windows)]
@@ -246,7 +261,11 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
         }
     });
     let out = child.wait_with_output();
-    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    {
+        let (lock, cv) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
     let out = out?;
     let err = String::from_utf8_lossy(&out.stderr);
     // What yt-dlp warns about goes in the log: a sign-in it doesn't accept is only a

@@ -133,6 +133,9 @@ pub fn discover() {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("cast: can't look for speakers: {e}");
+                *lock(&DAEMON) = None;
+                BROWSING.store(false, Ordering::Relaxed);
+                let _ = daemon.shutdown();
                 return;
             }
         };

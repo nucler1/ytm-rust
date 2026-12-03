@@ -341,7 +341,7 @@ pub fn file_light() -> Option<bool> {
 pub fn file_theme(path: &std::path::Path) -> FileTheme {
     use std::time::{Duration, Instant};
     static THEME: std::sync::Mutex<Option<(Instant, FileTheme)>> = std::sync::Mutex::new(None);
-    let mut cached = THEME.lock().unwrap();
+    let mut cached = THEME.lock().unwrap_or_else(|e| e.into_inner());
     match *cached {
         Some((at, t)) if at.elapsed() < Duration::from_secs(2) => t,
         _ => {
@@ -470,7 +470,7 @@ impl Appearance {
 fn system_light() -> Option<bool> {
     use std::time::{Duration, Instant};
     static MODE: std::sync::Mutex<Option<(Instant, Option<bool>)>> = std::sync::Mutex::new(None);
-    let mut cached = MODE.lock().unwrap();
+    let mut cached = MODE.lock().unwrap_or_else(|e| e.into_inner());
     match *cached {
         Some((at, m)) if at.elapsed() < Duration::from_secs(2) => m,
         _ => {
@@ -618,7 +618,7 @@ pub fn system_accent() -> Option<Color32> {
     use std::time::{Duration, Instant};
     type Shades = Option<[Color32; 2]>;
     static ACCENT: std::sync::Mutex<Option<(Instant, Shades)>> = std::sync::Mutex::new(None);
-    let mut cached = ACCENT.lock().unwrap();
+    let mut cached = ACCENT.lock().unwrap_or_else(|e| e.into_inner());
     let shades = match *cached {
         Some((at, c)) if at.elapsed() < Duration::from_secs(2) => c,
         _ => {
@@ -635,7 +635,7 @@ pub fn system_accent() -> Option<Color32> {
 pub fn file_accent(path: &std::path::Path) -> Option<Color32> {
     use std::time::{Duration, Instant};
     static ACCENT: std::sync::Mutex<Option<(Instant, Option<Color32>)>> = std::sync::Mutex::new(None);
-    let mut cached = ACCENT.lock().unwrap();
+    let mut cached = ACCENT.lock().unwrap_or_else(|e| e.into_inner());
     match *cached {
         Some((at, c)) if at.elapsed() < Duration::from_secs(2) => c,
         _ => {
@@ -1120,21 +1120,21 @@ impl Face {
 }
 
 pub fn set_font_choice(name: &str) {
-    *FONT_CHOICE.write().unwrap() = name.to_owned();
+    *FONT_CHOICE.write().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
 }
 
 pub fn font_choice() -> String {
-    FONT_CHOICE.read().unwrap().clone()
+    FONT_CHOICE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Whether the listener's font is `name`, without copying it.
 pub fn font_choice_is(name: &str) -> bool {
-    *FONT_CHOICE.read().unwrap() == name
+    *FONT_CHOICE.read().unwrap_or_else(|e| e.into_inner()) == name
 }
 
 /// The font name to draw with where a theme asks for `theme_font`.
 pub fn effective_font(theme_font: &str) -> String {
-    let choice = FONT_CHOICE.read().unwrap();
+    let choice = FONT_CHOICE.read().unwrap_or_else(|e| e.into_inner());
     if choice.is_empty() { theme_font.to_owned() } else { choice.clone() }
 }
 
@@ -1146,10 +1146,10 @@ fn font_key(name: &str) -> &'static str {
         return k;
     }
     let named = |c: &Chosen| c.name.eq_ignore_ascii_case(&name);
-    if CHOICE.read().unwrap().as_ref().is_some_and(named) {
+    if CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(named) {
         return "choice";
     }
-    EXTRAS.read().unwrap().iter().position(named).map_or("inter", |i| EXTRA_KEYS[i])
+    EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().position(named).map_or("inter", |i| EXTRA_KEYS[i])
 }
 
 fn family(key: &str, weight: crate::preset::Weight, size: f32) -> FontId {
@@ -1182,11 +1182,11 @@ pub fn lyric_font_for(name: &str, weight: crate::preset::Weight, size: f32, text
 fn lacks_letters(key: &str, text: &str) -> bool {
     use skrifa::MetadataProvider;
     let face = match key {
-        "choice" => match CHOICE.read().unwrap().as_ref() {
+        "choice" => match CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(c) => c.faces[0],
             None => return false,
         },
-        k if EXTRA_KEYS.contains(&k) => match EXTRA_KEYS.iter().position(|e| *e == k).and_then(|i| EXTRAS.read().unwrap().get(i).map(|c| c.faces[0])) {
+        k if EXTRA_KEYS.contains(&k) => match EXTRA_KEYS.iter().position(|e| *e == k).and_then(|i| EXTRAS.read().unwrap_or_else(|e| e.into_inner()).get(i).map(|c| c.faces[0])) {
             Some(f) => f,
             None => return false,
         },
@@ -1361,17 +1361,17 @@ fn load_choice(ui_font: &str, others: &[&str]) {
     }
     extras.truncate(EXTRA_KEYS.len());
     let name = wanted(&ui_name).then_some(ui_name);
-    if CHOICE.read().unwrap().as_ref().map(|c| &c.name) == name.as_ref() && EXTRAS.read().unwrap().iter().map(|c| &c.name).eq(extras.iter()) {
+    if CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| &c.name) == name.as_ref() && EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|c| &c.name).eq(extras.iter()) {
         return;
     }
     let scan = if name.is_some() || !extras.is_empty() { installed_fonts(|| {}) } else { None };
     let Some(all) = scan else {
-        *CHOICE.write().unwrap() = None;
-        EXTRAS.write().unwrap().clear();
+        *CHOICE.write().unwrap_or_else(|e| e.into_inner()) = None;
+        EXTRAS.write().unwrap_or_else(|e| e.into_inner()).clear();
         return;
     };
-    *CHOICE.write().unwrap() = name.and_then(|n| load_installed(all, n));
-    *EXTRAS.write().unwrap() = extras.into_iter().filter_map(|n| load_installed(all, n)).collect();
+    *CHOICE.write().unwrap_or_else(|e| e.into_inner()) = name.and_then(|n| load_installed(all, n));
+    *EXTRAS.write().unwrap_or_else(|e| e.into_inner()) = extras.into_iter().filter_map(|n| load_installed(all, n)).collect();
 }
 
 fn load_installed(all: &[SysFamily], name: String) -> Option<Chosen> {
@@ -1511,11 +1511,11 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     let ui_key = font_key(ui_font);
     // Installing rebuilds the font atlas; most themes share a UI font, so skip repeats.
     static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>)>> = std::sync::Mutex::new(None);
-    let loaded = CHOICE.read().unwrap().as_ref().map(|c| c.name.clone()).unwrap_or_default();
-    let extras = EXTRAS.read().unwrap().iter().map(|c| c.name.clone()).collect();
+    let loaded = CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.name.clone()).unwrap_or_default();
+    let extras = EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.name.clone()).collect();
     let state = Some((ui_key, loaded, extras));
     {
-        let mut installed = INSTALLED.lock().unwrap();
+        let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         if *installed == state {
             return;
         }
@@ -1553,8 +1553,8 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     // their own 800.
     let mut groups: Vec<(&str, [Face; 5], Option<Face>)> = vec![("inter", INTER.map(Face::of), None)];
     groups.extend(LYRIC_FONTS.iter().map(|(k, w)| (*k, w.map(Face::of), None)));
-    groups.extend(CHOICE.read().unwrap().as_ref().map(|c| ("choice", c.faces, Some(c.extra_bold))));
-    groups.extend(EXTRAS.read().unwrap().iter().zip(EXTRA_KEYS).map(|(c, key)| (key, c.faces, Some(c.extra_bold))));
+    groups.extend(CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| ("choice", c.faces, Some(c.extra_bold))));
+    groups.extend(EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().zip(EXTRA_KEYS).map(|(c, key)| (key, c.faces, Some(c.extra_bold))));
     for (key, faces, _) in &groups {
         let (asc_p, h_p) = em_metrics(faces[0].bytes, faces[0].index).unwrap_or((0.97, 1.21));
         for (w, face) in faces.iter().enumerate() {
@@ -1631,7 +1631,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
 fn shared_bytes(blob: &egui::epaint::text::Blob) -> egui::epaint::text::Blob {
     static SEEN: std::sync::Mutex<Vec<egui::epaint::text::Blob>> = std::sync::Mutex::new(Vec::new());
     let bytes = (**blob).as_ref();
-    let mut seen = SEEN.lock().unwrap();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(b) = seen.iter().find(|b| std::ptr::eq((***b).as_ref(), bytes)) {
         return b.clone();
     }
@@ -1645,7 +1645,7 @@ fn shared_bytes(blob: &egui::epaint::text::Blob) -> egui::epaint::text::Blob {
 fn map(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
     static MAPPED: std::sync::Mutex<Vec<(std::path::PathBuf, &'static [u8])>> = std::sync::Mutex::new(Vec::new());
     let path = std::fs::canonicalize(path).ok()?;
-    let mut mapped = MAPPED.lock().unwrap();
+    let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, bytes)) = mapped.iter().find(|(p, _)| *p == path) {
         return Some(bytes);
     }

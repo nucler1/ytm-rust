@@ -67,7 +67,7 @@ impl Rows {
     /// Where the line for gap `g` goes.
     fn gap_y(&self, g: usize, h: f32, spacing: f32) -> f32 {
         let extra = self.spaced.filter(|&(after, _)| g > after).map_or(0.0, |(_, px)| px);
-        self.top + (g - self.first) as f32 * h + extra - spacing / 2.0
+        self.top + g.saturating_sub(self.first) as f32 * h + extra - spacing / 2.0
     }
 }
 
@@ -288,6 +288,9 @@ fn ghost(ui: &Ui, d: &RowDrag, pointer: Pos2, width: f32) {
 
 /// The gap between rows nearest to `y`, between `lowest` and `end`.
 fn gap_at(y: f32, top: f32, row: f32, lowest: usize, end: usize) -> usize {
+    if row <= 0.0 {
+        return lowest.min(end);
+    }
     (((y - top) / row + 0.5).floor().max(0.0) as usize).clamp(lowest.min(end), end)
 }
 

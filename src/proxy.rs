@@ -172,10 +172,10 @@ static HTTP: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new
 /// The client for YouTube Music and its streams. It's rebuilt when `new_circuit`
 /// picks another exit: pooled connections would otherwise stay on the old one.
 pub fn http() -> reqwest::Client {
-    if let Some(c) = HTTP.read().unwrap().as_ref() {
+    if let Some(c) = HTTP.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return c.clone();
     }
-    HTTP.write().unwrap().get_or_insert_with(|| build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed))).clone()
+    HTTP.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed))).clone()
 }
 
 fn build_for(n: u32) -> reqwest::Client {
@@ -225,7 +225,7 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
         if let Ok(((n, c), _)) = futures_util::future::select_ok(tries.map(Box::pin)).await {
             log::info!("proxy: switched to another exit (circuit {n})");
             CIRCUIT.store(n, Relaxed);
-            *HTTP.write().unwrap() = Some(c);
+            *HTTP.write().unwrap_or_else(|e| e.into_inner()) = Some(c);
             return true;
         }
     }
@@ -313,10 +313,15 @@ pub async fn start_relay() -> anyhow::Result<u16> {
 
 async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
     let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        anyhow::ensure!(head.len() < 8192, "oversized request");
-        head.push(client.read_u8().await?);
-    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !head.ends_with(b"\r\n\r\n") {
+            anyhow::ensure!(head.len() < 8192, "oversized request");
+            head.push(client.read_u8().await?);
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("proxy relay timed out reading request"))??;
     let text = String::from_utf8_lossy(&head);
     let mut first = text.lines().next().unwrap_or_default().split_whitespace();
     let (method, target) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
@@ -443,6 +448,7 @@ async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyho
         [5, 0] => {}
         [5, 2] => {
             let (user, pass) = (percent(p.username()), percent(p.password().unwrap_or_default()));
+            anyhow::ensure!(user.len() <= 255 && pass.len() <= 255, "SOCKS5 username or password exceeds 255 bytes");
             let mut msg = vec![1, user.len() as u8];
             msg.extend(user.as_bytes());
             msg.push(pass.len() as u8);
@@ -453,6 +459,7 @@ async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyho
         }
         _ => anyhow::bail!("the SOCKS proxy wants a sign-in ytm-rs doesn't support"),
     }
+    anyhow::ensure!(host.len() <= 255 || host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok(), "hostname exceeds 255 bytes for SOCKS5");
     s.write_all(&socks5_connect(host, port)).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
@@ -492,7 +499,22 @@ fn socks5_connect(host: &str, port: u16) -> Vec<u8> {
 }
 
 fn percent(s: &str) -> String {
-    url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `HTTPS_PROXY`/`HTTP_PROXY`, which reqwest honours by itself; Listen together reads them here.

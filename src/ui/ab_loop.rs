@@ -24,7 +24,7 @@ pub(crate) struct AbLoop {
 impl AbLoop {
     /// Start at `at`. An end that would come before it, or too soon after, goes.
     fn start_at(&mut self, at: f64) {
-        self.start = at.max(0.0);
+        self.start = if at.is_finite() { at.max(0.0) } else { 0.0 };
         if self.end.is_some_and(|e| e < self.start + MIN_LEN) {
             self.end = None;
         }
@@ -33,6 +33,9 @@ impl AbLoop {
     /// End at `at`. A start that would come after it, or too close before, goes back to
     /// the song's beginning; an end too close to that is no loop at all.
     fn end_at(&mut self, at: f64) {
+        if !at.is_finite() {
+            return;
+        }
         if at < self.start + MIN_LEN {
             self.start = 0.0;
         }
@@ -133,11 +136,12 @@ impl App {
         } else {
             // The position moves at the song's speed, the clock in real time.
             let speed = (self.audio.status.speed() as f64).max(0.1);
-            ctx.request_repaint_after(Duration::from_secs_f64((end - pos) / speed + 0.002));
+            ctx.request_repaint_after(Duration::from_secs_f64(((end - pos) / speed + 0.002).max(0.0)));
         }
     }
 
     pub(super) fn loop_back(&mut self, start: f64) {
+        let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
         self.loop_sought = Some(Instant::now());
         self.seek_to(Duration::from_secs_f64(start));
     }
@@ -154,7 +158,7 @@ pub(super) fn loop_menu(app: &mut App, ui: &Ui, resp: &Response, line: Rect, tot
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        let t = ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) * total;
+        let t = if line.width() > 0.0 { ((p.x - line.left()) / line.width()).clamp(0.0, 1.0) * total } else { pos };
         ui.ctx().data_mut(|d| d.insert_temp(at_id, t));
     }
     let looping = app.ab_loop().is_some();
@@ -237,6 +241,17 @@ mod tests {
         // Too short to loop: no end.
         let mut l = song();
         l.end_at(0.5);
+        assert_eq!(l.end, None);
+    }
+
+    #[test]
+    fn non_finite_points_do_not_poison_loop() {
+        let mut l = song();
+        l.start_at(f64::NAN);
+        assert_eq!(l.start, 0.0);
+        l.end_at(f64::NAN);
+        assert_eq!(l.end, None);
+        l.end_at(f64::INFINITY);
         assert_eq!(l.end, None);
     }
 }

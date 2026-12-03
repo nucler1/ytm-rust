@@ -43,11 +43,17 @@ pub fn unfragment(data: &[u8]) -> Option<Vec<u8>> {
         fragment(at, moof, moov, &mut chunks, &mut durations)?;
     }
     // Each run's samples in one `mdat`: an offset into anything else isn't audio.
-    let len = |c: &Chunk| c.sizes.iter().map(|&s| s as usize).sum::<usize>();
-    if chunks.is_empty() || !chunks.iter().all(|c| mdats.iter().any(|m| m.start <= c.at && c.at + len(c) <= m.end)) {
+    let len = |c: &Chunk| c.sizes.iter().try_fold(0usize, |acc, &s| acc.checked_add(s as usize));
+    if chunks.is_empty()
+        || !chunks.iter().all(|c| {
+            len(c)
+                .and_then(|l| c.at.checked_add(l))
+                .is_some_and(|end| mdats.iter().any(|m| m.start <= c.at && end <= m.end))
+        })
+    {
         return None;
     }
-    let mdat_len: usize = chunks.iter().map(len).sum();
+    let mdat_len: usize = chunks.iter().filter_map(len).sum();
     let media_duration: u64 = durations.iter().map(|&d| d as u64).sum();
     let ftyp = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
     // Offsets in the sample table count from the file's start, after `moov`.
@@ -65,7 +71,8 @@ pub fn unfragment(data: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&((mdat_len + 8) as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
     for c in &chunks {
-        out.extend_from_slice(&data[c.at..c.at + len(c)]);
+        let l = len(c)?;
+        out.extend_from_slice(&data[c.at..c.at + l]);
     }
     Some(out)
 }
@@ -156,7 +163,7 @@ fn fragment(moof_at: usize, moof: &[u8], moov: &[u8], chunks: &mut Vec<Chunk>, d
             o += 4;
         }
         let record = 4 * (flags & 0x700).count_ones() as usize;
-        if o + count.checked_mul(record)? > trun.len() {
+        if o.checked_add(count.checked_mul(record)?)? > trun.len() {
             return None;
         }
         if count == 0 {
@@ -175,7 +182,7 @@ fn fragment(moof_at: usize, moof: &[u8], moov: &[u8], chunks: &mut Vec<Chunk>, d
             sizes.push(take(true, 0)?);
             take(flags & 0x400 != 0, 0)?;
         }
-        let len: usize = sizes.iter().map(|&s| s as usize).sum();
+        let len: usize = sizes.iter().try_fold(0usize, |acc, &s| acc.checked_add(s as usize))?;
         chunks.push(Chunk { at: next, sizes });
         next = next.checked_add(len)?;
     }

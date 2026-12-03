@@ -201,8 +201,8 @@ impl Generator {
             if variation1 <= 0.0 || !variation1.is_finite() {
                 continue;
             }
-            let variation2 = (after - before) * 32.0 / variation1;
-            let corrected = ((bin as i32 * 64) + variation2 as i32) as u16;
+            let variation2 = ((after - before) * 32.0 / variation1).clamp(-64.0, 64.0);
+            let corrected = ((bin as i32 * 64) + variation2 as i32).clamp(0, u16::MAX as i32) as u16;
             let hz = corrected as f32 * (16000.0 / 2.0 / 1024.0 / 64.0);
             let band = match hz as i32 {
                 250..=519 => 0,

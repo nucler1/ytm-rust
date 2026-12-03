@@ -41,8 +41,15 @@ impl Client {
     /// `cache_key` names the song and source; `lang` is the language the lyrics say they're in.
     pub async fn extras(&self, cache_key: &str, lines: &[String], lang: Option<&str>, target: &str) -> Option<Extras> {
         let file = self.dir.join(format!("{}.json", safe_name(&format!("{cache_key}_{target}"))));
-        if let Some(e) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Extras>(&b).ok())
-            && e.roman.len() == lines.len()
+        let file_read = file.clone();
+        let line_count = lines.len();
+        if let Ok(Some(e)) = tokio::task::spawn_blocking(move || {
+            std::fs::read(&file_read)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Extras>(&b).ok())
+                .filter(|e| e.roman.len() == line_count && e.trans.len() == line_count)
+        })
+        .await
         {
             return Some(e);
         }
@@ -113,8 +120,19 @@ impl Client {
         let pick = |table: &[Option<String>], l: &str| uniq.iter().position(|u| *u == l.trim()).and_then(|i| table[i].clone());
         let e = Extras { roman: lines.iter().map(|l| pick(&roman, l)).collect(), trans: lines.iter().map(|l| pick(&trans, l)).collect() };
         if complete {
-            let _ = std::fs::create_dir_all(&self.dir);
-            let _ = std::fs::write(&file, serde_json::to_vec(&e).unwrap_or_default());
+            let dir = self.dir.clone();
+            let bytes = serde_json::to_vec(&e).unwrap_or_default();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&dir);
+                let tmp = file.with_extension("json.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+                    let _ = std::fs::remove_file(&file);
+                    if std::fs::rename(&tmp, &file).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            })
+            .await;
         }
         Some(e)
     }

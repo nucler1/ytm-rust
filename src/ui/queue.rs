@@ -97,6 +97,7 @@ pub struct Saved {
     entries: Vec<Entry>,
     elsewhere: std::collections::HashSet<String>,
     index: Option<usize>,
+    queued: usize,
     fill: Option<QueueFill>,
     /// Shuffle as it was: the order to go back to.
     unshuffled: Option<Vec<String>>,
@@ -167,6 +168,7 @@ impl Queue {
         }
         self.fill = fill;
         self.index = Some(start.min(tracks.len() - 1));
+        self.queued = 0;
         self.entries = tracks.into_iter().map(Entry::from).collect();
         self.elsewhere.clear();
         self.unshuffled = None;
@@ -192,6 +194,7 @@ impl Queue {
         let track = cur.track.clone();
         self.entries = vec![cur];
         self.index = Some(0);
+        self.queued = 0;
         self.elsewhere.clear();
         self.unshuffled = None;
         self.mixed.clear();
@@ -218,6 +221,7 @@ impl Queue {
         self.entries = tracks.into_iter().map(Entry::from).collect();
         self.elsewhere.clear();
         self.index = Some(index);
+        self.queued = 0;
         self.fill = None;
         self.unshuffled = unshuffled;
         self.mixed.clear();
@@ -231,15 +235,21 @@ impl Queue {
         }
         let mut i = 0;
         let (cur, mut index) = (self.index, self.index);
+        let mut removed_queued = 0usize;
         self.entries.retain(|e| {
             let keep = !e.track.explicit || Some(i) == cur;
-            if !keep && cur.is_some_and(|c| i < c) {
-                index = index.map(|c| c - 1);
+            if !keep {
+                if cur.is_some_and(|c| i < c) {
+                    index = index.map(|c| c - 1);
+                } else if cur.is_some_and(|c| i > c && i <= c + self.queued) {
+                    removed_queued += 1;
+                }
             }
             i += 1;
             keep
         });
         self.index = index;
+        self.queued = self.queued.saturating_sub(removed_queued);
     }
 
     /// Next, or the end of a song: true when there's a song to play. At the end of a
@@ -249,11 +259,13 @@ impl Queue {
         let Some(i) = self.index else { return false };
         if i + 1 < self.entries.len() {
             self.index = Some(i + 1);
+            self.queued = self.queued.saturating_sub(1);
         } else if let Some(fill) = &mut self.fill {
             fill.ran_out = true;
             return false;
         } else if self.repeat == Repeat::All && !self.entries.is_empty() {
             self.index = Some(0);
+            self.queued = 0;
         } else {
             return false;
         }
@@ -267,6 +279,7 @@ impl Queue {
         match self.index.filter(|&i| i > 0) {
             Some(i) => {
                 self.index = Some(i - 1);
+                self.queued = 0;
                 self.drop_explicit();
                 true
             }
@@ -306,6 +319,7 @@ impl Queue {
         }
         self.unshuffled = Some(self.entries.iter().map(|e| e.track.id.clone()).collect());
         self.mixed.clear();
+        self.queued = 0;
         let cur = self.index.filter(|&i| i < self.entries.len());
         if let Some(c) = cur {
             self.entries[..=c].rotate_right(1);
@@ -346,6 +360,7 @@ impl Queue {
         let mut new: Vec<usize> = (0..self.entries.len()).collect();
         new.sort_by_key(|&i| key(i));
         self.index = cur.and_then(|cur| new.iter().position(|&i| i == cur));
+        self.queued = 0;
         let mut old: Vec<Entry> = self.entries.iter_mut().map(std::mem::take).collect();
         self.entries = new.into_iter().map(|i| std::mem::take(&mut old[i])).collect();
     }
@@ -357,10 +372,38 @@ impl Queue {
         self.note_added(&entry.track.id);
         self.entries.insert(at, entry);
         if self.index.is_some() {
+            self.queued = (self.queued + 1).min(self.entries.len().saturating_sub(at));
             return false;
         }
         self.index = Some(0);
+        self.queued = 0;
         true
+    }
+
+    /// Entries after the current song (`next`), in their order, or at the end: true when
+    /// nothing was playing, so the first starts now.
+    pub fn add_many(&mut self, entries: Vec<Entry>, next: bool) -> bool {
+        if next && self.index.is_some() {
+            // Each goes in right after the current song, so the last first.
+            for e in entries.into_iter().rev() {
+                self.play_next(e);
+            }
+            return false;
+        }
+        let mut start = false;
+        for e in entries {
+            start |= self.enqueue(e);
+        }
+        start
+    }
+
+    /// The entry is the current song, the one before it played and what was to come
+    /// still after it.
+    pub fn play_now(&mut self, entry: impl Into<Entry>) {
+        if !self.play_next(entry) {
+            self.index = self.index.map(|i| i + 1);
+            self.queued = self.queued.saturating_sub(1);
+        }
     }
 
     /// Add the entry at the end: true when nothing was playing, so it starts now.
@@ -368,11 +411,88 @@ impl Queue {
         let entry = entry.into();
         self.note_added(&entry.track.id);
         self.entries.push(entry);
-        if self.index.is_some() {
+        if let Some(cur) = self.index {
+            if cur + 1 + self.queued + 1 == self.entries.len() {
+                self.queued += 1;
+            }
             return false;
         }
         self.index = Some(self.entries.len() - 1);
+        self.queued = 0;
         true
+    }
+
+    /// Spread out upcoming tracks so consecutive tracks avoid repeating the same primary artist.
+    pub fn spread_same_artist(&mut self) {
+        let start = self.index.map_or(0, |i| i + 1);
+        if self.entries.len() <= start + 1 {
+            return;
+        }
+        let primary_artist = |e: &Entry| -> String {
+            e.track.artists.first().map_or_else(String::new, |a| a.name.to_lowercase())
+        };
+        let mut prev = self.index.and_then(|i| self.entries.get(i)).map(primary_artist).unwrap_or_default();
+        for i in start..self.entries.len() {
+            let cur_a = primary_artist(&self.entries[i]);
+            if !prev.is_empty()
+                && cur_a == prev
+                && let Some(j) = ((i + 1)..self.entries.len()).find(|&k| primary_artist(&self.entries[k]) != prev)
+            {
+                self.entries.swap(i, j);
+            }
+            prev = primary_artist(&self.entries[i]);
+        }
+    }
+
+    /// Sort upcoming tracks by duration (shortest first).
+    pub fn sort_upcoming_by_duration(&mut self) -> Option<Saved> {
+        let start = self.index.map_or(0, |i| i + 1);
+        if self.entries.len() <= start + 1 {
+            return None;
+        }
+        let before = self.save();
+        self.entries[start..].sort_by_key(|e| e.track.duration.unwrap_or(u32::MAX));
+        self.queued = 0;
+        Some(self.left(before))
+    }
+
+    /// Reverse the order of upcoming tracks.
+    pub fn reverse_upcoming(&mut self) -> Option<Saved> {
+        let start = self.index.map_or(0, |i| i + 1);
+        if self.entries.len() <= start + 1 {
+            return None;
+        }
+        let before = self.save();
+        self.entries[start..].reverse();
+        self.queued = 0;
+        Some(self.left(before))
+    }
+
+    /// Trim upcoming tracks so total remaining queue duration fits within `budget_secs`.
+    pub fn trim_to_budget_secs(&mut self, budget_secs: u64) -> Option<Saved> {
+        let start = self.index.map_or(0, |i| i + 1);
+        if self.entries.len() <= start {
+            return None;
+        }
+        let mut acc = self.index.and_then(|i| self.entries.get(i)).and_then(|e| e.track.duration).map_or(0u64, u64::from);
+        let mut keep_until = start;
+        for (i, entry) in self.entries.iter().enumerate().skip(start) {
+            let d = u64::from(entry.track.duration.unwrap_or(210));
+            if acc + d > budget_secs && keep_until > start {
+                break;
+            }
+            acc += d;
+            keep_until = i + 1;
+        }
+        if keep_until >= self.entries.len() {
+            return None;
+        }
+        let before = self.save();
+        self.entries.truncate(keep_until);
+        self.fill = None;
+        self.queued = self.queued.min(self.entries.len().saturating_sub(start));
+        self.elsewhere.retain(|id| self.entries.iter().any(|e| e.track.id == *id));
+        Some(self.left(before))
     }
 
     pub fn clear_queued(&mut self) -> Option<Saved> {
@@ -399,8 +519,12 @@ impl Queue {
         }
         let before = self.save();
         self.entries.remove(i);
-        if let Some(cur) = self.index.filter(|&c| c > i) {
-            self.index = Some(cur - 1);
+        if let Some(cur) = self.index {
+            if cur > i {
+                self.index = Some(cur - 1);
+            } else if i <= cur + self.queued {
+                self.queued = self.queued.saturating_sub(1);
+            }
         }
         Some(self.left(before))
     }
@@ -416,6 +540,7 @@ impl Queue {
         let before = self.save();
         self.entries = keep.into_iter().collect();
         self.index = self.index.map(|_| 0);
+        self.queued = 0;
         self.fill = None;
         Some(self.left(before))
     }
@@ -429,7 +554,7 @@ impl Queue {
             return None;
         }
         let waiting = self.fill.as_ref().is_some_and(|f| f.ran_out);
-        (self.entries, self.elsewhere, self.index, self.fill, self.unshuffled) = (s.entries, s.elsewhere, s.index, s.fill, s.unshuffled);
+        (self.entries, self.elsewhere, self.index, self.queued, self.fill, self.unshuffled) = (s.entries, s.elsewhere, s.index, s.queued, s.fill, s.unshuffled);
         self.mixed.clear();
         for (tracks, more) in s.pages {
             let Some(f) = &self.fill else { break };
@@ -462,7 +587,7 @@ impl Queue {
     }
 
     fn save(&self) -> Saved {
-        Saved { entries: self.entries.clone(), elsewhere: self.elsewhere.clone(), index: self.index, fill: self.fill.clone(), unshuffled: self.unshuffled.clone(), left: Default::default(), pages: Vec::new() }
+        Saved { entries: self.entries.clone(), elsewhere: self.elsewhere.clone(), index: self.index, queued: self.queued, fill: self.fill.clone(), unshuffled: self.unshuffled.clone(), left: Default::default(), pages: Vec::new() }
     }
 
     fn left(&self, mut before: Saved) -> Saved {
@@ -482,6 +607,8 @@ impl Queue {
         if from >= self.entries.len() || gap > self.entries.len() || gap == from || gap == from + 1 {
             return false;
         }
+        let old_cur = self.index;
+        let old_q = self.queued;
         let t = self.entries.remove(from);
         let to = if gap > from { gap - 1 } else { gap };
         self.entries.insert(to, t);
@@ -491,6 +618,20 @@ impl Queue {
             _ if from > i && to <= i => i + 1,
             _ => i,
         });
+        if let Some(c) = old_cur {
+            if c == from {
+                self.queued = 0;
+            } else if old_q > 0 {
+                let was_q = from > c && from <= c + old_q;
+                let c_rem = if from < c { c - 1 } else { c };
+                let q_rem = if was_q { old_q - 1 } else { old_q };
+                self.queued = if to > c_rem && (to <= c_rem + q_rem || (was_q && to == c_rem + q_rem + 1)) {
+                    q_rem + 1
+                } else {
+                    q_rem
+                };
+            }
+        }
         true
     }
 
@@ -501,10 +642,12 @@ impl Queue {
         let entry = entry.into();
         self.note_added(&entry.track.id);
         self.entries.insert(gap, entry);
-        if let Some(i) = &mut self.index
-            && gap <= *i
-        {
-            *i += 1;
+        if let Some(i) = &mut self.index {
+            if gap <= *i {
+                *i += 1;
+            } else if gap <= *i + 1 + self.queued {
+                self.queued += 1;
+            }
         }
     }
 
@@ -537,10 +680,16 @@ impl Queue {
         let Some(cur) = self.index else { return };
         let mixed = std::mem::take(&mut self.mixed);
         let mut i = 0;
+        let mut removed_queued = 0usize;
         self.entries.retain(|e| {
+            let keep = i <= cur || e.jam.is_some() || !mixed.contains(&e.track.id);
+            if !keep && i > cur && i <= cur + self.queued {
+                removed_queued += 1;
+            }
             i += 1;
-            i - 1 <= cur || e.jam.is_some() || !mixed.contains(&e.track.id)
+            keep
         });
+        self.queued = self.queued.saturating_sub(removed_queued);
     }
 
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
@@ -573,9 +722,12 @@ impl Queue {
         for t in tracks.iter().filter(|t| !(hide && t.explicit)) {
             if self.mixed.remove(&t.id) {
                 self.elsewhere.remove(&t.id);
-                let cur = self.index.unwrap_or(0);
-                if let Some(at) = self.entries.iter().skip(cur + 1).position(|e| e.jam.is_none() && e.track.id == t.id) {
-                    self.entries.remove(cur + 1 + at);
+                let start = self.index.map_or(0, |c| c + 1);
+                if let Some(at) = self.entries.iter().skip(start).position(|e| e.jam.is_none() && e.track.id == t.id) {
+                    self.entries.remove(start + at);
+                    if self.index.is_some() && at < self.queued {
+                        self.queued = self.queued.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -681,17 +833,22 @@ impl Queue {
         }
         let before = self.entries.len();
         let mut kept = Vec::with_capacity(before);
+        let mut removed_queued = 0usize;
         for (i, e) in self.entries.drain(..).enumerate() {
             if i < keep_through || seen_upcoming.insert(e.track.id.clone()) {
                 kept.push(e);
+            } else if self.index.is_some_and(|c| i > c && i <= c + self.queued) {
+                removed_queued += 1;
             }
         }
         self.entries = kept;
+        self.queued = self.queued.saturating_sub(removed_queued);
         let all_ids: std::collections::HashSet<&str> = self.entries.iter().map(|e| e.track.id.as_str()).collect();
         if let Some(orig) = &mut self.unshuffled {
             orig.retain(|id| all_ids.contains(id.as_str()));
         }
         self.elsewhere.retain(|id| all_ids.contains(id.as_str()));
+        self.mixed.retain(|id| all_ids.contains(id.as_str()));
         before - self.entries.len()
     }
 }
@@ -853,6 +1010,35 @@ mod tests {
         let saved: Vec<String> = q.songs_once().into_iter().map(|t| t.id).collect();
         assert_eq!(saved, ["a", "b", "c", "d"]);
         assert!(Queue::new(Repeat::Off).songs_once().is_empty());
+    }
+
+    /// An album's songs go next in their order, or at the end; into an empty queue, the
+    /// first plays.
+    #[test]
+    fn a_collection_goes_next_or_last_in_its_order() {
+        let album = || ["x", "y", "z"].map(|id| super::Entry::from(track(id))).to_vec();
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        assert!(!q.add_many(album(), true));
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "x", "y", "z", "c"], Some(1)));
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        assert!(!q.add_many(album(), false));
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "c", "x", "y", "z"], Some(1)));
+        for next in [true, false] {
+            let mut q = Queue::new(Repeat::Off);
+            assert!(q.add_many(album(), next));
+            assert_eq!((ids(&q), q.index), (vec!["x", "y", "z"], Some(0)));
+        }
+    }
+
+    /// What was to come stays after a song played at once, empty or not.
+    #[test]
+    fn a_song_played_now_keeps_the_queue() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.play_now(track("x"));
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "x", "c"], Some(2)));
+        let mut q = Queue::new(Repeat::Off);
+        q.play_now(track("x"));
+        assert_eq!((ids(&q), q.index), (vec!["x"], Some(0)));
     }
 
     fn track(id: &str) -> Track {
@@ -1351,5 +1537,58 @@ mod tests {
         back.toggle_shuffle();
         assert!(!back.entries.iter().any(|e| e.track.id.starts_with('r')), "{:?}", ids(&back));
         assert_eq!(back.entries.len(), 8);
+    }
+
+    #[test]
+    fn manual_queued_count_tracks_play_next_move_remove_advance_and_undo() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        assert_eq!(q.queued, 0);
+        q.play_next(track("q1"));
+        q.play_next(track("q2"));
+        assert_eq!(ids(&q), ["a", "q2", "q1", "b", "c"]);
+        assert_eq!(q.queued, 2);
+
+        // Moving a playlist item into the manual queue block includes it; moving a queued item past playlist items drops it out.
+        assert!(q.move_track(3, 2)); // "b" between q2 and q1
+        assert_eq!(ids(&q), ["a", "q2", "b", "q1", "c"]);
+        assert_eq!(q.queued, 3);
+        assert!(q.move_track(1, 5)); // "q2" to the very end
+        assert_eq!(ids(&q), ["a", "b", "q1", "c", "q2"]);
+        assert_eq!(q.queued, 2);
+
+        // Removing a queued item decrements `queued`, and Undo restores it.
+        let saved = q.remove(1).unwrap();
+        assert_eq!(q.queued, 1);
+        assert!(q.restore(saved, |_| true).is_some());
+        assert_eq!(q.queued, 2);
+
+        // Advancing consumes one queued item; clearing queued removes the remaining one.
+        assert!(q.advance());
+        assert_eq!(q.queued, 1);
+        let cleared = q.clear_queued().unwrap();
+        assert_eq!(q.queued, 0);
+        assert_eq!(ids(&q), ["a", "b", "c", "q2"]);
+        assert!(q.restore(cleared, |_| true).is_some());
+        assert_eq!(q.queued, 1);
+    }
+
+    #[test]
+    fn dedupe_upcoming_updates_queued_count() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        q.play_next(track("b"));
+        q.play_next(track("x"));
+        assert_eq!(ids(&q), ["a", "x", "b", "b", "c"]);
+        assert_eq!(q.queued, 2);
+        assert_eq!(q.remove_upcoming_duplicates(), 1);
+        assert_eq!(ids(&q), ["a", "x", "b", "c"]);
+        assert_eq!(q.queued, 2);
+
+        // Duplicate inside the queued block itself is removed and decrements `queued`.
+        q.play_next(track("x"));
+        assert_eq!(ids(&q), ["a", "x", "x", "b", "c"]);
+        assert_eq!(q.queued, 3);
+        assert_eq!(q.remove_upcoming_duplicates(), 1);
+        assert_eq!(ids(&q), ["a", "x", "b", "c"]);
+        assert_eq!(q.queued, 2);
     }
 }

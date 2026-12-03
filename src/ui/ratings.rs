@@ -379,10 +379,10 @@ impl Ratings {
                 self.request(backend, id.clone(), now, retry_on_failure);
                 ctx.request_repaint_after(Duration::from_secs_f64(READ_GAP));
             } else {
-                ctx.request_repaint_after(Duration::from_secs_f64(self.next_read - now));
+                ctx.request_repaint_after(Duration::from_secs_f64((self.next_read - now).max(0.0)));
             }
         } else if next_retry.is_finite() {
-            ctx.request_repaint_after(Duration::from_secs_f64(next_retry.max(self.next_read) - now));
+            ctx.request_repaint_after(Duration::from_secs_f64((next_retry.max(self.next_read) - now).max(0.0)));
         }
     }
 }

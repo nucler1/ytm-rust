@@ -209,10 +209,10 @@ impl Shared {
         // A saved song is AAC in an .m4a, or Opus: an .opus (Ogg), or WebM as YouTube sent it.
         let opus = data.starts_with(b"OggS") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
         let shared = Self::new(total, duration_ms, loudness_db, opus, false);
-        let n = shared.inner.lock().unwrap().blocks.len();
+        let n = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).blocks.len();
         let blocks: Vec<Option<Bytes>> = (0..n).map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize))).collect();
         {
-            let mut inner = shared.inner.lock().unwrap();
+            let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.blocks = blocks;
             inner.windowed = false;
             inner.ever = vec![true; n];
@@ -224,7 +224,7 @@ impl Shared {
 
     /// The whole file, once every block has arrived (a download nobody's reading).
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(self.total as usize);
         for b in &inner.blocks {
             out.extend_from_slice(b.as_ref()?);
@@ -234,13 +234,13 @@ impl Shared {
 
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
-        self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().all(Option::is_some)
     }
 
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
     /// on the download. (Estimated from its bytes, outside HLS.)
     pub fn head_in_memory(&self) -> Duration {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let n = inner.blocks.iter().take_while(|b| b.is_some()).count();
         let secs = match &self.segments {
             _ if n == inner.blocks.len() => self.duration_ms as f64 / 1000.0,
@@ -255,13 +255,13 @@ impl Shared {
     /// audio callback on the network right after handoff.
     pub fn warm_head(&self, max_wait: Duration) {
         let deadline = std::time::Instant::now() + max_wait;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let need = HEAD_BLOCKS.min(inner.blocks.len());
         while !inner.cancelled && inner.error.is_none() && (0..need).any(|i| inner.blocks[i].is_none()) {
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
-            let (guard, res) = self.ready.wait_timeout(inner, left).unwrap();
+            let (guard, res) = self.ready.wait_timeout(inner, left).unwrap_or_else(|e| e.into_inner());
             inner = guard;
             if res.timed_out() {
                 break;
@@ -276,20 +276,20 @@ impl Shared {
 
     /// Why the download stopped early, if it failed.
     pub fn error(&self) -> Option<String> {
-        self.inner.lock().unwrap().error.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).error.clone()
     }
 
     /// The download failed on HTTP 403s that fresh URLs didn't get past.
     pub fn refused(&self) -> bool {
-        self.inner.lock().unwrap().refused
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).refused
     }
 
     pub fn mark_after_bot_check(&self) {
-        self.inner.lock().unwrap().after_bot_check = true;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).after_bot_check = true;
     }
 
     pub fn failure(&self) -> Option<DownloadFailure> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Some(DownloadFailure {
             reason: inner.error.as_ref()?.clone(),
             offer_backup: inner.after_bot_check && inner.refused,
@@ -299,13 +299,13 @@ impl Shared {
     /// A block a reader may need now is still to come (a windowed file counts only its
     /// window): downloads in the background make way for it.
     pub fn filling(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.cancelled && inner.error.is_none() && (0..inner.limit).any(|i| inner.blocks[i].is_none() && inner.in_window(i))
     }
 
     /// Stop downloading (e.g. a prefetch that was superseded).
     pub fn cancel(&self) {
-        self.inner.lock().unwrap().cancelled = true;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
         self.ready.notify_all();
         self.changed.notify_waiters();
     }
@@ -318,7 +318,7 @@ impl Shared {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.cancelled || inner.error.is_some() {
                     return;
                 }
@@ -328,7 +328,7 @@ impl Shared {
     }
 
     fn claim(&self) -> Claim {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.cancelled || inner.error.is_some() {
             return Claim::Done;
         }
@@ -350,7 +350,7 @@ impl Shared {
     }
 
     fn put(&self, idx: usize, data: Bytes) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.blocks[idx] = Some(data);
         inner.in_flight[idx] = false;
         if !std::mem::replace(&mut inner.ever[idx], true) {
@@ -378,7 +378,7 @@ impl Shared {
         log::error!("download failed: {err}");
         FAIL_FROM.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
         self.failed.store(true, std::sync::atomic::Ordering::Release);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.error = Some(err);
         inner.refused = refused;
         drop(inner);
@@ -387,7 +387,7 @@ impl Shared {
     }
 
     fn range(&self, idx: usize) -> (u64, u64) {
-        (block_start(idx), block_start(idx + 1).min(self.total) - 1)
+        (block_start(idx), block_start(idx + 1).min(self.total).saturating_sub(1))
     }
 }
 
@@ -698,7 +698,7 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, range: Range) -> any
         Range::Param(a, b) | Range::Header(a, b) => Some(b - a + 1),
         Range::Whole => None,
     };
-    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0) as usize);
+    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0).min(16 * 1024 * 1024) as usize);
     while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
         buf.extend_from_slice(&chunk);
     }
@@ -740,7 +740,7 @@ impl StreamReader {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let mut inner = shared.inner.lock().unwrap();
+            let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.readers += 1;
             inner.limit = inner.blocks.len();
             inner.wants.push((id, 0));
@@ -752,7 +752,7 @@ impl StreamReader {
 
 impl Drop for StreamReader {
     fn drop(&mut self) {
-        let mut inner = self.shared.inner.lock().unwrap();
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.readers -= 1;
         inner.wants.retain(|&(id, _)| id != self.id);
         if inner.readers == 0 {
@@ -766,7 +766,10 @@ impl Drop for StreamReader {
 impl StreamReader {
     /// Block `idx`, once it's here; an error if the download failed or stopped first.
     pub fn block_at(&mut self, idx: usize) -> io::Result<Bytes> {
-        let mut inner = self.shared.inner.lock().unwrap();
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if idx >= inner.blocks.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "block out of range"));
+        }
         inner.want = idx;
         if idx != self.block {
             self.block = idx;
@@ -787,7 +790,7 @@ impl StreamReader {
             if inner.cancelled {
                 return Err(io::Error::other("download cancelled"));
             }
-            inner = self.shared.ready.wait(inner).unwrap();
+            inner = self.shared.ready.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -800,7 +803,10 @@ impl Read for StreamReader {
         let idx = block_of(self.pos);
         let block = self.block_at(idx)?;
         let off = (self.pos - block_start(idx)) as usize;
-        let n = out.len().min(block.len() - off);
+        let n = out.len().min(block.len().saturating_sub(off));
+        if n == 0 {
+            return Ok(0);
+        }
         out[..n].copy_from_slice(&block[off..off + n]);
         self.pos += n as u64;
         Ok(n)
@@ -876,14 +882,18 @@ pub struct Mp4Trim<S> {
 
 impl<S: rodio::Source> Mp4Trim<S> {
     fn new(inner: S, elst: Option<Mp4Elst>) -> Self {
-        let (channels, rate) = (inner.channels().get() as usize, inner.sample_rate().get());
-        let scale = |v: u64, ts: u32| ((v as u128 * rate as u128 + ts as u128 / 2) / ts as u128) as usize;
+        let (channels, rate) = (inner.channels().get().max(1) as usize, inner.sample_rate().get().max(1));
+        let scale = |v: u64, ts: u32| -> Option<usize> {
+            usize::try_from((v as u128 * rate as u128 + ts as u128 / 2) / ts as u128).ok()
+        };
         let (lead_samples, total_samples) = match elst {
             Some(e) if e.media_timescale > 0 && e.movie_timescale > 0 => {
                 let lead = scale(e.media_time, e.media_timescale);
                 // Ignore non-gapless edit lists that skip deep into a track.
-                if lead <= rate as usize {
-                    let total = (e.segment_duration > 0).then(|| scale(e.segment_duration, e.movie_timescale) * channels);
+                if let Some(lead) = lead.filter(|&l| l <= rate as usize) {
+                    let total = (e.segment_duration > 0)
+                        .then(|| scale(e.segment_duration, e.movie_timescale).and_then(|s| s.checked_mul(channels)))
+                        .flatten();
                     (lead * channels, total)
                 } else {
                     (0, None)

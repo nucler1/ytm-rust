@@ -379,13 +379,17 @@ pub fn pencil(ui: &Ui, center: Pos2, size: f32, color: Color32) {
     lucide(ui, PENCIL, center, size, color);
 }
 
+/// Lucide 0.460's sliders-horizontal (ISC): the player bar's speed and effects button,
+/// told apart from the equalizer's upright sliders.
+pub const SLIDERS_HORIZONTAL: &str = "M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4";
+
 /// A Lucide icon (ISC) the icon font hasn't got, by its path data, stroked as the font's are.
 pub fn lucide(ui: &Ui, d: &'static str, center: Pos2, size: f32, color: Color32) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
     static ICONS: OnceLock<Mutex<HashMap<&'static str, &'static crate::preset::VectorIcon>>> = OnceLock::new();
-    let icon = *ICONS.get_or_init(Mutex::default).lock().unwrap().entry(d).or_insert_with(|| {
+    let icon = *ICONS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()).entry(d).or_insert_with(|| {
         Box::leak(Box::new(crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d: d.to_owned(), flip: false, stroke: 2.0 }))
     });
     paint_icon(ui, "lucide", icon, center, size, color);

@@ -40,9 +40,10 @@ pub(crate) fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let size = be32(b, at)? as usize;
-        let body = b.get(at + 8..at + size).filter(|_| size >= 8)?;
+        let end = at.checked_add(size).filter(|_| size >= 8)?;
+        let body = b.get(at + 8..end)?;
         let kind = &b[at + 4..at + 8];
-        at += size;
+        at = end;
         Some((kind, body))
     })
 }
@@ -244,7 +245,7 @@ impl Bits<'_> {
 fn parse_track(moov: &[u8]) -> Option<Track> {
     let mdia = ["trak", "mdia"];
     let mdhd = find(moov, &[mdia[0], mdia[1], "mdhd"])?;
-    let timescale = if mdhd[0] == 1 { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
+    let timescale = if mdhd.first() == Some(&1) { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
     let stsd = find(moov, &["trak", "mdia", "minf", "stbl", "stsd"])?;
     let at = stsd.windows(4).position(|w| w == b"avcC")? + 4;
     let c = stsd.get(at..)?;
@@ -268,7 +269,10 @@ fn parse_track(moov: &[u8]) -> Option<Track> {
     copy(pps, &mut o)?;
     let default_duration = find(moov, &["mvex", "trex"]).and_then(|t| be32(t, 12)).unwrap_or(0);
     // With B-frames the first frame shows late; the edit list takes that back out.
-    let start = find(moov, &["trak", "edts", "elst"]).and_then(|e| if e[0] == 1 { be64(e, 16).map(|v| v as i64) } else { be32(e, 12).map(|v| v as i32 as i64) }).filter(|v| *v > 0).unwrap_or(0);
+    let start = find(moov, &["trak", "edts", "elst"])
+        .and_then(|e| if e.first() == Some(&1) { be64(e, 16).map(|v| v as i64) } else { be32(e, 12).map(|v| v as i32 as i64) })
+        .filter(|v| *v > 0)
+        .unwrap_or(0);
     Some(Track { params, nal_len, timescale, default_duration, start, colors })
 }
 
@@ -349,7 +353,7 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
     };
     let default_size = if flags & 0x10 != 0 { be32(tfhd, o)? } else { 0 };
     let tfdt = find(traf, &["tfdt"])?;
-    let mut time = if tfdt[0] == 1 { be64(tfdt, 4)? as i64 } else { be32(tfdt, 4)? as i64 };
+    let mut time = if tfdt.first() == Some(&1) { be64(tfdt, 4)? as i64 } else { be32(tfdt, 4)? as i64 };
     let scale = track.timescale.max(1) as f64;
     // Counted from the start of the `moof`, as YouTube's and Apple's files say to.
     let mut at = moof_at;
@@ -360,7 +364,7 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
         let count = be32(trun, 4)? as usize;
         let mut o = 8;
         if flags & 0x1 != 0 {
-            at = (moof_at as i64 + be32(trun, o)? as i32 as i64) as usize;
+            at = usize::try_from(moof_at as i64 + be32(trun, o)? as i32 as i64).ok()?;
             o += 4;
         }
         if flags & 0x4 != 0 {
@@ -389,7 +393,7 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
                 0
             };
             out.push(Sample { at, size, pts: (time + offset - track.start) as f64 / scale });
-            at += size;
+            at = at.checked_add(size)?;
             time += duration as i64;
         }
     }
@@ -403,10 +407,11 @@ fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
     while i + nal_len <= sample.len() {
         let len = sample[i..i + nal_len].iter().fold(0usize, |n, b| n << 8 | *b as usize);
         i += nal_len;
-        let Some(nal) = sample.get(i..i + len) else { break };
+        let Some(end) = i.checked_add(len) else { break };
+        let Some(nal) = sample.get(i..end) else { break };
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);
-        i += len;
+        i = end;
     }
     out
 }
@@ -496,15 +501,18 @@ impl Player {
         let height = stream.height;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("video".into())
             .spawn(move || {
                 if let Err(e) = run(&stream, &http, &clock, &s) {
                     log::warn!("video: {e:#}");
                     s.failed.store(true, Ordering::Relaxed);
                 }
-            })
-            .expect("a thread for the video");
+            });
+        if let Err(e) = spawned {
+            log::warn!("video: couldn't spawn decoder thread: {e}");
+            shared.failed.store(true, Ordering::Relaxed);
+        }
         Self { shared, status, height }
     }
 
@@ -516,7 +524,7 @@ impl Player {
     /// The frame to show now, if a newer one than the last is due.
     pub fn take_due(&self) -> Option<Frame> {
         let now = self.status.position_smooth().as_secs_f64();
-        let mut frames = self.shared.frames.lock().unwrap();
+        let mut frames = self.shared.frames.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
             due = frames.pop_front();
@@ -601,7 +609,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     // Since starting or starting over, until there's a picture: for the log.
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
     // The earliest frame still to show.
-    let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
+    let showing_from = |last_out: f64| shared.frames.lock().unwrap_or_else(|e| e.into_inner()).front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = status.position_smooth().as_secs_f64();
         if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out))) {
@@ -610,21 +618,24 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             waiting_since = Some((std::time::Instant::now(), clock));
             decoder = new_decoder(&track)?;
             pending.clear();
-            shared.frames.lock().unwrap().clear();
+            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if shared.frames.lock().unwrap().len() >= READY || next >= fragments.len() {
+        if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() >= READY || next >= fragments.len() {
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
         let f = fragments[next];
         next += 1;
+        if f.size == 0 {
+            continue;
+        }
         // Decoded as it arrives: each picture once its bytes are in, not after all of them.
         let mut dl = download(f.offset, f.offset + f.size as u64 - 1);
         let (mut bytes, mut done) = (Vec::with_capacity(f.size as usize), 0);
         loop {
             let more = dl.more(&mut bytes)?;
             let samples = parse_fragment(&bytes, &track);
-            while let Some(sample) = samples.get(done).filter(|s| s.at + s.size <= bytes.len()) {
+            while let Some(sample) = samples.get(done).filter(|s| s.at.checked_add(s.size).is_some_and(|end| end <= bytes.len())) {
                 done += 1;
                 let data = &bytes[sample.at..sample.at + sample.size];
                 let clock = status.position_smooth().as_secs_f64();
@@ -656,12 +667,12 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         restart = Some(at);
                         continue 'play;
                     }
-                    if shared.frames.lock().unwrap().len() < READY {
+                    if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() < READY {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                shared.frames.lock().unwrap().push_back(frame);
+                shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
                 if let Some((since, from)) = waiting_since.take() {
                     log::info!("video: picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -697,7 +708,8 @@ fn disposable(sample: &[u8], nal_len: usize) -> bool {
             }
             slices += 1;
         }
-        i += len;
+        let Some(next) = i.checked_add(len) else { break };
+        i = next;
     }
     slices > 0
 }
@@ -813,15 +825,18 @@ impl Loop {
     pub fn start(url: String, http: reqwest::Client, side: u32) -> Self {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("cover clip".into())
             .spawn(move || {
                 if let Err(e) = run_loop(&url, &http, side.max(64), &s) {
                     log::warn!("animated cover: {e:#}");
                     s.failed.store(true, Ordering::Relaxed);
                 }
-            })
-            .expect("a thread for the cover clip");
+            });
+        if let Err(e) = spawned {
+            log::warn!("animated cover: couldn't spawn thread: {e}");
+            shared.failed.store(true, Ordering::Relaxed);
+        }
         Self { shared, clock: 0.0, last: None, started: false }
     }
 
@@ -829,7 +844,7 @@ impl Loop {
     pub fn take_due(&mut self, now: f64, playing: bool) -> Option<Frame> {
         let dt = self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.1));
         self.last = Some(now);
-        let mut frames = self.shared.frames.lock().unwrap();
+        let mut frames = self.shared.frames.lock().unwrap_or_else(|e| e.into_inner());
         // The first frame starts the clock, so a slow start doesn't skip the clip's opening.
         if playing && self.started {
             self.clock += dt;
@@ -887,7 +902,7 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
     let samples: Vec<(Vec<u8>, f64)> = clip
         .segments
         .iter()
-        .flat_map(|seg| parse_fragment(seg, &track).into_iter().filter_map(move |s| Some((annex_b(seg.get(s.at..s.at + s.size)?, track.nal_len), s.pts))))
+        .flat_map(|seg| parse_fragment(seg, &track).into_iter().filter_map(move |s| Some((annex_b(seg.get(s.at..s.at.checked_add(s.size)?)?, track.nal_len), s.pts))))
         .collect();
     if samples.is_empty() {
         anyhow::bail!("no frames");
@@ -900,7 +915,7 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
         if shared.stop.load(Ordering::Relaxed) {
             return false;
         }
-        if shared.frames.lock().unwrap().len() < LOOP_READY {
+        if shared.frames.lock().unwrap_or_else(|e| e.into_inner()).len() < LOOP_READY {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -918,7 +933,7 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
             if !room() {
                 return Ok(());
             }
-            shared.frames.lock().unwrap().push_back(Frame { pts: at(pts), image });
+            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(Frame { pts: at(pts), image });
         }
         // The last few, which the decoder holds back for reordering.
         let rest: Vec<egui::ColorImage> = decoder.flush_remaining().unwrap_or_default().iter().map(|yuv| scaled_image(yuv, (yuv.dimensions().0 / side as usize).max(1), track.colors)).collect();
@@ -927,7 +942,7 @@ fn run_loop(url: &str, http: &reqwest::Client, side: u32, shared: &Shared) -> an
             if !room() {
                 return Ok(());
             }
-            shared.frames.lock().unwrap().push_back(Frame { pts: at(pts), image });
+            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back(Frame { pts: at(pts), image });
         }
     }
     Ok(())

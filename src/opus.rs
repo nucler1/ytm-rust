@@ -68,7 +68,7 @@ impl Read for Media {
             let start = self.pos;
             self.pos += n as u64;
             if self.pos > self.len.saturating_sub(TAIL_BYTES as u64) {
-                self.tail.lock().unwrap().record(start, &buf[..n]);
+                self.tail.lock().unwrap_or_else(|e| e.into_inner()).record(start, &buf[..n]);
             }
         }
         Ok(n)
@@ -183,7 +183,7 @@ impl OpusSource {
                 Ok(n) => {
                     let mut frames = n.saturating_sub(packet.trim_end as usize);
                     if is_last && self.webm {
-                        let tail = self.tail.lock().unwrap();
+                        let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
                         let trim = discard_padding_frames(&tail.bytes, &packet.data);
                         frames = frames.saturating_sub(trim);
                     }
@@ -278,8 +278,10 @@ fn parse_block_group(mut body: &[u8], last_packet: &[u8]) -> Option<usize> {
         let (id, id_len) = ebml_vint(body, true)?;
         let (len, sz_len) = ebml_vint(&body[id_len..], false)?;
         let len = usize::try_from(len).ok()?;
-        let data = body.get(id_len + sz_len..id_len + sz_len + len)?;
-        body = &body[id_len + sz_len + len..];
+        let start = id_len.checked_add(sz_len)?;
+        let end = start.checked_add(len)?;
+        let data = body.get(start..end)?;
+        body = &body[end..];
         match id {
             0xA1 => {
                 // Block header: TrackNumber VINT (1..=4) + 2-byte timecode + 1-byte flags.
@@ -314,7 +316,10 @@ fn discard_padding_frames(tail: &[u8], last_packet: &[u8]) -> usize {
             continue;
         }
         let Some((len, sz_len)) = ebml_vint(&tail[i + 1..], false) else { continue };
-        let Some(body) = usize::try_from(len).ok().and_then(|l| tail.get(i + 1 + sz_len..i + 1 + sz_len + l)) else { continue };
+        let Some(body) = usize::try_from(len).ok().and_then(|l| {
+            let start = i + 1 + sz_len;
+            start.checked_add(l).and_then(|end| tail.get(start..end))
+        }) else { continue };
         if let Some(frames) = parse_block_group(body, last_packet) {
             return frames;
         }

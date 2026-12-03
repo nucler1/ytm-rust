@@ -934,7 +934,7 @@ pub fn set_custom_icon(data_dir: &Path, id: &str, src_path: &Path) -> anyhow::Re
                 let e = 6 + 16 * i;
                 let w = match *raw.get(e)? { 0 => 256u32, w => w as u32 };
                 let (len, off) = (u32_at(e + 8)?, u32_at(e + 12)?);
-                Some((w, raw.get(off..off + len)?))
+                Some((w, raw.get(off..off.checked_add(len)?)?))
             })
             .max_by_key(|(w, _)| *w)
             .and_then(|(_, bytes)| image::load_from_memory(bytes).ok());

@@ -171,7 +171,7 @@ pub fn init(data_dir: &Path, folder: &str, per_list: bool, file_lyrics: FileLyri
         }),
         Err(_) => HashMap::new(),
     };
-    let mut st = STATE.write().unwrap();
+    let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
     st.index = index;
     st.relink();
     st.file = file;
@@ -183,7 +183,7 @@ pub fn init(data_dir: &Path, folder: &str, per_list: bool, file_lyrics: FileLyri
     // Which files are gone: disk work, off the UI thread.
     std::thread::spawn(|| {
         let (entries, since) = {
-            let st = STATE.read().unwrap();
+            let st = STATE.read().unwrap_or_else(|e| e.into_inner());
             (st.index.iter().map(|(id, e)| (id.clone(), e.path.clone())).collect::<Vec<_>>(), st.saved.len())
         };
         let mut paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
@@ -242,7 +242,7 @@ fn unfragment_all(paths: Vec<PathBuf>) {
 /// saved this session: not one saved again meanwhile. No disk work here, with the lock
 /// held that every row's mark reads.
 fn set_gone(missing: Vec<(String, PathBuf)>, since: usize) {
-    let mut st = STATE.write().unwrap();
+    let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
     let saved_since = st.saved.get(since..).unwrap_or_default();
     let gone = missing.into_iter().filter(|(id, p)| !saved_since.contains(id) && st.index.get(id).is_some_and(|e| &e.path == p)).map(|(id, _)| id).collect();
     st.gone = gone;
@@ -264,9 +264,12 @@ fn write_index() {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (json, file) = {
-        let st = STATE.read().unwrap();
+        let st = STATE.read().unwrap_or_else(|e| e.into_inner());
         (serde_json::to_vec(&st.index), st.file.clone())
     };
+    if file.as_os_str().is_empty() {
+        return;
+    }
     let Ok(json) = json else { return };
     let tmp = file.with_extension("json.tmp");
     if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &file)) {
@@ -275,49 +278,49 @@ fn write_index() {
 }
 
 pub fn folder() -> PathBuf {
-    STATE.read().unwrap().folder.clone()
+    STATE.read().unwrap_or_else(|e| e.into_inner()).folder.clone()
 }
 
 pub fn set_folder(folder: PathBuf) {
-    STATE.write().unwrap().folder = folder;
+    STATE.write().unwrap_or_else(|e| e.into_inner()).folder = folder;
 }
 
 /// Whether an album's or playlist's own download puts it in a folder of its own.
 pub fn per_list() -> bool {
-    STATE.read().unwrap().per_list
+    STATE.read().unwrap_or_else(|e| e.into_inner()).per_list
 }
 
 pub fn set_per_list(on: bool) {
-    STATE.write().unwrap().per_list = on;
+    STATE.write().unwrap_or_else(|e| e.into_inner()).per_list = on;
 }
 
 pub fn format() -> FileFormat {
-    STATE.read().unwrap().format
+    STATE.read().unwrap_or_else(|e| e.into_inner()).format
 }
 
 /// For songs downloaded from now on; those downloaded already stay as they are.
 pub fn set_format(f: FileFormat) {
-    STATE.write().unwrap().format = f;
+    STATE.write().unwrap_or_else(|e| e.into_inner()).format = f;
 }
 
 /// An Opus download of a song without an Opus stream fails, rather than saving AAC.
 pub fn opus_only() -> bool {
-    STATE.read().unwrap().opus_only
+    STATE.read().unwrap_or_else(|e| e.into_inner()).opus_only
 }
 
 pub fn set_opus_only(on: bool) {
-    STATE.write().unwrap().opus_only = on;
+    STATE.write().unwrap_or_else(|e| e.into_inner()).opus_only = on;
 }
 
 pub fn file_lyrics() -> FileLyrics {
-    STATE.read().unwrap().file_lyrics
+    STATE.read().unwrap_or_else(|e| e.into_inner()).file_lyrics
 }
 
 /// Change what files' lyrics tags hold, and retag every downloaded song to match (in the
 /// background; only files whose tag changes are written).
 pub fn set_file_lyrics(m: FileLyrics) {
     let ids: Vec<String> = {
-        let mut st = STATE.write().unwrap();
+        let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         if st.file_lyrics == m {
             return;
         }
@@ -343,7 +346,7 @@ static CHOICE: LazyLock<RwLock<Choice>> = LazyLock::new(|| RwLock::new(Choice { 
 
 /// Take on the listener's source order, picks and timing (at start, and when they change).
 pub fn set_lyric_choice(order: Vec<(Provider, bool)>, pins: HashMap<String, Provider>, offsets: HashMap<String, f32>) {
-    *CHOICE.write().unwrap() = Choice { order, pins, offsets };
+    *CHOICE.write().unwrap_or_else(|e| e.into_inner()) = Choice { order, pins, offsets };
 }
 
 /// After the listener picks another source for a song: its file's lyrics follow, when
@@ -456,7 +459,7 @@ pub fn show_list(id: &str, tracks: &[Track]) {
     let (id, tracks) = (id.to_owned(), tracks.to_vec());
     std::thread::spawn(move || {
         let (own, files) = {
-            let st = STATE.read().unwrap();
+            let st = STATE.read().unwrap_or_else(|e| e.into_inner());
             let own: Vec<PathBuf> = st.index.values().filter(|e| e.list.as_deref() == Some(id.as_str())).map(|e| e.path.clone()).collect();
             let files: Vec<PathBuf> = tracks.iter().filter_map(|t| entry_for(&st, t)).map(|e| e.path.clone()).collect();
             (own, files)
@@ -499,14 +502,14 @@ fn to_show(own: Vec<PathBuf>, files: Vec<PathBuf>, root: &Path) -> Option<Shown>
 
 /// The song's file, if it's downloaded and still there.
 pub fn path(video_id: &str) -> Option<PathBuf> {
-    STATE.read().unwrap().index.get(video_id).map(|e| e.path.clone()).filter(|p| p.is_file())
+    STATE.read().unwrap_or_else(|e| e.into_inner()).index.get(video_id).map(|e| e.path.clone()).filter(|p| p.is_file())
 }
 
 /// The file of a downloaded song, or of a music video's song version: what its menu
 /// shows in the folder. Disk work.
 pub fn file_for(t: &Track) -> Option<PathBuf> {
     path(&t.id).or_else(|| {
-        let p = entry_for(&STATE.read().unwrap(), t).map(|e| e.path.clone());
+        let p = entry_for(&STATE.read().unwrap_or_else(|e| e.into_inner()), t).map(|e| e.path.clone());
         p.filter(|p| p.is_file())
     })
 }
@@ -515,7 +518,7 @@ pub fn file_for(t: &Track) -> Option<PathBuf> {
 /// it's quick enough for the UI thread; startup and Library › Downloads look).
 /// A music video counts when its song version is.
 pub fn all_listed(tracks: &[Track]) -> bool {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     let videos = song_versions(&st, tracks);
     tracks.iter().all(|t| listed_now(&st, &videos, t))
 }
@@ -523,7 +526,7 @@ pub fn all_listed(tracks: &[Track]) -> bool {
 /// Whether this song is downloaded (or, a music video, its song version), as last looked
 /// (see `all_listed`): for the mark on its row.
 pub fn is_listed(t: &Track) -> bool {
-    entry_for(&STATE.read().unwrap(), t).is_some()
+    entry_for(&STATE.read().unwrap_or_else(|e| e.into_inner()), t).is_some()
 }
 
 pub struct PlaybackFile {
@@ -538,7 +541,7 @@ pub struct PlaybackFile {
 /// the candidates so a disk check never holds the index lock.
 fn resolve_playback(id: &str, allow_song: bool, clean: bool, mut here: impl FnMut(&str, &Path, bool) -> bool) -> Option<PlaybackFile> {
     let candidates = {
-        let st = STATE.read().unwrap();
+        let st = STATE.read().unwrap_or_else(|e| e.into_inner());
         let file = |id: &str, e: &Entry, song| (id.to_owned(), !st.gone.contains(id), PlaybackFile {
             song, path: e.path.clone(), duration_ms: e.duration_ms, loudness_db: e.loudness_db,
         });
@@ -594,7 +597,7 @@ pub fn check_playback_queue(tracks: Vec<Track>, picked: Option<usize>, allow_son
         }
     }
     // Apply only these observations, leaving alone files saved again during the check.
-    let mut st = STATE.write().unwrap();
+    let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
     let saved: HashSet<_> = st.saved.get(since..).unwrap_or_default().iter().cloned().collect();
     let mut missing = HashSet::new();
     let mut changed = false;
@@ -617,14 +620,14 @@ pub fn check_playback_queue(tracks: Vec<Track>, picked: Option<usize>, allow_son
 
 /// Whether any of these songs are downloaded, as last looked (see `all_listed`).
 pub fn any_listed(tracks: &[Track]) -> bool {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     let videos = song_versions(&st, tracks);
     tracks.iter().any(|t| listed_now(&st, &videos, t))
 }
 
 /// Whether songs were saved in the album or playlist `id`'s own folder, as last looked.
 pub fn has_list_folder(id: &str) -> bool {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     st.index.iter().any(|(song, e)| e.list.as_deref() == Some(id) && !st.gone.contains(song))
 }
 
@@ -652,7 +655,7 @@ fn entry_for<'a>(st: &'a State, t: &Track) -> Option<&'a Entry> {
 
 /// The downloaded song version of the music video `video_id`, if its file is still there.
 pub fn song_for(video_id: &str) -> Option<Track> {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     st.index
         .values()
         .find(|e| e.stands_for(video_id) && e.path.is_file())
@@ -661,7 +664,7 @@ pub fn song_for(video_id: &str) -> Option<Track> {
 
 /// The file `id` plays from: its own, or its song version's when it's a music video.
 fn file_of(id: &str) -> Option<PathBuf> {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     // A file that's gone isn't played from (`entry_for`), so it isn't read either.
     // Only the song versions' files are looked at, not every download's.
     let there = |e: &&Entry| e.path.is_file();
@@ -679,7 +682,7 @@ pub fn cover(id: &str) -> Option<Vec<u8>> {
 /// Writes the index: disk work.
 pub fn link_video(song_id: &str, video_id: &str) {
     {
-        let mut st = STATE.write().unwrap();
+        let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         let Some(e) = st.index.get_mut(song_id) else { return };
         if !add_video(&mut e.stands_for, &mut e.videos, video_id) {
             return;
@@ -719,7 +722,7 @@ fn add_video(first: &mut Option<String>, videos: &mut Vec<String>, video_id: &st
 /// A song version is listed as the song (its file plays for the music video too).
 pub fn all() -> Vec<Track> {
     let (entries, since) = {
-        let st = STATE.read().unwrap();
+        let st = STATE.read().unwrap_or_else(|e| e.into_inner());
         (st.index.iter().map(|(id, e)| (id.clone(), e.clone())).collect::<Vec<_>>(), st.saved.len())
     };
     let mut missing = Vec::new();
@@ -742,14 +745,14 @@ pub fn all() -> Vec<Track> {
 /// How many songs have been saved this session. Read before `all`: `saved_since` from
 /// it gives the ones saved after.
 pub fn saves() -> usize {
-    STATE.read().unwrap().saved.len()
+    STATE.read().unwrap_or_else(|e| e.into_inner()).saved.len()
 }
 
 /// The songs saved this session after the first `from`, newest first (each once), and
 /// where to ask from next time. From the index alone, no look at the disk: quick enough
 /// for the UI thread as each song of a run lands.
 pub fn saved_since(from: usize) -> (usize, Vec<Track>) {
-    let st = STATE.read().unwrap();
+    let st = STATE.read().unwrap_or_else(|e| e.into_inner());
     let mut seen = HashSet::new();
     let tracks = st
         .saved
@@ -857,13 +860,13 @@ fn opus_tags(path: &Path) -> anyhow::Result<lofty::ogg::tag::VorbisComments> {
 
 /// A downloaded song that was saved without its plays (the list it came from had none).
 pub fn lacks_plays(video_id: &str) -> bool {
-    STATE.read().unwrap().index.get(video_id).and_then(|e| e.track.as_ref()).is_some_and(|t| t.plays.is_none())
+    STATE.read().unwrap_or_else(|e| e.into_inner()).index.get(video_id).and_then(|e| e.track.as_ref()).is_some_and(|t| t.plays.is_none())
 }
 
 /// Keep a downloaded song's plays, looked up after it was saved.
 pub fn set_plays(video_id: &str, plays: u64) {
     {
-        let mut st = STATE.write().unwrap();
+        let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         let Some(t) = st.index.get_mut(video_id).and_then(|e| e.track.as_mut()) else { return };
         t.plays = Some(plays);
     }
@@ -872,14 +875,14 @@ pub fn set_plays(video_id: &str, plays: u64) {
 
 /// A downloaded song's length in seconds, as its file has it.
 pub fn duration(video_id: &str) -> Option<u32> {
-    let ms = STATE.read().unwrap().index.get(video_id).map(|e| e.duration_ms)?;
+    let ms = STATE.read().unwrap_or_else(|e| e.into_inner()).index.get(video_id).map(|e| e.duration_ms)?;
     (ms > 0).then_some((ms / 1000) as u32)
 }
 
 /// Where a song's lyrics are kept: `<data dir>/lyrics/<video id>.json`.
 fn lyrics_file(video_id: &str) -> Option<PathBuf> {
     let id: String = video_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    let dir = STATE.read().unwrap().file.parent()?.join("lyrics");
+    let dir = STATE.read().unwrap_or_else(|e| e.into_inner()).file.parent()?.join("lyrics");
     (!id.is_empty()).then(|| dir.join(format!("{id}.json")))
 }
 
@@ -898,8 +901,15 @@ pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
     if set.sources.is_empty() {
         return;
     }
-    let saved = file.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&file, serde_json::to_vec(set).unwrap_or_default()));
+    let tmp = file.with_extension("json.tmp");
+    let saved = file
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| std::fs::write(&tmp, serde_json::to_vec(set).unwrap_or_default()))
+        .and_then(|_| std::fs::rename(&tmp, &file));
     if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
         log::warn!("couldn't save the lyrics of {video_id}: {e}");
         return;
     }
@@ -923,7 +933,7 @@ fn tag_lyrics(audio: &Path, video_id: &str, set: &LyricsSet) {
     // can't put back a pick or setting that a write before it already replaced.
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let want = {
-        let c = CHOICE.read().unwrap();
+        let c = CHOICE.read().unwrap_or_else(|e| e.into_inner());
         let source = crate::lyrics::choose(&c.order, &c.pins, video_id, set);
         let shift = source.and_then(|p| c.offsets.get(&format!("{video_id}|{}", p.key()))).map_or(0, |s| (s * 1000.0).round() as i32);
         tag_text(set, source, file_lyrics(), shift)
@@ -987,7 +997,11 @@ fn tag_text(set: &LyricsSet, source: Option<Provider>, mode: FileLyrics, shift_m
 
 /// A downloaded song's audio, as a complete stream buffer for playback.
 pub fn open(video_id: &str) -> Option<Arc<Shared>> {
+    const MAX_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
     let file = resolve_playback(video_id, false, false, |_, _, _| true)?;
+    if std::fs::metadata(&file.path).ok()?.len() > MAX_IN_MEMORY_BYTES {
+        return None;
+    }
     let data = std::fs::read(&file.path).ok()?;
     log::info!("{video_id}: playing the downloaded file");
     Some(Shared::from_bytes(data, file.duration_ms, file.loudness_db))
@@ -1002,7 +1016,7 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // A copy: the disk work below doesn't hold up the rest of the app.
     let (mine, dirs, root) = {
-        let st = STATE.read().unwrap();
+        let st = STATE.read().unwrap_or_else(|e| e.into_inner());
         (st.index.get(&t.id).map(|e| (e.path.clone(), e.list.clone())), folders(&st.index), st.folder.clone())
     };
     // Saved again, a song of a list's folder goes back in it (it stays that list's).
@@ -1060,7 +1074,7 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     std::fs::rename(&part, &path)?;
     drop(_writing);
     {
-        let mut st = STATE.write().unwrap();
+        let mut st = STATE.write().unwrap_or_else(|e| e.into_inner());
         // Saved again, it stays the song version of the videos it was already.
         let (mut first, mut videos) = st.index.get(&t.id).map(|e| (e.stands_for.clone(), e.videos.clone())).unwrap_or_default();
         if let Some(v) = stands_for {

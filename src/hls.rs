@@ -188,7 +188,7 @@ impl HlsSource {
         self.off = off;
         Some(match (ts, self.base) {
             (Some(t), Some(b)) => t - b,
-            _ => self.starts[k],
+            _ => self.starts.get(k).copied().unwrap_or(0.0),
         })
     }
 
@@ -257,7 +257,7 @@ impl Iterator for HlsSource {
 impl rodio::Source for HlsSource {
     /// A span per decoded frame, as `OpusSource` does (see there for why it ends).
     fn current_span_len(&self) -> Option<usize> {
-        Some((self.buf.len() - self.pos).max(self.channels as usize))
+        Some(self.buf.len().saturating_sub(self.pos).max(self.channels as usize))
     }
     fn channels(&self) -> rodio::ChannelCount {
         NonZero::new(self.channels).unwrap_or(NonZero::<u16>::MIN)

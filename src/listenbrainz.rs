@@ -50,7 +50,7 @@ static SENDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::defaul
 
 /// Load the saved token and any listens still waiting to be sent.
 pub fn init(data_dir: &Path) {
-    *STATE.lock().unwrap() = load_state(data_dir, Arc::new(Vault));
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = load_state(data_dir, Arc::new(Vault));
 }
 
 fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
@@ -74,11 +74,11 @@ fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
 
 /// The connected ListenBrainz user.
 pub fn user() -> Option<String> {
-    STATE.lock().unwrap().session.as_ref().map(|s| s.name.clone())
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).session.as_ref().map(|s| s.name.clone())
 }
 
 pub fn sign_out() {
-    disconnect(&mut STATE.lock().unwrap());
+    disconnect(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 fn disconnect(st: &mut State) {
@@ -114,18 +114,26 @@ fn is_current(st: &State, session: &Arc<Session>) -> bool {
 pub async fn connect(http: &reqwest::Client, token: &str) -> anyhow::Result<String> {
     let token = token.trim();
     anyhow::ensure!(!token.is_empty(), crate::tr!("settings-listenbrainz-token-missing"));
-    let v: Value = http.get(format!("{ROOT}validate-token")).header("Authorization", format!("Token {token}")).timeout(Duration::from_secs(20)).send().await?.json().await?;
+    let v: Value = http
+        .get(format!("{ROOT}validate-token"))
+        .header("Authorization", format!("Token {token}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     if !v["valid"].as_bool().unwrap_or(false) {
         anyhow::bail!(crate::tr!("settings-listenbrainz-token-refused"));
     }
     let name = v["user_name"].as_str().unwrap_or_default().to_owned();
     let session = Session { name: name.clone(), token: token.to_owned() };
     let (data_dir, credentials) = {
-        let st = STATE.lock().unwrap();
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         (st.data_dir.clone(), st.credentials.clone())
     };
     let queue = save_session(&data_dir, credentials.as_ref(), &session)?;
-    use_session(&mut STATE.lock().unwrap(), session, queue);
+    use_session(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()), session, queue);
     log::info!("listenbrainz: connected as {name}");
     Ok(name)
 }
@@ -136,10 +144,10 @@ pub fn now_playing(http: &reqwest::Client, s: &Listen) -> impl Future<Output = (
 }
 
 fn now_playing_with<F: Future<Output = anyhow::Result<()>> + Send>(state: &Mutex<State>, send: impl FnOnce(Arc<Session>) -> F + Send) -> impl Future<Output = ()> + Send {
-    let session = state.lock().unwrap().session.clone();
+    let session = state.lock().unwrap_or_else(|e| e.into_inner()).session.clone();
     async move {
         let Some(session) = session else { return };
-        if !is_current(&state.lock().unwrap(), &session) {
+        if !is_current(&state.lock().unwrap_or_else(|e| e.into_inner()), &session) {
             log::debug!("listenbrainz: skipping now playing from a replaced session");
             return;
         }
@@ -171,11 +179,11 @@ fn listen_with<F: Future<Output = anyhow::Result<()>> + Send>(
     l: Listen,
     mut send: impl FnMut(Vec<Listen>, Arc<Session>) -> F + Send,
 ) -> impl Future<Output = ()> + Send {
-    let session = state.lock().unwrap().session.clone();
+    let session = state.lock().unwrap_or_else(|e| e.into_inner()).session.clone();
     async move {
         let Some(session) = session else { return };
         {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if !is_current(&st, &session) {
                 log::debug!("listenbrainz: ignoring work from a replaced session");
                 return;
@@ -187,7 +195,7 @@ fn listen_with<F: Future<Output = anyhow::Result<()>> + Send>(
         let _sending = sending.lock().await;
         loop {
             let batch: Vec<Listen> = {
-                let st = state.lock().unwrap();
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if !is_current(&st, &session) {
                     log::debug!("listenbrainz: skipping queued work from a replaced session");
                     return;
@@ -199,7 +207,7 @@ fn listen_with<F: Future<Output = anyhow::Result<()>> + Send>(
             }
             let count = batch.len();
             let result = send(batch, session.clone()).await;
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             // Check and apply the result under one lock, including revoked tokens.
             if !is_current(&st, &session) {
                 log::debug!("listenbrainz: ignoring a response from a replaced session");
@@ -223,7 +231,8 @@ fn listen_with<F: Future<Output = anyhow::Result<()>> + Send>(
                     }
                 },
             }
-            st.queue.drain(..count);
+            let drop_n = count.min(st.queue.len());
+            st.queue.drain(..drop_n);
             persist_queue(&st);
         }
     }

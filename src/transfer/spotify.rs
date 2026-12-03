@@ -526,9 +526,15 @@ async fn client_token(http: &reqwest::Client, client_version: &str, client_id: &
 /// the main bundle; older builds kept them in lazy chunks, so those are searched as a fallback.
 async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> Result<Hashes> {
     let cache = data_dir.join(HASH_CACHE);
-    if let Some(h) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Hashes>(&b).ok())
-        && h.bundle == bundle
-        && h.ops.contains_key("fetchPlaylist")
+    let cache_read = cache.clone();
+    let bundle_owned = bundle.to_owned();
+    if let Ok(Some(h)) = tokio::task::spawn_blocking(move || {
+        std::fs::read(&cache_read)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Hashes>(&b).ok())
+            .filter(|h| h.bundle == bundle_owned && h.ops.contains_key("fetchPlaylist"))
+    })
+    .await
     {
         return Ok(h);
     }
@@ -557,7 +563,8 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     }
     ensure!(ops.contains_key("fetchPlaylist"), "couldn't find Spotify's fetchPlaylist query");
     let hashes = Hashes { bundle: bundle.to_owned(), ops };
-    let _ = std::fs::write(&cache, serde_json::to_vec(&hashes).unwrap_or_default());
+    let bytes = serde_json::to_vec(&hashes).unwrap_or_default();
+    let _ = tokio::task::spawn_blocking(move || std::fs::write(&cache, bytes)).await;
     Ok(hashes)
 }
 

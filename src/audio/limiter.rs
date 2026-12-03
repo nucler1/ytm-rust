@@ -20,6 +20,8 @@ const RELEASE_MS: f32 = 100.0;
 pub struct Limiter {
     /// Off, it passes everything through, the same lookahead behind.
     on: Arc<AtomicBool>,
+    /// Night Mode soft dynamic range compression (lifts quiet vocals, tames loud peaks).
+    night_mode: Option<Arc<AtomicBool>>,
     /// On as well before this frame: the stage before it turns peaks up (balance,
     /// crossfeed), and what it turned up is still in the lookahead after it stops.
     boost_until: u64,
@@ -48,6 +50,7 @@ impl Limiter {
         let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
         Self {
             on,
+            night_mode: None,
             boost_until: 0,
             channels,
             delay: vec![0.0; lookahead as usize * channels],
@@ -60,6 +63,12 @@ impl Limiter {
             attack,
             release,
         }
+    }
+
+    /// Attach the shared Night Mode (soft DRC) toggle.
+    pub fn with_night_mode(mut self, night_mode: Arc<AtomicBool>) -> Self {
+        self.night_mode = Some(night_mode);
+        self
     }
 
     /// On as well for the frame about to come in, and until it's out.
@@ -76,7 +85,12 @@ impl Limiter {
         if channel + 1 >= self.channels {
             self.end_frame();
         }
-        (out * self.gain).clamp(-1.0, 1.0)
+        let y = (out * self.gain).clamp(-1.0, 1.0);
+        if self.night_mode.as_ref().is_some_and(|n| n.load(Ordering::Relaxed)) {
+            (y * 1.55).tanh() * 0.72
+        } else {
+            y
+        }
     }
 
     fn end_frame(&mut self) {
