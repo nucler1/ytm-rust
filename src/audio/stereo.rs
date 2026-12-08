@@ -1,13 +1,13 @@
-//! Headphone crossfeed, mono and left/right balance on everything the app plays, after
-//! the equalizer.
+//! Headphone crossfeed, binaural 8D spatial audio, mono and left/right balance on
+//! everything the app plays, after the equalizer.
 //!
-//! The UI sets `StereoParams` (one atomic, so a frame never sees half a change); `Stereo`
-//! runs on the device's thread over each frame. Changes glide over `RAMP_MS` rather than
-//! jump, and with everything neutral it hands frames through untouched. Only the front
-//! pair of a surround device is touched, and a mono device not at all.
+//! The UI sets `StereoParams` (lock-free atomics, so a frame never sees half a change);
+//! `Stereo` runs on the device's thread over each frame. Changes glide over `RAMP_MS`
+//! rather than jump, and with everything neutral it hands frames through untouched.
+//! Only the front pair of a surround device is touched, and a mono device not at all.
 
 use std::f32::consts::{FRAC_PI_4, SQRT_2};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -83,13 +83,68 @@ impl Settings {
     }
 }
 
+/// Sample-accurate binaural 8D spatial audio settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spatial8d {
+    pub enabled: bool,
+    /// Orbit speed: 10 (slow, ~20 s/orbit) to 100 (fast, ~2.8 s/orbit). Default 35 (~7.5 s).
+    pub speed: u8,
+    /// Spatial depth, head-shadow & room ambience: 0 to 100%. Default 70%.
+    pub depth: u8,
+}
+
+impl Default for Spatial8d {
+    fn default() -> Self {
+        Self { enabled: false, speed: 35, depth: 70 }
+    }
+}
+
+impl Spatial8d {
+    pub const MIN_SPEED: u8 = 10;
+    pub const MAX_SPEED: u8 = 100;
+
+    fn to_bits(self) -> u32 {
+        let en = u32::from(self.enabled);
+        let sp = u32::from(self.speed.clamp(Self::MIN_SPEED, Self::MAX_SPEED));
+        // Store depth + 1 so 0 remains the "unset default" sentinel.
+        let dp = u32::from(self.depth.min(100)) + 1;
+        en | (sp << 8) | (dp << 16)
+    }
+
+    fn from_bits(bits: u32) -> Self {
+        if bits == 0 {
+            return Self::default();
+        }
+        let enabled = (bits & 1) == 1;
+        let raw_sp = ((bits >> 8) & 0xff) as u8;
+        let speed = if raw_sp == 0 { Self::default().speed } else { raw_sp.clamp(Self::MIN_SPEED, Self::MAX_SPEED) };
+        let raw_dp = ((bits >> 16) & 0xff) as u8;
+        let depth = if raw_dp == 0 { Self::default().depth } else { raw_dp.saturating_sub(1).min(100) };
+        Self { enabled, speed, depth }
+    }
+
+    /// Orbit frequency in Hz (`0.05 Hz` at speed 10 up to `0.35 Hz` at speed 100).
+    fn orbit_hz(self) -> f64 {
+        let t = (f64::from(self.speed.clamp(Self::MIN_SPEED, Self::MAX_SPEED)) - f64::from(Self::MIN_SPEED))
+            / f64::from(Self::MAX_SPEED - Self::MIN_SPEED);
+        0.05 + t * 0.30
+    }
+}
+
 /// What the UI wants, read by the device's thread. The default is neutral.
 #[derive(Default)]
-pub struct StereoParams(AtomicU32);
+pub struct StereoParams {
+    base: AtomicU32,
+    spatial_8d: AtomicU32,
+}
 
 impl StereoParams {
     pub fn set(&self, s: Settings) {
-        self.0.store(s.to_bits(), Ordering::Relaxed);
+        self.base.store(s.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_8d(&self, s: Spatial8d) {
+        self.spatial_8d.store(s.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -139,6 +194,194 @@ struct Delays {
     last: [f64; 2],
 }
 
+/// Fixed-size power-of-two ring buffer sizes (zero heap allocations on the audio thread).
+/// 128 samples covers 0.65 ms ITD up to 192 kHz (~125 samples).
+const ITD_BUF_LEN: usize = 128;
+const ITD_BUF_MASK: usize = ITD_BUF_LEN - 1;
+/// 4096 samples covers ~31 ms early reflections up to 128 kHz (clamped cleanly above).
+const ROOM_BUF_LEN: usize = 4096;
+const ROOM_BUF_MASK: usize = ROOM_BUF_LEN - 1;
+
+/// Audio-thread state for Binaural 8D Spatial Audio:
+/// - 160 Hz bass-anchor crossover (keeps sub-bass punchy and centered)
+/// - Fractional Interaural Time Difference (ITD) head-delay line (up to 0.65 ms)
+/// - Ear-shadow & front/back pinna low-pass filters
+/// - Subtle cross-ear early reflections for an "out-of-head" concert-space feel
+struct Spatial8dState {
+    phase: f64,
+    /// One-pole coefficient for 160 Hz bass crossover.
+    bass_alpha: f32,
+    bass_lp: [f32; 2],
+    /// One-pole coefficient for far-ear head shadow (~2.8 kHz).
+    shadow_alpha: f32,
+    shadow_lp: [f32; 2],
+    /// One-pole coefficient for behind-the-head pinna cue (~4.2 kHz).
+    back_alpha: f32,
+    back_lp: [f32; 2],
+    /// Fractional ITD delay ring buffer (one per ear).
+    itd_buf: [[f32; ITD_BUF_LEN]; 2],
+    itd_pos: usize,
+    max_itd_samples: f32,
+    /// Early-reflection room ambience ring buffer + damping filter.
+    room_buf: [[f32; ROOM_BUF_LEN]; 2],
+    room_pos: usize,
+    room_tap_l: usize,
+    room_tap_r: usize,
+    room_alpha: f32,
+    room_lp: [f32; 2],
+}
+
+impl Spatial8dState {
+    fn new(rate: f64) -> Self {
+        let one_pole = |hz: f64| -> f32 { (1.0 - (-TAU * hz / rate.max(1.0)).exp()).clamp(0.0, 1.0) as f32 };
+        let max_itd_samples = ((0.000_65 * rate) as f32).clamp(1.0, (ITD_BUF_LEN - 3) as f32);
+        let room_tap_l = ((0.023 * rate) as usize).clamp(1, ROOM_BUF_LEN - 2);
+        let room_tap_r = ((0.031 * rate) as usize).clamp(1, ROOM_BUF_LEN - 2);
+        Self {
+            phase: 0.0,
+            bass_alpha: one_pole(160.0),
+            bass_lp: [0.0; 2],
+            shadow_alpha: one_pole(2800.0),
+            shadow_lp: [0.0; 2],
+            back_alpha: one_pole(4200.0),
+            back_lp: [0.0; 2],
+            itd_buf: [[0.0; ITD_BUF_LEN]; 2],
+            itd_pos: 0,
+            max_itd_samples,
+            room_buf: [[0.0; ROOM_BUF_LEN]; 2],
+            room_pos: 0,
+            room_tap_l,
+            room_tap_r,
+            room_alpha: one_pole(3400.0),
+            room_lp: [0.0; 2],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bass_lp = [0.0; 2];
+        self.shadow_lp = [0.0; 2];
+        self.back_lp = [0.0; 2];
+        self.itd_buf = [[0.0; ITD_BUF_LEN]; 2];
+        self.itd_pos = 0;
+        self.room_buf = [[0.0; ROOM_BUF_LEN]; 2];
+        self.room_pos = 0;
+        self.room_lp = [0.0; 2];
+    }
+
+    #[inline]
+    fn read_itd(&self, ch: usize, delay_samples: f32) -> f32 {
+        let d = delay_samples.clamp(0.0, (ITD_BUF_LEN - 2) as f32);
+        let d0 = d as usize;
+        let frac = d - d0 as f32;
+        let idx0 = self.itd_pos.wrapping_sub(d0) & ITD_BUF_MASK;
+        let idx1 = idx0.wrapping_sub(1) & ITD_BUF_MASK;
+        let a = self.itd_buf[ch][idx0];
+        let b = self.itd_buf[ch][idx1];
+        a + frac * (b - a)
+    }
+
+    fn process(&mut self, x: [f32; 2], cfg: Spatial8d, rate: f64) -> [f32; 2] {
+        // Advance 360° orbit smoothly at sample rate.
+        self.phase += TAU * cfg.orbit_hz() / rate;
+        if self.phase >= TAU {
+            self.phase -= TAU;
+        }
+        let depth = f32::from(cfg.depth.min(100)) / 100.0;
+        let az = (self.phase.sin() as f32) * depth; // -1 (left) .. +1 (right)
+        let front_back = self.phase.cos() as f32; // +1 (front) .. -1 (behind head)
+
+        // 1. Bass-anchored crossover (~160 Hz stays centered and solid).
+        let mut low = [0.0f32; 2];
+        let mut high = [0.0f32; 2];
+        for i in 0..2 {
+            self.bass_lp[i] += self.bass_alpha * (x[i] - self.bass_lp[i]);
+            if self.bass_lp[i].abs() < 1e-20 {
+                self.bass_lp[i] = 0.0;
+            }
+            low[i] = self.bass_lp[i];
+            high[i] = x[i] - low[i];
+        }
+        let bass_mid = (low[0] + low[1]) * 0.5;
+        let anchored_low = [
+            low[0] + (bass_mid - low[0]) * (0.65 * depth),
+            low[1] + (bass_mid - low[1]) * (0.65 * depth),
+        ];
+
+        // 2. Write spatial high band into fractional ITD delay buffer.
+        self.itd_pos = (self.itd_pos + 1) & ITD_BUF_MASK;
+        self.itd_buf[0][self.itd_pos] = high[0];
+        self.itd_buf[1][self.itd_pos] = high[1];
+
+        // Far ear arrives later by up to 0.65 ms (physically realistic human head width).
+        let delay_l = az.max(0.0) * self.max_itd_samples;
+        let delay_r = (-az).max(0.0) * self.max_itd_samples;
+        let mut dl = self.read_itd(0, delay_l);
+        let mut dr = self.read_itd(1, delay_r);
+
+        // 3. Head-shadow low-pass on the far ear (high frequencies diffract less around the head).
+        self.shadow_lp[0] += self.shadow_alpha * (dl - self.shadow_lp[0]);
+        self.shadow_lp[1] += self.shadow_alpha * (dr - self.shadow_lp[1]);
+        for v in &mut self.shadow_lp {
+            if v.abs() < 1e-20 {
+                *v = 0.0;
+            }
+        }
+        let shadow_amt_l = az.max(0.0) * 0.55;
+        let shadow_amt_r = (-az).max(0.0) * 0.55;
+        dl += shadow_amt_l * (self.shadow_lp[0] - dl);
+        dr += shadow_amt_r * (self.shadow_lp[1] - dr);
+
+        // 4. Pinna front/back cue: gently soften treble when orbiting behind the head.
+        let behind = (-front_back).max(0.0) * depth * 0.42;
+        self.back_lp[0] += self.back_alpha * (dl - self.back_lp[0]);
+        self.back_lp[1] += self.back_alpha * (dr - self.back_lp[1]);
+        for v in &mut self.back_lp {
+            if v.abs() < 1e-20 {
+                *v = 0.0;
+            }
+        }
+        dl += behind * (self.back_lp[0] - dl);
+        dr += behind * (self.back_lp[1] - dr);
+
+        // 5. Constant-power azimuth panning with natural head-wrapped floor (far ear never goes dead).
+        let pan_angle = (az * 0.80 + 1.0) * FRAC_PI_4;
+        let gain_l = SQRT_2 * pan_angle.cos();
+        let gain_r = SQRT_2 * pan_angle.sin();
+        // Slight acoustic focus toward the orbiting source while preserving stereo imaging.
+        let orbit_mid = (dl + dr) * 0.5;
+        let focus = 0.35 * depth;
+        let src_l = dl + (orbit_mid - dl) * focus;
+        let src_r = dr + (orbit_mid - dr) * focus;
+        let panned = [src_l * gain_l, src_r * gain_r];
+
+        // 6. Subtle cross-ear early reflections for an "out-of-head" concert space.
+        self.room_pos = (self.room_pos + 1) & ROOM_BUF_MASK;
+        self.room_buf[0][self.room_pos] = panned[0];
+        self.room_buf[1][self.room_pos] = panned[1];
+        let ref_l = self.room_buf[1][self.room_pos.wrapping_sub(self.room_tap_l) & ROOM_BUF_MASK];
+        let ref_r = self.room_buf[0][self.room_pos.wrapping_sub(self.room_tap_r) & ROOM_BUF_MASK];
+        self.room_lp[0] += self.room_alpha * (ref_l - self.room_lp[0]);
+        self.room_lp[1] += self.room_alpha * (ref_r - self.room_lp[1]);
+        for v in &mut self.room_lp {
+            if v.abs() < 1e-20 {
+                *v = 0.0;
+            }
+        }
+        let room_wet = 0.16 * depth;
+
+        // Recombine solid centered bass + orbiting binaural highs + subtle room reflections.
+        let out = [
+            anchored_low[0] + panned[0] * (1.0 - 0.08 * depth) + self.room_lp[0] * room_wet,
+            anchored_low[1] + panned[1] * (1.0 - 0.08 * depth) + self.room_lp[1] * room_wet,
+        ];
+        if !out.iter().all(|s| s.is_finite()) {
+            self.reset();
+            return x;
+        }
+        out
+    }
+}
+
 /// How long a change takes: long enough not to click, short enough to feel at once.
 const RAMP_MS: f32 = 20.0;
 
@@ -148,14 +391,18 @@ pub struct Stereo {
     /// How far a glide moves per frame, of the whole way.
     step: f32,
     bits: u32,
+    spatial_bits: u32,
     want: Settings,
+    want_8d: Spatial8d,
     /// The crossfeed the filters are set to, which changes once its mix is down to 0.
     crossfeed: Crossfeed,
     coefs: Option<Coefs>,
     delays: Delays,
+    spatial_8d: Spatial8dState,
     /// How much of each the frame gets now, gliding to what `want` says. The balance
     /// glides as `pan`, so it holds the level partway too; `gains` are its.
     mix: f32,
+    spatial_mix: f32,
     mono: f32,
     pan: f32,
     gains: [f32; 2],
@@ -171,11 +418,15 @@ impl Stereo {
             rate,
             step: 1.0 / (rate as f32 * RAMP_MS / 1000.0).max(1.0),
             bits: 0,
+            spatial_bits: 0,
             want: Settings::default(),
+            want_8d: Spatial8d::default(),
             crossfeed: Crossfeed::Off,
             coefs: None,
             delays: Delays::default(),
+            spatial_8d: Spatial8dState::new(rate),
             mix: 0.0,
+            spatial_mix: 0.0,
             mono: 0.0,
             pan: 0.0,
             gains: [1.0; 2],
@@ -185,14 +436,17 @@ impl Stereo {
         s.read();
         s.set_crossfeed();
         (s.mix, s.mono, s.pan) = s.targets();
+        s.spatial_mix = if s.want_8d.enabled && !s.want.mono { 1.0 } else { 0.0 };
         s.gains = balance_gains(s.pan);
         s.glide();
         s
     }
 
     fn read(&mut self) {
-        self.bits = self.params.0.load(Ordering::Relaxed);
+        self.bits = self.params.base.load(Ordering::Relaxed);
         self.want = Settings::from_bits(self.bits);
+        self.spatial_bits = self.params.spatial_8d.load(Ordering::Relaxed);
+        self.want_8d = Spatial8d::from_bits(self.spatial_bits);
         self.idle = false;
     }
 
@@ -210,9 +464,10 @@ impl Stereo {
     }
 
     /// Whether this can take a peak past where it was: crossfeed's shelf can, on a sudden
-    /// swing, and the balance's near side does. The limiter's on meanwhile.
+    /// swing, binaural 8D's constant-power orbit + room reflections can, and the balance's
+    /// near side does. The limiter's on meanwhile.
     pub fn boosts(&self) -> bool {
-        !self.idle && (self.mix > 0.0 || self.pan != 0.0)
+        !self.idle && (self.mix > 0.0 || self.spatial_mix > 0.0 || self.pan != 0.0)
     }
 
     fn glide(&mut self) {
@@ -221,7 +476,9 @@ impl Stereo {
             self.set_crossfeed();
         }
         let (mix, mono, pan) = self.targets();
+        let spatial_target = if self.want_8d.enabled && !self.want.mono { 1.0 } else { 0.0 };
         step(&mut self.mix, mix, self.step);
+        step(&mut self.spatial_mix, spatial_target, self.step);
         step(&mut self.mono, mono, self.step);
         if self.pan != pan {
             // All the way across in one ramp's time.
@@ -232,7 +489,15 @@ impl Stereo {
             // Fresh for when it comes back up.
             self.delays = Delays::default();
         }
-        self.idle = self.want == Settings::default() && self.coefs.is_none() && self.mono == 0.0 && self.pan == 0.0;
+        if self.spatial_mix == 0.0 {
+            self.spatial_8d.reset();
+        }
+        self.idle = self.want == Settings::default()
+            && !self.want_8d.enabled
+            && self.coefs.is_none()
+            && self.spatial_mix == 0.0
+            && self.mono == 0.0
+            && self.pan == 0.0;
     }
 
     /// What crossfeed makes of the frame.
@@ -263,7 +528,9 @@ impl Stereo {
 
     /// One frame, its channels in the device's order (front left and right first).
     pub fn process(&mut self, frame: &mut [f32]) {
-        if self.params.0.load(Ordering::Relaxed) != self.bits {
+        if self.params.base.load(Ordering::Relaxed) != self.bits
+            || self.params.spatial_8d.load(Ordering::Relaxed) != self.spatial_bits
+        {
             self.read();
         }
         if self.idle {
@@ -277,6 +544,14 @@ impl Stereo {
         {
             let wet = self.crossfeed(c, x);
             x = std::array::from_fn(|i| x[i] + self.mix * (wet[i] - x[i]));
+        }
+        if self.spatial_mix > 0.0 {
+            let wet = self.spatial_8d.process(x, self.want_8d, self.rate);
+            x = if self.spatial_mix == 1.0 {
+                wet
+            } else {
+                std::array::from_fn(|i| x[i] + self.spatial_mix * (wet[i] - x[i]))
+            };
         }
         if self.mono > 0.0 {
             let mid = (x[0] + x[1]) / 2.0;
@@ -336,6 +611,70 @@ mod tests {
             }
         }
         assert_eq!(Settings::from_bits(0), Settings::default());
+    }
+
+    #[test]
+    fn spatial_8d_survives_the_atomic() {
+        assert_eq!(Spatial8d::from_bits(0), Spatial8d::default());
+        for enabled in [false, true] {
+            for speed in [10, 35, 65, 100] {
+                for depth in [0, 25, 70, 100] {
+                    let s = Spatial8d { enabled, speed, depth };
+                    assert_eq!(Spatial8d::from_bits(s.to_bits()), s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_8d_orbits_and_returns_to_idle_when_off() {
+        let p = Arc::new(StereoParams::default());
+        p.set_8d(Spatial8d { enabled: true, speed: 100, depth: 80 });
+        let mut st = Stereo::new(p.clone(), 48_000);
+        assert!(st.boosts());
+        assert!(!st.idle);
+
+        let mut saw_left_louder = false;
+        let mut saw_right_louder = false;
+        // At speed 100 (0.35 Hz), one full orbit is ~2.86 s; sample 3 s of 1 kHz tone.
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        for k in 0..144_000 {
+            let s = (2.0 * PI * 1_000.0 * k as f64 / 48_000.0).sin() as f32 * 0.4;
+            let y = run(&mut st, [s, s]);
+            assert!(y[0].is_finite() && y[1].is_finite());
+            sum_l += f64::from(y[0].abs());
+            sum_r += f64::from(y[1].abs());
+            if k % 4_800 == 4_799 {
+                if sum_l > sum_r * 1.15 {
+                    saw_left_louder = true;
+                }
+                if sum_r > sum_l * 1.15 {
+                    saw_right_louder = true;
+                }
+                sum_l = 0.0;
+                sum_r = 0.0;
+            }
+        }
+        assert!(saw_left_louder && saw_right_louder, "8D should orbit smoothly between both ears");
+
+        // Turning 8D off glides cleanly back to neutral idle.
+        p.set_8d(Spatial8d { enabled: false, speed: 35, depth: 70 });
+        noise().take(4_800).for_each(|x| _ = run(&mut st, x));
+        assert!(st.idle);
+        assert!(!st.boosts());
+        for x in noise().take(500) {
+            assert_eq!(run(&mut st, x), x);
+        }
+    }
+
+    #[test]
+    fn spatial_8d_recovers_from_nan_sample() {
+        let p = Arc::new(StereoParams::default());
+        p.set_8d(Spatial8d { enabled: true, speed: 50, depth: 75 });
+        let mut st = Stereo::new(p, 48_000);
+        let _ = run(&mut st, [f32::NAN, 0.25]);
+        assert!(noise().take(2_000).all(|x| run(&mut st, x).iter().all(|s| s.is_finite())));
     }
 
     #[test]

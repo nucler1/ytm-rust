@@ -229,7 +229,7 @@ fn entries(app: &App) -> Vec<Entry> {
         icon::HISTORY,
     );
     add(Group::Actions, act(Act::ToggleNightMode), if app.addon_night_mode { "Turn off Night Mode" } else { "Turn on Night Mode (soft DRC)" }, "", icon::VOLUME_1);
-    add(Group::Actions, act(Act::Toggle8dPan), if app.addon_8d_pan { "Turn off 8D Audio auto-pan" } else { "Turn on 8D Audio auto-pan" }, "", icon::HEADPHONES);
+    add(Group::Actions, act(Act::Toggle8dPan), if app.addon_8d_pan { "Turn off Binaural 8D Spatial Audio" } else { "Turn on Binaural 8D Spatial Audio" }, "", icon::HEADPHONES);
     add(Group::Actions, act(Act::ToggleFloatingLyrics), if app.addon_floating_lyrics { "Hide floating lyrics strip" } else { "Show floating lyrics strip" }, "", icon::MIC_VOCAL);
     add(Group::Actions, act(Act::ToggleAutoDuck), if app.addon_auto_duck { "Turn off Auto-Duck on mic" } else { "Turn on Auto-Duck on mic" }, "", icon::VOLUME_X);
     if song {
@@ -546,7 +546,8 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             }
             Act::Toggle8dPan => {
                 app.addon_8d_pan = !app.addon_8d_pan;
-                app.toast(if app.addon_8d_pan { "8D Audio auto-pan enabled" } else { "8D Audio auto-pan disabled" });
+                app.sync_8d();
+                app.toast(if app.addon_8d_pan { "Binaural 8D Spatial Audio enabled" } else { "Binaural 8D Spatial Audio disabled" });
             }
             Act::ToggleNightMode => {
                 app.addon_night_mode = !app.addon_night_mode;

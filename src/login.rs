@@ -81,7 +81,7 @@ pub const SPOTIFY_FLAG: &str = "--login-spotify";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
 pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("login".into())
         .spawn(move || {
             let res = std::env::current_exe().and_then(|exe| {
@@ -111,8 +111,10 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                     }
                 }
             })
-        })
-        .expect("spawn login thread");
+        });
+    if let Err(e) = spawn_res {
+        log::error!("login: couldn't spawn sign-in thread: {e}");
+    }
 }
 
 /// For a webview window's process. WebKitGTK's DMA-BUF renderer draws nothing at all

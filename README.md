@@ -1,6 +1,6 @@
 # YouTube Music
 
-A fast, lightweight native desktop client for YouTube Music written in Rust (`v0.4.4`), built with `eframe` / `egui`, `rodio`, and `tokio`.
+A fast, lightweight native desktop client for YouTube Music written in Rust (`v0.4.5`), built with `eframe` / `egui`, `rodio`, and `tokio`.
 
 ---
 

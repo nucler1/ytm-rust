@@ -321,7 +321,7 @@ impl Channel {
         if self.pending.len() < 4 {
             return Ok(None);
         }
-        let len = u32::from_be_bytes(self.pending[..4].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes([self.pending[0], self.pending[1], self.pending[2], self.pending[3]]) as usize;
         if len > MAX_MESSAGE {
             bail!("a {len}-byte message from the speaker");
         }

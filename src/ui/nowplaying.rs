@@ -1179,7 +1179,7 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     if let Some(p) = vresp.interact_pointer_pos()
         && (vresp.dragged() || vresp.clicked())
     {
-        app.audio.set_volume(((track_r.bottom() - p.y) / track_r.height()).clamp(0.0, app.max_volume()));
+        app.audio.set_volume(((track_r.bottom() - p.y) / track_r.height().max(1.0)).clamp(0.0, app.max_volume()));
     }
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
     let mute = cover_glyph(ui, mute_at, vglyph, 17.0 * s, "mute", if vol > 0.0 { crate::tr!("ui-mute") } else { crate::tr!("ui-unmute") }, true);
@@ -1500,11 +1500,15 @@ fn song_video_switch(app: &mut App, ui: &mut Ui, header: Rect) {
     let corner_x = if look.at_right { ui.max_rect().right() - 170.0 } else { ui.max_rect().left() };
     let header = if look.at_corner { Rect::from_min_size(pos2(corner_x, ui.max_rect().bottom() - header.height()), vec2(170.0, header.height())) } else { header };
     let header = header.translate(vec2(0.0, look.y_offset_full.filter(|_| app.fullscreen).unwrap_or(0.0)));
-    let rect = Rect::from_center_size(header.center(), vec2(170.0, header.height()));
-    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    row.spacing_mut().item_spacing.x = 6.0;
+    let song_label = crate::tr!("ui-song");
+    let video_label = crate::tr!("ui-video");
+    let chip_w = |label: &str| {
+        ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.5), Color32::WHITE).size().x + 28.0
+    };
+    let chips_total_w = chip_w(song_label) + 6.0 + chip_w(video_label);
+    let capsule_w = if look.plain { 150.0 } else { (chips_total_w + 8.0).max(142.0) };
     if look.back.is_some() || look.stroke > 0.0 {
-        let back = Rect::from_center_size(header.center(), vec2(150.0, 42.0));
+        let back = Rect::from_center_size(header.center(), vec2(capsule_w, 42.0));
         let radius = look.radius.unwrap_or(21.0);
         if let Some(g) = app.look().app.glass.switch {
             crate::shader::frost(ui.painter(), back, crate::shader::Frost { look: g, radius, opacity: 1.0, fade: 0.0 });
@@ -1535,9 +1539,12 @@ fn song_video_switch(app: &mut App, ui: &mut Ui, header: Rect) {
             widgets::focus_ring(ui, &resp, r, look.radius.unwrap_or(17.0));
             resp.clicked()
         };
-        (word(ui, crate::tr!("ui-song"), -36.0, !picked), word(ui, crate::tr!("ui-video"), 34.0, picked))
+        (word(ui, song_label, -36.0, !picked), word(ui, video_label, 34.0, picked))
     } else {
-        (widgets::chip(&mut row, crate::tr!("ui-song"), !picked).clicked(), widgets::chip(&mut row, crate::tr!("ui-video"), picked).clicked())
+        let row_rect = Rect::from_center_size(header.center(), vec2(chips_total_w, 34.0));
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        row.spacing_mut().item_spacing.x = 6.0;
+        (widgets::chip(&mut row, song_label, !picked).clicked(), widgets::chip(&mut row, video_label, picked).clicked())
     };
     if (song && picked) || (video && !picked) {
         let on_song = app.current().is_some_and(|t| !t.has_video());

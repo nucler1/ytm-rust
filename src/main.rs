@@ -315,7 +315,7 @@ fn main() -> eframe::Result {
 
             if let Some(rs) = &cc.wgpu_render_state {
                 let info = rs.adapter.get_info();
-                log::info!("wgpu: {} ({:?}, driver {} {})", info.name, info.backend, info.driver, info.driver_info);
+                log::info!("wgpu: {} ({:?}, {:?}, driver {} {})", info.name, info.device_type, info.backend, info.driver, info.driver_info);
             }
             // The animated background needs the GPU context; without it the UI falls back
             // to a flat gradient.
@@ -325,7 +325,9 @@ fn main() -> eframe::Result {
             }
             let bg = match (&cc.gl, &cc.wgpu_render_state) {
                 (Some(gl), _) if shader => shader::Background::new(gl).map_err(|e| log::warn!("background shader unavailable: {e:#}")).ok(),
-                (_, Some(rs)) if shader => Some(shader::Background::new_wgpu(rs)),
+                (_, Some(rs)) if shader => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shader::Background::new_wgpu(rs)))
+                    .map_err(|_| log::warn!("wgpu background shader unavailable on this GPU; falling back to flat gradient"))
+                    .ok(),
                 _ => None,
             };
 
@@ -345,11 +347,20 @@ fn main() -> eframe::Result {
             renderer::Renderer::Wgpu if renderer::retrying() => {
                 log::error!("renderer: {} fallback failed: {error}", renderer::api_name());
             }
-            // A wgpu window that won't open would fail the same way at every launch: go
-            // back to OpenGL for the next one.
+            // A wgpu window that won't open would fail the same way at every launch: save
+            // OpenGL and seamlessly relaunch once into OpenGL if the window never started.
             renderer::Renderer::Wgpu => {
-                log::error!("renderer: {} failed to start; switching back to OpenGL", renderer::api_name());
+                log::error!("renderer: {} failed to start ({error}); switching back to OpenGL", renderer::api_name());
                 let _ = renderer::save(&data_dir(), renderer::Renderer::OpenGl);
+                if !started.get() && !renderer::retrying_opengl() {
+                    let args = renderer::opengl_retry_args(std::env::args_os().skip(1));
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if let Ok(exe) = std::env::current_exe()
+                        && update::start_after_exit_with_args(&exe, &args)
+                    {
+                        return Ok(());
+                    }
+                }
             }
             // Start a fresh process: eframe's event loop and GPU state cannot be reset
             // after a failed OpenGL startup.

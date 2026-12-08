@@ -283,6 +283,12 @@ impl App {
     }
 
     pub(super) fn lastfm_sign_in(&mut self) {
+        if (!self.lastfm_api_key.trim().is_empty() || !self.lastfm_api_secret.trim().is_empty())
+            && let Err(e) = crate::lastfm::set_app_keys(&self.lastfm_api_key, &self.lastfm_api_secret)
+        {
+            self.toast(format!("Last.fm: {e}"));
+            return;
+        }
         if self.lastfm_busy.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -342,6 +348,7 @@ impl App {
         crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
+        ctx.request_repaint();
         log::info!("app icon: {id}");
     }
 
@@ -358,6 +365,7 @@ impl App {
         crate::appicon::sync_shortcuts(id, self.backend.data_dir());
         // `tray_window` makes it again with the new icon.
         self.tray = None;
+        ctx.request_repaint();
         log::info!("app icon: {id}");
     }
 

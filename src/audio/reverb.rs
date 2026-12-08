@@ -202,10 +202,18 @@ impl Reverb {
             [l, r, ..] => (l, r),
             [] => return false,
         };
+        if !l.is_finite() || !r.is_finite() {
+            self.sides = None;
+            return false;
+        }
         let input = (l + r) * INPUT_GAIN + NOT_DENORMAL;
         let (scale, feedback, damp) = (self.scale, self.feedback, self.damp);
         let sides = self.sides.get_or_insert_with(|| Box::new([Side::new(scale, 0), Side::new(scale, SPREAD)]));
         let wet = [sides[0].run(input, feedback, damp), sides[1].run(input, feedback, damp)];
+        if !wet[0].is_finite() || !wet[1].is_finite() {
+            self.sides = None;
+            return false;
+        }
         let dry = 1.0 - DRY_DIP * self.mix / MAX_WET;
         match frame {
             [m] => *m = *m * dry + self.mix * (wet[0] + wet[1]) * 0.5,
@@ -222,6 +230,18 @@ impl Reverb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_sample_doesnt_poison_reverb() {
+        let (_, mut r) = reverb(80, RoomSize::BigHall);
+        let mut bad = [f32::NAN, 0.25];
+        let _ = r.process(&mut bad);
+        for _ in 0..4_800 {
+            let mut f = [0.25, -0.25];
+            assert!(r.process(&mut f));
+            assert!(f[0].is_finite() && f[1].is_finite());
+        }
+    }
 
     fn reverb(amount: u8, room: RoomSize) -> (Arc<ReverbParams>, Reverb) {
         let params = Arc::new(ReverbParams::default());

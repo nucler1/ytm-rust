@@ -79,6 +79,8 @@ impl Limiter {
     /// One sample in (channel `channel` of the frame), the one from `LOOKAHEAD_MS`
     /// earlier out.
     pub fn process(&mut self, s: f32, channel: usize) -> f32 {
+        // Never allow non-finite decoded samples (NaN/Inf) to poison gain, peaks, or DAC output.
+        let s = if s.is_finite() { s } else { 0.0 };
         let out = std::mem::replace(&mut self.delay[self.at], s);
         self.at = (self.at + 1) % self.delay.len();
         self.peak = self.peak.max(s.abs());
@@ -180,5 +182,18 @@ mod tests {
         let out = run(&mut l, 4_800, |i| sine(i, 0.95));
         assert_eq!(out[1_000 * 2], sine(1_000 - 96, 0.95));
         assert!(out.iter().all(|s| s.abs() <= 0.95));
+    }
+
+    #[test]
+    fn non_finite_samples_never_poison_output() {
+        let mut l = limiter(true).with_night_mode(Arc::new(AtomicBool::new(true)));
+        let out = run(&mut l, 600, |i| match i {
+            10 => f32::NAN,
+            11 => f32::INFINITY,
+            12 => f32::NEG_INFINITY,
+            _ => sine(i, 0.5),
+        });
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(l.gain.is_finite() && l.gain > 0.0);
     }
 }

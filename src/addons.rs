@@ -106,10 +106,7 @@ impl DeviceProfiles {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -140,10 +137,7 @@ impl Bookmarks {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -257,6 +251,8 @@ const BACKUP_FILES: &[&str] = &[
     "blocked_filters.json",
     "app_icon",
     "app_icon_names.json",
+    "spotify_sync.json",
+    "queue_snapshots.json",
 ];
 
 const BACKUP_DIRS: &[&str] = &["playlist_covers", "custom_icons"];
@@ -274,12 +270,14 @@ pub fn export_backup_zip(data_dir: &Path, dst_zip: &Path) -> anyhow::Result<usiz
             count += 1;
         }
     }
+    const MAX_EXPORT_ENTRY: u64 = 16 * 1024 * 1024;
     for &dir_name in BACKUP_DIRS {
         let dir = data_dir.join(dir_name);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_file()
+                    && entry.metadata().is_ok_and(|m| m.len() <= MAX_EXPORT_ENTRY)
                     && let Some(fname) = p.file_name().and_then(|n| n.to_str())
                     && let Ok(bytes) = std::fs::read(&p)
                 {
@@ -385,6 +383,17 @@ pub fn export_recap_png(dst: &Path, stats: &crate::stats::Stats) -> anyhow::Resu
     Ok(())
 }
 
+fn read_capped_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    const MAX_ADDON_JSON_BYTES: u64 = 16 * 1024 * 1024;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_ADDON_JSON_BYTES) {
+        return T::default();
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -421,10 +430,7 @@ impl TrackTrims {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -487,10 +493,7 @@ impl PlayHistory {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -534,10 +537,7 @@ impl SongTags {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -608,10 +608,7 @@ impl ArtistEqProfiles {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -726,7 +723,7 @@ pub fn local_day_hour_min() -> (u32, u8, u8) {
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = (y - era * 400) as u64;
         let m = u64::from(st.month);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day) - 1;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day).saturating_sub(1);
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = (era * 146097 + doe as i64 - 719468).max(0) as u32;
         (days, (st.hour as u8).min(23), (st.minute as u8).min(59))
@@ -793,7 +790,9 @@ pub fn extract_url_from_shortcut(path: &Path) -> Option<String> {
     if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("url")) {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
     for line in text.lines() {
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
         if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("URL=")) {
@@ -871,10 +870,7 @@ impl PlaylistProfiles {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -919,10 +915,7 @@ impl BlockedFilters {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_capped_json(&Self::path(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) {
@@ -1113,7 +1106,7 @@ pub fn local_year_month_day() -> (u16, u8, u32) {
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = (y - era * 400) as u64;
         let m = u64::from(st.month);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day) - 1;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day).saturating_sub(1);
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let day_idx = (era * 146097 + doe as i64 - 719468).max(0) as u32;
         (st.year, (st.month as u8).clamp(1, 12), day_idx)

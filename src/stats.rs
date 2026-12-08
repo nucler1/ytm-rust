@@ -33,7 +33,7 @@ fn local_day_and_hour() -> (u32, usize) {
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = (y - era * 400) as u64;
         let m = u64::from(st.month);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day) - 1;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(st.day).saturating_sub(1);
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = (era * 146097 + doe as i64 - 719468).max(0) as u32;
         (days, usize::from(st.hour).min(23))
@@ -77,7 +77,12 @@ impl Stats {
     }
 
     pub fn load(data_dir: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(Self::path(data_dir)) else {
+        const MAX_STATS_BYTES: u64 = 16 * 1024 * 1024;
+        let path = Self::path(data_dir);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_STATS_BYTES) {
+            return Self::default();
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
             return Self::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_default()
@@ -149,6 +154,10 @@ impl Stats {
         self.total_secs = self.total_secs.saturating_add(delta_secs);
         let (day, hour) = local_day_and_hour();
         *self.daily_secs.entry(day).or_insert(0) = self.daily_secs.get(&day).copied().unwrap_or(0).saturating_add(delta_secs);
+        if self.daily_secs.len() > 800 {
+            let keep_from = day.saturating_sub(730);
+            self.daily_secs.retain(|&d, _| d >= keep_from && d <= day.saturating_add(1));
+        }
         self.hourly_secs[hour] = self.hourly_secs[hour].saturating_add(delta_secs);
         if self.tracks.len() >= MAX_TRACKS
             && !self.tracks.contains_key(id)

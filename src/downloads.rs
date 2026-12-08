@@ -211,7 +211,11 @@ fn unfragment_all(paths: Vec<PathBuf>) {
         let part = path.with_extension("m4a.plain.part");
         let done = (|| -> anyhow::Result<Option<&str>> {
             let was = |m: std::fs::Metadata| anyhow::Ok((m.len(), m.modified()?));
+            const MAX_UNFRAGMENT_BYTES: u64 = 128 * 1024 * 1024;
             let before = was(std::fs::metadata(path)?)?;
+            if before.0 > MAX_UNFRAGMENT_BYTES {
+                return Ok(Some("file too large to rewrite in memory"));
+            }
             let data = std::fs::read(path)?;
             let Some(plain) = crate::m4a::unfragment(&data) else { return Ok(Some("laid out unlike YouTube's")) };
             std::fs::write(&part, plain)?;

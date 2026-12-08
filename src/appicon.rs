@@ -922,8 +922,20 @@ fn encode_multi_ico(square: &image::DynamicImage) -> anyhow::Result<Vec<u8>> {
 /// Import a user image (PNG, JPG, WebP, or PNG-embedded ICO) as the custom icon for slot `id`.
 #[allow(dead_code)]
 pub fn set_custom_icon(data_dir: &Path, id: &str, src_path: &Path) -> anyhow::Result<()> {
+    const MAX_ICON_BYTES: u64 = 16 * 1024 * 1024;
     init_custom(data_dir);
+    let meta = std::fs::metadata(src_path)?;
+    anyhow::ensure!(meta.len() <= MAX_ICON_BYTES, "Icon file is too large (max 16 MB)");
     let raw = std::fs::read(src_path)?;
+    let decode_bounded = |bytes: &[u8]| -> anyhow::Result<image::DynamicImage> {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        Ok(reader.decode()?)
+    };
     let img = if src_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ico")) {
         // Try largest PNG frame embedded in the .ico first, then fall back to generic decode.
         let u16_at = |i: usize| raw.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
@@ -937,13 +949,13 @@ pub fn set_custom_icon(data_dir: &Path, id: &str, src_path: &Path) -> anyhow::Re
                 Some((w, raw.get(off..off.checked_add(len)?)?))
             })
             .max_by_key(|(w, _)| *w)
-            .and_then(|(_, bytes)| image::load_from_memory(bytes).ok());
+            .and_then(|(_, bytes)| decode_bounded(bytes).ok());
         match best {
             Some(im) => im,
-            None => image::ImageReader::new(std::io::Cursor::new(&raw)).with_guessed_format()?.decode()?,
+            None => decode_bounded(&raw)?,
         }
     } else {
-        image::ImageReader::new(std::io::Cursor::new(&raw)).with_guessed_format()?.decode()?
+        decode_bounded(&raw)?
     };
     let (w, h) = (img.width(), img.height());
     let side = w.min(h).max(1);

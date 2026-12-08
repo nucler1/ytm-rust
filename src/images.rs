@@ -491,15 +491,32 @@ fn save_playlist_cover_img(id: &str, img: image::DynamicImage) -> anyhow::Result
 
 /// Center-crop and resize `src_path` (PNG/JPEG/WebP) to at most 512x512 PNG, save it under
 /// `<data_dir>/playlist_covers/<id>.png`, and return `(old_uri_to_forget, new_uri)`.
+fn cover_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 pub fn set_playlist_cover(id: &str, src_path: &std::path::Path) -> anyhow::Result<(Option<String>, String)> {
-    let img = image::ImageReader::open(src_path)?.with_guessed_format()?.decode()?;
+    const MAX_COVER_BYTES: u64 = 24 * 1024 * 1024;
+    let meta = std::fs::metadata(src_path)?;
+    anyhow::ensure!(meta.len() <= MAX_COVER_BYTES, "Cover image is too large (max 24 MB)");
+    let mut reader = image::ImageReader::open(src_path)?.with_guessed_format()?;
+    reader.limits(cover_decode_limits());
+    let img = reader.decode()?;
     save_playlist_cover_img(id, img)
 }
 
 /// Decode image `bytes` (PNG/JPEG/WebP), center-crop and resize to at most 512x512 PNG, and save
 /// as the custom cover for playlist `id` (used when importing playlists from Spotify).
 pub fn set_playlist_cover_bytes(id: &str, bytes: &[u8]) -> anyhow::Result<(Option<String>, String)> {
-    let img = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.decode()?;
+    const MAX_COVER_BYTES: usize = 24 * 1024 * 1024;
+    anyhow::ensure!(bytes.len() <= MAX_COVER_BYTES, "Cover image is too large (max 24 MB)");
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(cover_decode_limits());
+    let img = reader.decode()?;
     save_playlist_cover_img(id, img)
 }
 

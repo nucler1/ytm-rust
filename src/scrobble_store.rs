@@ -151,7 +151,8 @@ impl QueueFile {
     fn temp_path(&self) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        self.0.with_file_name(format!("{}.tmp-{}-{at}-{}", self.0.file_name().unwrap().to_string_lossy(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+        let base = self.0.file_name().and_then(|n| n.to_str()).unwrap_or("queue");
+        self.0.with_file_name(format!("{base}.tmp-{}-{at}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
     }
 }
 

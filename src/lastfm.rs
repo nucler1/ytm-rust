@@ -20,6 +20,7 @@ const API_KEY: &str = "f66d99b311f6d58e14be93a8a6cd8893";
 const SECRET: &str = "403541d654c21a4fcd515c9b3eb474d9";
 const ROOT: &str = "https://ws.audioscrobbler.com/2.0/";
 const VAULT: &str = "lastfm";
+const APP_VAULT: &str = "lastfm_app";
 /// Last.fm takes up to 50 scrobbles per request.
 const BATCH: usize = 50;
 /// How long to wait for the user to allow access in the browser.
@@ -43,12 +44,13 @@ struct Session {
 
 struct State {
     session: Option<Arc<Session>>,
+    app_keys: Option<(String, String)>,
     data_dir: PathBuf,
     queue: Vec<Scrobble>,
     credentials: Arc<dyn Credentials>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { session: None, data_dir: PathBuf::new(), queue: Vec::new(), credentials: Arc::new(Vault) }));
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { session: None, app_keys: None, data_dir: PathBuf::new(), queue: Vec::new(), credentials: Arc::new(Vault) }));
 /// One send at a time, so a queued scrobble never goes out twice.
 static SENDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
@@ -66,6 +68,12 @@ fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
         }
         Some(Arc::new(Session { name: name.to_owned(), key: key.to_owned() }))
     });
+    let app_keys = credentials.get(APP_VAULT, data_dir).and_then(|b| {
+        let s = String::from_utf8(b).ok()?;
+        let (k, sec) = s.split_once('\n')?;
+        let (k, sec) = (k.trim(), sec.trim());
+        (!k.is_empty() && !sec.is_empty()).then(|| (k.to_owned(), sec.to_owned()))
+    });
     let queue = match QueueFile(data_dir.join("lastfm_queue.json")).restore(session.as_ref().map(|s| s.name.as_str())) {
         Ok(queue) => queue,
         Err(e) => {
@@ -73,7 +81,34 @@ fn load_state(data_dir: &Path, credentials: Arc<dyn Credentials>) -> State {
             Vec::new()
         }
     };
-    State { session, data_dir: data_dir.to_owned(), queue, credentials }
+    State { session, app_keys, data_dir: data_dir.to_owned(), queue, credentials }
+}
+
+/// Saved custom Last.fm API key & shared secret, if configured by the user.
+pub fn app_keys() -> Option<(String, String)> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).app_keys.clone()
+}
+
+/// Save custom Last.fm API key & shared secret into the credential vault.
+pub fn set_app_keys(api_key: &str, secret: &str) -> anyhow::Result<()> {
+    let (k, sec) = (api_key.trim(), secret.trim());
+    anyhow::ensure!(!k.is_empty() && !sec.is_empty(), "Enter both your Last.fm API key and shared secret");
+    let (data_dir, credentials) = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (st.data_dir.clone(), st.credentials.clone())
+    };
+    credentials.set(APP_VAULT, &data_dir, format!("{k}\n{sec}").as_bytes())?;
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).app_keys = Some((k.to_owned(), sec.to_owned()));
+    Ok(())
+}
+
+fn active_keys() -> (String, String) {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .app_keys
+        .clone()
+        .unwrap_or_else(|| (API_KEY.to_owned(), SECRET.to_owned()))
 }
 
 /// The signed-in Last.fm user.
@@ -119,7 +154,8 @@ fn is_current(st: &State, session: &Arc<Session>) -> bool {
 pub async fn sign_in(http: &reqwest::Client) -> anyhow::Result<String> {
     let token = call(http, "auth.getToken", &[], None, false).await?;
     let token = token["token"].as_str().ok_or_else(|| anyhow::anyhow!("no token from Last.fm"))?.to_owned();
-    open_browser(&format!("https://www.last.fm/api/auth/?api_key={API_KEY}&token={token}"));
+    let (api_key, _) = active_keys();
+    open_browser(&format!("https://www.last.fm/api/auth/?api_key={api_key}&token={token}"));
     let t0 = std::time::Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -295,7 +331,7 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 /// md5 of every parameter as name+value, sorted by name, then the secret.
-fn signature(params: &[(&str, &str)]) -> String {
+fn signature(params: &[(&str, &str)], secret: &str) -> String {
     let mut sorted = params.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     let mut h = Md5::new();
@@ -303,23 +339,29 @@ fn signature(params: &[(&str, &str)]) -> String {
         h.update(k.as_bytes());
         h.update(v.as_bytes());
     }
-    h.update(SECRET.as_bytes());
+    h.update(secret.as_bytes());
     format!("{:x}", h.finalize())
 }
 
 async fn call(http: &reqwest::Client, method: &str, params: &[(&str, &str)], sk: Option<&str>, post: bool) -> anyhow::Result<Value> {
-    let mut all = vec![("method", method), ("api_key", API_KEY)];
+    let (api_key, secret) = active_keys();
+    let mut all = vec![("method", method), ("api_key", api_key.as_str())];
     all.extend_from_slice(params);
     if let Some(sk) = sk {
         all.push(("sk", sk));
     }
-    let sig = signature(&all);
+    let sig = signature(&all, &secret);
     all.push(("api_sig", &sig));
     all.push(("format", "json"));
     let req = if post { http.post(ROOT).form(&all) } else { http.get(ROOT).query(&all) };
     let v: Value = req.timeout(Duration::from_secs(20)).send().await?.json().await?;
     if let Some(code) = v["error"].as_u64() {
-        return Err(ApiError(code, v["message"].as_str().unwrap_or_default().to_owned()).into());
+        let msg = if code == 26 {
+            "API key suspended — paste your own free Last.fm API key & shared secret below (last.fm/api/account/create)".to_owned()
+        } else {
+            v["message"].as_str().unwrap_or_default().to_owned()
+        };
+        return Err(ApiError(code, msg).into());
     }
     Ok(v)
 }
@@ -351,7 +393,7 @@ mod tests {
 
     #[test]
     fn signature_sorts_params_and_appends_the_secret() {
-        let sig = signature(&[("method", "auth.getToken"), ("api_key", API_KEY)]);
+        let sig = signature(&[("method", "auth.getToken"), ("api_key", API_KEY)], SECRET);
         let mut h = Md5::new();
         h.update(format!("api_key{API_KEY}methodauth.getToken{SECRET}"));
         let want = format!("{:x}", h.finalize());

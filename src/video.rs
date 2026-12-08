@@ -740,7 +740,8 @@ impl Download<'_> {
                     let url = format!("{}&range={at}-{}", self.url.borrow(), self.to);
                     self.resp = Some(self.http.get(&url).header("User-Agent", crate::innertube::UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?);
                 }
-                anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await?)
+                let resp = self.resp.as_mut().ok_or_else(|| anyhow::anyhow!("video stream response missing"))?;
+                anyhow::Ok(resp.chunk().await?)
             });
             match got {
                 Ok(Some(chunk)) => {

@@ -11,7 +11,7 @@ use super::{Action, App, LibTab, Page};
 use crate::model::{Target, Thumb, Track as YtTrack};
 use crate::theme::{self, icon};
 use crate::transfer::spotify::{Entry, Source, Track};
-use crate::transfer::{Account, Decision, Dest, Job, Phase, Search, is_likes};
+use crate::transfer::{Account, Decision, Dest, Job, Phase, Search, SyncLink, is_likes, now_unix};
 
 /// Spotify's green, for its badge.
 const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
@@ -53,6 +53,28 @@ pub struct Setup {
     /// The review is open; until then the song list stays up so the matches can be looked over.
     reviewing: bool,
     pending_import_all: bool,
+    pending_sync_all: bool,
+    /// Step 3: sync into an existing YouTube Music playlist instead of creating a new one.
+    dest_sync: bool,
+    /// Selected existing YouTube Music playlist ID when `dest_sync` is true.
+    sync_yt_id: Option<String>,
+    /// Keep a newly created playlist linked for incremental Spotify sync.
+    keep_synced: bool,
+    /// Enable periodic auto-sync when linking a playlist.
+    sync_auto: bool,
+    /// Mirror removals (remove tracks from YTM that were removed from Spotify).
+    sync_mirror: bool,
+    /// Last app-time when background auto-sync due check ran.
+    auto_sync_checked_at: Option<f64>,
+}
+
+impl Setup {
+    /// Pre-select an existing YouTube Music playlist for linking on the Transfer page.
+    pub fn prepare_link_for_yt(&mut self, yt_playlist_id: &str) {
+        self.dest_sync = true;
+        self.sync_yt_id = Some(yt_playlist_id.to_owned());
+        self.to_liked = false;
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -160,6 +182,34 @@ fn progress_of(count: usize, state: &str) -> String {
     crate::tr!("transfer-progress-of", count = fmt_n(count), state = state)
 }
 
+fn yt_playlists_list(app: &App) -> Vec<(String, String)> {
+    app.library
+        .as_ref()
+        .map(|l| {
+            l.playlists
+                .iter()
+                .filter_map(|c| match &c.target {
+                    Target::Playlist(id) if !matches!(id.as_str(), "LM" | "SE") => Some((id.clone(), c.title.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fmt_ago(unix: u64) -> String {
+    if unix == 0 {
+        return "Never synced".to_owned();
+    }
+    let diff = now_unix().saturating_sub(unix);
+    match diff {
+        0..60 => "Synced just now".to_owned(),
+        60..3600 => format!("Synced {}m ago", diff / 60),
+        3600..86400 => format!("Synced {}h ago", diff / 3600),
+        _ => format!("Synced {}d ago", diff / 86400),
+    }
+}
+
 fn fmt_secs(s: u64) -> String {
     match s {
         0..60 => crate::tr!("transfer-seconds", count = s),
@@ -252,6 +302,12 @@ fn setup(app: &mut App, ui: &mut Ui) {
         ui.add_space(18.0);
     }
 
+    let sync_links = xfer.sync_links();
+    if !sync_links.is_empty() {
+        synced_playlists_card(app, ui, &sync_links);
+        ui.add_space(18.0);
+    }
+
     let account = xfer.account.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let library: &[Entry] = match &account {
         Account::SignedIn { library, .. } => library,
@@ -275,11 +331,26 @@ fn setup(app: &mut App, ui: &mut Ui) {
     let gap = 18.0;
     let left_w = if wide { (ui.available_width() - gap) * 0.58 } else { ui.available_width() };
     let mut start = false;
+    let mut sync_all_lib = false;
     let mut body = |ui: &mut Ui, col: usize| {
         if col == 0 {
             settings_card(ui, |ui| {
                 ui.add_space(14.0);
-                small_caps(ui, 1, crate::tr!("transfer-step-what"));
+                let sp_pl_count = library.iter().filter(|e| matches!(e.source, Source::Playlist(_))).count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("1 · {}", crate::tr!("transfer-step-what").to_uppercase())).font(theme::bold(11.5)).color(theme::text_faint()));
+                    if sp_pl_count > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pill(ui, "Sync all playlists", Some(icon::REPEAT), false)
+                                .on_hover_text(format!("Sync all {sp_pl_count} Spotify playlists into YouTube Music (reuses matching playlists, links new ones)"))
+                                .clicked()
+                            {
+                                sync_all_lib = true;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(8.0);
                 match &account {
                     Account::SignedIn { .. } if library.is_empty() => dim(ui, crate::tr!("transfer-empty-library")),
                     Account::SignedIn { .. } => {
@@ -362,8 +433,11 @@ fn setup(app: &mut App, ui: &mut Ui) {
             ui.add_space(gap);
             // Liked Songs are only readable signed in.
             let needs_sign_in = chosen.as_ref().is_some_and(|c| c.source == Source::Liked) && !matches!(account, Account::SignedIn { .. });
-            let ready = chosen.is_some() && !needs_sign_in;
-            if big_button(ui, crate::tr!("transfer-start"), accent, ready, ui.available_width()) {
+            let sync_mode = app.xfer.dest_sync && !(app.xfer.to_liked && chosen.as_ref().is_some_and(likes_like));
+            let sync_target_ok = !sync_mode || app.xfer.sync_yt_id.is_some();
+            let ready = chosen.is_some() && !needs_sign_in && sync_target_ok;
+            let btn_label = if sync_mode { "Sync playlist" } else { crate::tr!("transfer-start") };
+            if big_button(ui, btn_label, accent, ready, ui.available_width()) {
                 start = true;
             }
             ui.add_space(8.0);
@@ -408,20 +482,169 @@ fn setup(app: &mut App, ui: &mut Ui) {
     if start && let Some(c) = chosen {
         // (YTM_TRANSFER_START=liked tests Liked Music with any playlist.)
         let liked = app.xfer.to_liked && (likes_like(&c) || super::dev_var("YTM_TRANSFER_START") == Some("liked"));
-        let dest = if liked { Dest::Liked } else { Dest::Playlist(app.xfer.name.trim().to_owned()) };
-        xfer.start(&app.backend, c.source.clone(), dest, false);
+        let (dest, link_after) = if liked {
+            (Dest::Liked, None)
+        } else if app.xfer.dest_sync
+            && let Some(yt_id) = app.xfer.sync_yt_id.clone()
+        {
+            let yt_name = app
+                .library
+                .as_ref()
+                .and_then(|l| {
+                    l.playlists.iter().find_map(|p| match &p.target {
+                        Target::Playlist(pid) if pid == &yt_id => Some(p.title.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| c.name.clone());
+            // Register / update the link before running so auto_sync & remove_missing preferences take effect immediately.
+            let prev = xfer.sync_link_for_yt(&yt_id);
+            let prev_cache = prev.as_ref().map(|l| l.matched_cache.clone()).unwrap_or_default();
+            let prev_synced = prev.as_ref().map_or(0, |l| l.last_synced_unix);
+            xfer.upsert_sync_link(SyncLink {
+                spotify_source: c.source.key().to_owned(),
+                spotify_name: c.name.clone(),
+                yt_playlist_id: yt_id.clone(),
+                yt_playlist_name: yt_name.clone(),
+                last_synced_unix: prev_synced,
+                last_added: 0,
+                last_removed: 0,
+                auto_sync: app.xfer.sync_auto,
+                remove_missing: app.xfer.sync_mirror,
+                matched_cache: prev_cache,
+            });
+            (Dest::Sync { playlist_id: yt_id, name: yt_name }, None)
+        } else {
+            (Dest::Playlist(app.xfer.name.trim().to_owned()), app.xfer.keep_synced.then_some((app.xfer.sync_auto, app.xfer.sync_mirror)))
+        };
+        xfer.start_with_link(&app.backend, c.source.clone(), dest, false, link_after);
         app.xfer.tab = Tab::All;
         app.xfer.pick = None;
         app.xfer.focus = None;
         app.xfer.scrolled_to = None;
         app.xfer.show_matched = false;
         app.xfer.seen = None;
+    } else if sync_all_lib {
+        let yt_pls = yt_playlists_list(app);
+        let n = xfer.start_sync_all_library(&app.backend, &yt_pls);
+        if n > 0 {
+            app.toast(format!("Syncing all {n} Spotify playlist(s)…"));
+            app.xfer.tab = Tab::All;
+            app.xfer.seen = None;
+        }
     }
 }
 
 /// Liked Songs, or a playlist called that: offered as Liked Music.
 fn likes_like(e: &Entry) -> bool {
     e.source == Source::Liked || is_likes(&e.name)
+}
+
+fn synced_playlists_card(app: &mut App, ui: &mut Ui, links: &[SyncLink]) {
+    let xfer = app.transfer.clone();
+    let mut sync_one: Option<String> = None;
+    let mut sync_all = false;
+    let mut unlink: Option<String> = None;
+    let mut toggle_auto: Option<(String, bool)> = None;
+    let mut toggle_mirror: Option<(String, bool)> = None;
+    let mut open_yt: Option<String> = None;
+    settings_card(ui, |ui| {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("SYNCED PLAYLISTS ({})", links.len()))
+                    .font(theme::bold(11.5))
+                    .color(theme::text_faint()),
+            );
+            if links.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill(ui, "Sync all", Some(icon::REPEAT), true).clicked() {
+                        sync_all = true;
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        for (idx, link) in links.iter().enumerate() {
+            if idx > 0 {
+                super::pages::divider(ui);
+            }
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 320.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    let heading = format!("{}  →  {}", link.spotify_name, link.yt_playlist_name);
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(&heading).font(theme::semibold(14.0)).color(theme::text()))
+                            .truncate()
+                            .sense(Sense::click()),
+                    );
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open YouTube Music playlist").clicked() {
+                        open_yt = Some(link.yt_playlist_id.clone());
+                    }
+                    let mut meta = fmt_ago(link.last_synced_unix);
+                    if link.last_added > 0 {
+                        meta.push_str(&format!(" · +{} added", link.last_added));
+                    }
+                    if link.last_removed > 0 {
+                        meta.push_str(&format!(" · -{} removed", link.last_removed));
+                    }
+                    ui.add(egui::Label::new(RichText::new(meta).font(theme::regular(12.0)).color(theme::text_dim())).truncate());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill(ui, "", Some(icon::X), false).on_hover_text("Unlink Spotify sync").clicked() {
+                        unlink = Some(link.yt_playlist_id.clone());
+                    }
+                    ui.add_space(4.0);
+                    if pill(ui, "Sync", Some(icon::REPEAT), true).clicked() {
+                        sync_one = Some(link.yt_playlist_id.clone());
+                    }
+                    ui.add_space(4.0);
+                    if widgets::chip(ui, "Mirror", link.remove_missing)
+                        .on_hover_text("Also remove songs from YouTube Music that were removed from Spotify")
+                        .clicked()
+                    {
+                        toggle_mirror = Some((link.yt_playlist_id.clone(), !link.remove_missing));
+                    }
+                    ui.add_space(4.0);
+                    if widgets::chip(ui, "Auto", link.auto_sync)
+                        .on_hover_text("Automatically sync every 6 hours while the app is open")
+                        .clicked()
+                    {
+                        toggle_auto = Some((link.yt_playlist_id.clone(), !link.auto_sync));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(8.0);
+    });
+    if let Some((id, v)) = toggle_auto {
+        xfer.set_sync_auto(&id, v);
+    }
+    if let Some((id, v)) = toggle_mirror {
+        xfer.set_sync_mirror(&id, v);
+    }
+    if let Some(id) = unlink {
+        xfer.remove_sync_link(&id);
+        app.toast("Unlinked Spotify playlist sync");
+    }
+    if let Some(id) = open_yt {
+        app.actions.push(Action::Open(Target::Playlist(id)));
+    }
+    if let Some(id) = sync_one {
+        if xfer.start_sync(&app.backend, &id) {
+            app.xfer.tab = Tab::All;
+            app.xfer.seen = None;
+        }
+    } else if sync_all {
+        let n = xfer.start_sync_all(&app.backend, false);
+        if n > 0 {
+            app.toast(format!("Syncing {n} linked Spotify playlists…"));
+            app.xfer.tab = Tab::All;
+            app.xfer.seen = None;
+        }
+    }
 }
 
 fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Color32) {
@@ -542,9 +765,66 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
         }
         ui.add_space(10.0);
     } else {
-        small_caps(ui, 3, crate::tr!("transfer-step-new-playlist"));
+        small_caps(ui, 3, crate::tr!("transfer-step-where"));
     }
-    dim(ui, crate::tr!("dialog-name"));
+    ui.horizontal(|ui| {
+        if widgets::chip(ui, "New playlist", !app.xfer.dest_sync).clicked() {
+            app.xfer.dest_sync = false;
+        }
+        if widgets::chip(ui, "Sync existing playlist", app.xfer.dest_sync).clicked() {
+            app.xfer.dest_sync = true;
+        }
+    });
+    ui.add_space(10.0);
+    if app.xfer.dest_sync {
+        let playlists: Vec<(String, String)> = app
+            .library
+            .as_ref()
+            .map(|l| {
+                l.playlists
+                    .iter()
+                    .filter_map(|c| match &c.target {
+                        Target::Playlist(id) if !matches!(id.as_str(), "LM" | "SE") => Some((id.clone(), c.title.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if playlists.is_empty() {
+            dim(ui, "No YouTube Music playlists loaded yet. Open Library or create a new playlist instead.");
+        } else {
+            if app.xfer.sync_yt_id.as_ref().is_none_or(|sel| !playlists.iter().any(|(id, _)| id == sel)) {
+                app.xfer.sync_yt_id = playlists.first().map(|(id, _)| id.clone());
+            }
+            let selected_name = app
+                .xfer
+                .sync_yt_id
+                .as_deref()
+                .and_then(|sel| playlists.iter().find(|(id, _)| id == sel).map(|(_, name)| name.as_str()))
+                .unwrap_or("Select a playlist…");
+            dim(ui, "YouTube Music playlist");
+            ui.add_space(6.0);
+            let btn = pill(ui, selected_name, Some(icon::CHEVRON_DOWN), false);
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 260.0);
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for (id, title) in &playlists {
+                        let picked = app.xfer.sync_yt_id.as_deref() == Some(id.as_str());
+                        if widgets::menu_action(ui, picked.then_some(icon::CHECK), title) {
+                            app.xfer.sync_yt_id = Some(id.clone());
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.checkbox(&mut app.xfer.sync_auto, "Auto-sync every 6 hours while open");
+            ui.checkbox(&mut app.xfer.sync_mirror, "Mirror removals (remove songs deleted from Spotify)");
+            ui.add_space(6.0);
+            dim(ui, "Only newly added Spotify songs are searched and added — existing songs are skipped.");
+        }
+        return;
+    }
+    dim(ui, crate::tr!("transfer-step-new-playlist"));
     ui.add_space(6.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
@@ -558,7 +838,15 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+    ui.checkbox(&mut app.xfer.keep_synced, "Keep synced with Spotify after import");
+    if app.xfer.keep_synced {
+        ui.indent("keep-synced-opts", |ui| {
+            ui.checkbox(&mut app.xfer.sync_auto, "Auto-sync every 6 hours while open");
+            ui.checkbox(&mut app.xfer.sync_mirror, "Mirror removals");
+        });
+    }
+    ui.add_space(6.0);
     dim(ui, crate::tr!("dialog-private-desc"));
 }
 
@@ -578,8 +866,12 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         Phase::Saving => match &job.dest {
             Dest::Liked => crate::tr!("transfer-adding-liked").to_owned(),
             Dest::Playlist(_) => crate::tr!("transfer-creating-playlist").to_owned(),
+            Dest::Sync { name, .. } => format!("Syncing {name}…"),
         },
-        _ => crate::tr!("transfer-copying-name", name = job.name.as_str()),
+        _ => match &job.dest {
+            Dest::Sync { name, .. } => format!("Syncing {name}"),
+            _ => crate::tr!("transfer-copying-name", name = job.name.as_str()),
+        },
     };
     let (mut pause, mut cancel, mut check) = (false, false, false);
     let paused = job.paused;
@@ -630,7 +922,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             fmt_n(job.saving.0),
             match job.dest {
                 Dest::Liked => progress_of(job.saving.1, crate::tr!("transfer-liked")),
-                Dest::Playlist(_) => progress_of(job.saving.1, crate::tr!("transfer-added")),
+                Dest::Playlist(_) | Dest::Sync { .. } => progress_of(job.saving.1, crate::tr!("transfer-added")),
             },
             job.saving.0 as f32 / job.saving.1.max(1) as f32,
             None,
@@ -678,6 +970,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             (Phase::Saving, match &job.dest {
                 Dest::Liked => crate::tr!("transfer-dest-liked").to_owned(),
                 Dest::Playlist(_) => crate::tr!("transfer-create-playlist").to_owned(),
+                Dest::Sync { .. } => "Sync playlist".to_owned(),
             }),
         ];
         let order = |p: &Phase| match p {
@@ -1262,11 +1555,14 @@ fn done(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     breadcrumb(app, ui);
     ui.add_space(16.0);
-    let (mut open, mut another) = (false, false);
+    let (mut open, mut another, mut link_now) = (false, false, false);
+    let already_linked = sum.playlists.first().is_some_and(|id| xfer.sync_link_for_yt(id).is_some());
+    let can_link = matches!(job.dest, Dest::Playlist(_)) && !sum.playlists.is_empty() && !already_linked;
     let cover: Vec<Thumb> = job.results.iter().find_map(|r| r.track().map(|t| t.thumbs.clone())).unwrap_or_default();
     let title = match &job.dest {
         Dest::Liked => crate::tr!("nav-liked-songs").to_owned(),
         Dest::Playlist(t) => t.clone(),
+        Dest::Sync { name, .. } => name.clone(),
     };
     let secs = sum.elapsed.as_secs();
     let time = crate::tr!("transfer-finished-time", time = fmt_secs(secs));
@@ -1274,6 +1570,14 @@ fn done(app: &mut App, ui: &mut Ui) {
         Dest::Liked if sum.already > 0 => format!("{} · {} · {time}", numbered(crate::tr!("transfer-liked"), sum.added), numbered(crate::tr!("transfer-already-liked"), sum.already)),
         Dest::Liked => format!("{} · {time}", numbered(crate::tr!("transfer-liked"), sum.added)),
         Dest::Playlist(_) => format!("{} · {} · {time}", numbered(crate::tr!("transfer-private-playlists"), sum.playlists.len()), numbered(crate::tr!("nav-songs"), sum.added)),
+        Dest::Sync { .. } => {
+            let mut parts = vec![format!("{} added", fmt_n(sum.added)), format!("{} already in playlist", fmt_n(sum.already))];
+            if sum.removed > 0 {
+                parts.push(format!("{} removed", fmt_n(sum.removed)));
+            }
+            parts.push(time.clone());
+            parts.join(" · ")
+        }
     };
     ui.horizontal(|ui| {
         let (img, _) = ui.allocate_exact_size(vec2(120.0, 120.0), Sense::hover());
@@ -1285,7 +1589,7 @@ fn done(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(18.0);
         ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 330.0).max(200.0));
+            ui.set_width((ui.available_width() - if can_link { 460.0 } else { 330.0 }).max(200.0));
             ui.add_space(22.0);
             ui.label(RichText::new(crate::tr!("transfer-complete").to_uppercase()).font(theme::bold(13.0)).color(accent));
             ui.add_space(2.0);
@@ -1296,6 +1600,12 @@ fn done(app: &mut App, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             another = pill(ui, crate::tr!("transfer-another"), None, false).clicked();
             ui.add_space(8.0);
+            if can_link {
+                if pill(ui, "Keep synced", Some(icon::REPEAT), false).clicked() {
+                    link_now = true;
+                }
+                ui.add_space(8.0);
+            }
             open = pill(ui, if job.dest == Dest::Liked { crate::tr!("transfer-open-liked") } else { crate::tr!("transfer-open-playlist") }, Some(icon::PLAY), true).clicked();
         });
     });
@@ -1305,6 +1615,11 @@ fn done(app: &mut App, ui: &mut Ui) {
     let mut stats = vec![(fmt_n(sum.added), if job.dest == Dest::Liked { crate::tr!("transfer-liked") } else { crate::tr!("transfer-added") }, false)];
     if job.dest == Dest::Liked {
         stats.push((fmt_n(sum.already), crate::tr!("transfer-already-liked"), false));
+    } else if matches!(job.dest, Dest::Sync { .. }) {
+        stats.push((fmt_n(sum.already), "Already in playlist", false));
+        if sum.removed > 0 {
+            stats.push((fmt_n(sum.removed), "Removed", false));
+        }
     }
     stats.extend([(fmt_n(sum.duplicates), crate::tr!("transfer-duplicates"), false), (fmt_n(skipped), crate::tr!("transfer-skipped-review"), false), (fmt_n(missing), crate::tr!("transfer-not-on-youtube"), false)]);
     stat_row(ui, &stats, accent);
@@ -1354,6 +1669,9 @@ fn done(app: &mut App, ui: &mut Ui) {
     let first_playlist = sum.playlists.first().cloned();
     let dest = job.dest.clone();
     drop(guard);
+    if link_now && xfer.link_last_completed(true, false) {
+        app.toast("Linked playlist for Spotify sync");
+    }
     if let Some(text) = copy {
         ui.ctx().copy_text(text);
         app.toast(crate::tr!("transfer-list-copied"));
@@ -1437,7 +1755,9 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
         let running = xfer.running();
         let mut import_all = false;
         let mut sign_in_first = false;
-        let (all_desc, btn_label, btn_enabled) = if let Some((cur, total)) = batch {
+        let (all_desc, btn_label, btn_enabled) = if !app.logged_in {
+            ("Sign in to YouTube Music first to import Spotify playlists.".to_owned(), "Import all playlists".to_owned(), false)
+        } else if let Some((cur, total)) = batch {
             (format!("Importing playlist {cur} of {total} from Spotify in the background…"), format!("Importing ({cur}/{total})"), false)
         } else if running {
             ("A Spotify transfer is currently running.".to_owned(), "Transfer running".to_owned(), false)
@@ -1477,6 +1797,62 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+        }
+        super::pages::divider(ui);
+        let sync_count = xfer.sync_links().len();
+        let mut sync_all_playlists = false;
+        let mut sync_sign_in_first = false;
+        let sync_desc = if !app.logged_in {
+            "Sign in to YouTube Music first to sync Spotify playlists.".to_owned()
+        } else if let Some((cur, total)) = batch {
+            format!("Syncing playlist {cur} of {total} in the background…")
+        } else if matches!(account, Account::SignedIn { .. }) && playlist_count > 0 {
+            if sync_count > 0 {
+                format!("{sync_count} linked · Sync all {playlist_count} Spotify playlists into YouTube Music without creating duplicates.")
+            } else {
+                format!("Sync all {playlist_count} Spotify playlists into YouTube Music (reuses matching playlists and links new ones).")
+            }
+        } else if matches!(account, Account::SignedIn { .. }) && sync_count == 0 {
+            "No playlists found in your Spotify library.".to_owned()
+        } else if sync_count > 0 {
+            format!("{sync_count} Spotify playlist(s) linked to YouTube Music for incremental sync.")
+        } else {
+            "Sign in to Spotify to sync all of your playlists into YouTube Music in one click.".to_owned()
+        };
+        if super::pages::filter_show(ui, "Spotify playlist sync all playlists incremental auto mirror linked") {
+            super::pages::setting_row(ui, "Sync all Spotify playlists", Some(&sync_desc), |ui| {
+                let has_syncable = !matches!(account, Account::SignedIn { .. }) || playlist_count > 0 || sync_count > 0;
+                let can_sync_all = app.logged_in && !running && !matches!(account, Account::Loading) && has_syncable;
+                ui.add_enabled_ui(can_sync_all, |ui| {
+                    if pill(ui, "Sync all playlists", Some(icon::REPEAT), (matches!(account, Account::SignedIn { .. }) && playlist_count > 0) || sync_count > 0).clicked() {
+                        if matches!(account, Account::SignedIn { .. }) || sync_count > 0 {
+                            sync_all_playlists = true;
+                        } else {
+                            sync_sign_in_first = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if pill(ui, if sync_count > 0 { "Manage" } else { "Open" }, None, false).clicked() {
+                    open = true;
+                }
+            });
+        }
+        if sync_all_playlists {
+            let yt_pls = yt_playlists_list(app);
+            let n = if matches!(account, Account::SignedIn { .. }) && playlist_count > 0 {
+                xfer.start_sync_all_library(&app.backend, &yt_pls)
+            } else {
+                xfer.start_sync_all(&app.backend, false)
+            };
+            if n > 0 {
+                app.toast(format!("Syncing all {n} Spotify playlist(s)…"));
+                open = true;
+            }
+        } else if sync_sign_in_first {
+            app.xfer.pending_sync_all = true;
+            app.start_spotify_sign_in(ui.ctx());
+            open = true;
         }
         super::pages::divider(ui);
         spotify_account_row(app, ui, &account, false);
@@ -1582,11 +1958,39 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
             }
         }
     }
-    let (phase, name, doubts) = {
+    if app.xfer.pending_sync_all {
+        let ready = matches!(*app.transfer.account.lock().unwrap_or_else(|e| e.into_inner()), Account::SignedIn { .. });
+        if ready && !app.transfer.running() {
+            app.xfer.pending_sync_all = false;
+            let yt_pls = yt_playlists_list(app);
+            let n = app.transfer.start_sync_all_library(&app.backend, &yt_pls);
+            if n > 0 {
+                app.toast(format!("Syncing all {n} Spotify playlist(s)…"));
+            }
+        }
+    }
+    // Background auto-sync for linked Spotify playlists (never runs while hidden/minimized).
+    if app.logged_in && !app.window_hidden && !app.transfer.running() && now >= 15.0 {
+        let due_check = app.xfer.auto_sync_checked_at.is_none_or(|t| now - t >= 600.0);
+        if due_check {
+            app.xfer.auto_sync_checked_at = Some(now);
+            let n = app.transfer.start_sync_all(&app.backend, true);
+            if n > 0 {
+                app.toast(format!("Auto-syncing {n} Spotify playlist(s)…"));
+            }
+        }
+    }
+    let (phase, name, doubts, synced_yt_id) = {
         let guard = app.transfer.job.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(j) => (Some(j.phase.clone()), j.name.clone(), j.doubts.len()),
-            None => (None, String::new(), 0),
+            Some(j) => {
+                let yt_id = match &j.dest {
+                    Dest::Sync { playlist_id, .. } => Some(playlist_id.clone()),
+                    _ => None,
+                };
+                (Some(j.phase.clone()), j.name.clone(), j.doubts.len(), yt_id)
+            }
+            None => (None, String::new(), 0, None),
         }
     };
     if let Some(t) = app.xfer.done_at.filter(|_| phase == Some(Phase::Done)) {
@@ -1610,6 +2014,12 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
             // Liked Music and the sidebar's playlists changed.
             app.request_library();
             app.request_liked(true);
+            if let Some(yt_id) = synced_yt_id {
+                app.lists.forget(&yt_id);
+                if matches!(&app.page, Page::Playlist(cur) if cur == &yt_id) {
+                    app.actions.push(Action::Open(Target::Playlist(yt_id)));
+                }
+            }
             if let Some(next_name) = app.transfer.advance_batch(&app.backend) {
                 advanced = true;
                 if !on_page {

@@ -291,6 +291,9 @@ impl App {
         self.picked = true;
         self.recoveries = 0;
         self.start_current(Duration::ZERO, true, start);
+        // Never let Freshness Filter or Blocked Filters hijack a track the user explicitly started.
+        self.freshness_skip_gen = self.generation;
+        self.blocked_skip_gen = self.generation;
     }
 
     /// Whatever was about to play doesn't: something else does.
@@ -814,6 +817,12 @@ impl App {
         self.audio.set_crossfade(if self.crossfade { self.crossfade_secs } else { 0 });
     }
 
+    pub(crate) fn set_auto_dj(&mut self) {
+        self.audio.set_auto_dj(self.auto_dj);
+        self.audio.set_crossfade_curve(self.crossfade_curve);
+        self.audio.set_trim_silence(self.trim_silence);
+    }
+
     pub(crate) fn set_gapless(&mut self) {
         if !self.gapless {
             self.clear_staged();
@@ -1096,7 +1105,18 @@ impl App {
         }
     }
 
+    /// User-initiated Next: always advances cleanly to the next track in the queue
+    /// without being hijacked by Freshness Filter.
     pub(super) fn next(&mut self) {
+        self.next_inner(true);
+    }
+
+    /// Automatic track-end advance (Finished / Ending): lets Freshness & Blocked filters run.
+    pub(super) fn next_auto(&mut self) {
+        self.next_inner(false);
+    }
+
+    fn next_inner(&mut self, manual: bool) {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
@@ -1107,6 +1127,9 @@ impl App {
         self.handoff = ending || self.crossfade_skips;
         self.play_current();
         self.handoff = ending;
+        if manual {
+            self.freshness_skip_gen = self.generation;
+        }
     }
 
     pub(super) fn check_auto_skip(&mut self, now: f64) {
@@ -1184,6 +1207,11 @@ impl App {
         }
         if self.queue.back() {
             self.play_current();
+            // Never bounce Back clicks forward again via Freshness or Blocked filters.
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
+        } else {
+            self.seek_to(Duration::ZERO);
         }
     }
 

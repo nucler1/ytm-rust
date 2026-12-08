@@ -148,6 +148,12 @@ pub struct AudioStatus {
     remote: std::sync::Mutex<RemoteState>,
     /// Crossfade length in ms; 0 = off.
     crossfade_ms: AtomicU32,
+    /// Crossfade gain curve: 0 = Linear, 1 = Equal-Power (DJ), 2 = Smooth S-Curve.
+    crossfade_curve: AtomicU8,
+    /// Smart Auto-DJ: adapts crossfade length to each track's natural outro/abrupt ending.
+    auto_dj: AtomicBool,
+    /// Trim leading & trailing silence (-48 dBFS) on every track transition, not just crossfade.
+    trim_silence: AtomicBool,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
     /// start the next song early has to check this.
@@ -295,6 +301,44 @@ impl AudioStatus {
 /// A crossfade ramp in progress, in samples. Linear, like Strawberry's and
 /// Liquidsoap's crossfades: the outgoing song gets steadily quieter as the next one
 /// comes up (an equal-power curve kept it near full volume for half the fade).
+/// Gain curve shape used during crossfades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CrossfadeCurve {
+    #[default]
+    Linear = 0,
+    /// Constant-power sin/cos DJ crossfade (no -6 dB midpoint dip).
+    EqualPower = 1,
+    /// Hermite S-curve for an ultra-gradual blend.
+    Smooth = 2,
+}
+
+impl CrossfadeCurve {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::EqualPower,
+            2 => Self::Smooth,
+            _ => Self::Linear,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::EqualPower => "equal_power",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Self {
+        match s {
+            "equal_power" => Self::EqualPower,
+            "smooth" => Self::Smooth,
+            _ => Self::Linear,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Ramp {
     In { at: u32, len: u32 },
@@ -304,10 +348,25 @@ enum Ramp {
 }
 
 impl Ramp {
-    fn gain(self) -> f32 {
+    fn gain_curved(self, curve: CrossfadeCurve) -> f32 {
         match self {
-            Ramp::In { at, len } => at as f32 / len.max(1) as f32,
-            Ramp::Out { from, at, len, hold } => from * (1.0 - at.saturating_sub(hold) as f32 / len.saturating_sub(hold).max(1) as f32),
+            Ramp::In { at, len } => {
+                let t = (at as f32 / len.max(1) as f32).clamp(0.0, 1.0);
+                match curve {
+                    CrossfadeCurve::Linear => t,
+                    CrossfadeCurve::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+                    CrossfadeCurve::Smooth => t * t * (3.0 - 2.0 * t),
+                }
+            }
+            Ramp::Out { from, at, len, hold } => {
+                let t = (at.saturating_sub(hold) as f32 / len.saturating_sub(hold).max(1) as f32).clamp(0.0, 1.0);
+                let factor = match curve {
+                    CrossfadeCurve::Linear => 1.0 - t,
+                    CrossfadeCurve::EqualPower => (t * std::f32::consts::FRAC_PI_2).cos(),
+                    CrossfadeCurve::Smooth => 1.0 - t * t * (3.0 - 2.0 * t),
+                };
+                from * factor
+            }
         }
     }
 }
@@ -460,10 +519,11 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if self.aborted {
             return None;
         }
+        let curve = CrossfadeCurve::from_u8(self.status.crossfade_curve.load(Ordering::Relaxed));
         let out = self.fade_out.load(Ordering::Relaxed);
         if out != self.seen_out {
             self.seen_out = out;
-            let from = self.ramp.map_or(1.0, Ramp::gain);
+            let from = self.ramp.map_or(1.0, |r| r.gain_curved(curve));
             let len = self.samples(out & !HOLD);
             let hold = if out & HOLD != 0 { len.saturating_sub(self.samples(QUICK_FADE_MS)) } else { 0 };
             self.ramp = Some(Ramp::Out { from, at: 0, len, hold });
@@ -483,7 +543,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         let mut s = self.raw()? * self.cur_norm;
         if let Some(ramp) = &mut self.ramp {
-            s *= ramp.gain();
+            s *= ramp.gain_curved(curve);
             match ramp {
                 Ramp::In { at, len } => {
                     *at += 1;
@@ -620,6 +680,18 @@ impl AudioHandle {
         }
     }
 
+    pub fn set_crossfade_curve(&self, curve: CrossfadeCurve) {
+        self.status.crossfade_curve.store(curve as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_auto_dj(&self, on: bool) {
+        self.status.auto_dj.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_trim_silence(&self, on: bool) {
+        self.status.trim_silence.store(on, Ordering::Relaxed);
+    }
+
     /// Whether consecutive songs chain sample-accurately without a pause between them.
     pub fn set_gapless(&self, on: bool) {
         self.status.gapless.store(on, Ordering::Relaxed);
@@ -649,6 +721,7 @@ impl AudioHandle {
     }
 
     pub fn set_volume(&self, v: f32) {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
         self.status.volume.store(v.to_bits(), Ordering::Relaxed);
         self.send(AudioCmd::Volume(v));
     }
@@ -667,6 +740,11 @@ impl AudioHandle {
     /// Takes effect at once, gliding there.
     pub fn set_stereo(&self, s: stereo::Settings) {
         self.status.stereo.set(s);
+    }
+
+    /// Sample-accurate binaural 8D spatial audio on the device thread (zero UI wakeups).
+    pub fn set_8d(&self, s: stereo::Spatial8d) {
+        self.status.stereo.set_8d(s);
     }
 
     /// The reverb's amount, 0 (off) to 100, and its room. Takes effect at once, gliding
@@ -801,22 +879,29 @@ const TAIL: Duration = Duration::from_secs(30);
 const TAIL_WINDOW: Duration = Duration::from_millis(50);
 /// Silence is at least this quiet (dBFS).
 const SILENT_DB: f32 = -60.0;
-/// The longest silence skipped at the start of a song crossfaded into.
+/// Musical silence threshold (dBFS) used when Smart Auto-DJ / Silence Trimming is enabled.
+const TRIM_SILENT_DB: f32 = -48.0;
+/// The longest silence skipped at the start of a song crossfaded into or silence-trimmed.
 const MAX_LEAD: Duration = Duration::from_secs(8);
 /// Kept clear of the end of a song's start in memory, when skipping its silence: room
 /// for what the decoder and `Tempo` read ahead.
 const LEAD_MARGIN: Duration = Duration::from_secs(2);
 
 impl Tail {
+    #[cfg(test)]
+    fn measure(levels: &[f32], window: Duration) -> Self {
+        Self::measure_at(levels, window, SILENT_DB)
+    }
+
     /// From the loudness of each `window` of the tail (`levels`). The music ends after
-    /// its last window above both `SILENT_DB` and 50 dB under the tail's loud level
+    /// its last window above both `silent_db` and 50 dB under the tail's loud level
     /// (its 95th percentile, past any stray peak): a quiet song's last decay is still
     /// music. Its fade-out starts after its last window within 6 dB of that level.
-    fn measure(levels: &[f32], window: Duration) -> Self {
+    fn measure_at(levels: &[f32], window: Duration, silent_db: f32) -> Self {
         let mut sorted = levels.to_vec();
         sorted.sort_by(f32::total_cmp);
         let Some(&loud) = sorted.get(sorted.len() * 95 / 100) else { return Self::default() };
-        let quiet = (loud - 50.0).min(SILENT_DB);
+        let quiet = (loud - 50.0).min(silent_db);
         let end = levels.iter().rposition(|&l| l > quiet).map_or(0, |i| i + 1);
         let fade_from = levels[..end].iter().rposition(|&l| l >= loud - 6.0).map_or(0, |i| i + 1);
         Self { silence: window * (levels.len() - end) as u32, fade: window * (end - fade_from) as u32 }
@@ -824,14 +909,14 @@ impl Tail {
 
     /// How `shared`'s song (`length` long) ends. Only its tail is decoded, by a second
     /// decoder over the same buffer.
-    fn scan(shared: Arc<Shared>, length: Duration) -> Option<Self> {
+    fn scan_at(shared: Arc<Shared>, length: Duration, silent_db: f32) -> Option<Self> {
         let mut d = stream::decoder(shared, true).ok()?;
         let from = length.saturating_sub(TAIL);
         if !from.is_zero() {
             rodio::Source::try_seek(&mut d, from).ok()?;
         }
         let (ch, rate) = (rodio::Source::channels(&d).get() as usize, rodio::Source::sample_rate(&d).get());
-        Some(Self::measure(&levels(&mut d, ch, rate), TAIL_WINDOW))
+        Some(Self::measure_at(&levels(&mut d, ch, rate), TAIL_WINDOW, silent_db))
     }
 
     /// It's fading out by itself through at least half of what's `left` of its music.
@@ -860,7 +945,12 @@ fn window_db(src: &mut impl Iterator<Item = f32>, n: usize) -> Option<f32> {
 /// Drops `src`'s leading silence, up to `max`, 10 ms at a time (whole frames, so the
 /// channels stay in step). Returns how much went. The first 10 ms with sound in them go
 /// too: they're under the very start of a fade-in, from silence.
+#[cfg(test)]
 fn skip_lead(src: &mut impl Iterator<Item = f32>, channels: usize, rate: u32, max: Duration) -> Duration {
+    skip_lead_at(src, channels, rate, max, SILENT_DB)
+}
+
+fn skip_lead_at(src: &mut impl Iterator<Item = f32>, channels: usize, rate: u32, max: Duration, silent_db: f32) -> Duration {
     let frames = (rate as usize / 100).max(1);
     let most = (max.as_secs_f64() * rate as f64) as usize;
     let mut skipped = 0;
@@ -868,11 +958,30 @@ fn skip_lead(src: &mut impl Iterator<Item = f32>, channels: usize, rate: u32, ma
         && let Some(db) = window_db(src, frames * channels)
     {
         skipped += frames;
-        if db > SILENT_DB {
+        if db > silent_db {
             break;
         }
     }
     Duration::from_secs(1) * skipped as u32 / rate
+}
+
+/// Smart Auto-DJ adaptive crossfade window based on how the outgoing track ends:
+/// - Natural fade-out (>= 2 s): match the outro length (clamped between 3 s and `base`).
+/// - Abrupt ending (< 1.5 s): keep a punchy DJ blend (capped at 4 s) so full-volume endings don't clash.
+fn smart_crossfade_duration(base: Duration, tail: Option<Tail>, auto_dj: bool) -> Duration {
+    if !auto_dj || base.is_zero() {
+        return base;
+    }
+    let Some(t) = tail else {
+        return base;
+    };
+    if t.fade >= Duration::from_secs(2) {
+        t.fade.clamp(Duration::from_secs(3).min(base), base)
+    } else if t.fade < Duration::from_millis(1500) {
+        base.min(Duration::from_secs(4))
+    } else {
+        base
+    }
 }
 
 impl Drop for Fading {
@@ -1911,9 +2020,12 @@ fn run(
                 // Crossfaded into from its start, a song's silence before its music is
                 // skipped, so the fade lands on the music. Only as far as its start is in
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
-                let lead = if at.is_zero() && !s.feed && fading.iter().any(|f| f.waiting.is_some()) {
+                let trim_on = status.trim_silence.load(Ordering::Relaxed);
+                let is_handoff = fading.iter().any(|f| f.waiting.is_some());
+                let lead = if at.is_zero() && !s.feed && (is_handoff || trim_on) {
                     let (ch, rate) = (rodio::Source::channels(&decoder).get() as usize, rodio::Source::sample_rate(&decoder).get());
-                    skip_lead(&mut decoder, ch, rate, s.head_in_memory().saturating_sub(LEAD_MARGIN).min(MAX_LEAD))
+                    let db = if trim_on { TRIM_SILENT_DB } else { SILENT_DB };
+                    skip_lead_at(&mut decoder, ch, rate, s.head_in_memory().saturating_sub(LEAD_MARGIN).min(MAX_LEAD), db)
                 } else {
                     Duration::ZERO
                 };
@@ -2501,21 +2613,27 @@ fn run(
             // it's known). (The fade's in real time: more of the song when faster.) Not a
             // podcast feed's file: the ads its host puts in make it run longer than YouTube
             // Music's length, so it plays to its real end.
-            let crossfade = Duration::from_millis(status.crossfade_ms.load(Ordering::Relaxed) as u64).mul_f32(status.speed());
+            let base_crossfade = Duration::from_millis(status.crossfade_ms.load(Ordering::Relaxed) as u64).mul_f32(status.speed());
+            let trim_on = status.trim_silence.load(Ordering::Relaxed);
+            let auto_dj_on = status.auto_dj.load(Ordering::Relaxed);
+            let known_tail = tail_known(&tail);
+            let crossfade = smart_crossfade_duration(base_crossfade, known_tail, auto_dj_on);
             let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed);
+            let scan_tail = (fades || trim_on) && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed);
             // Where its music ends is looked for a while before, once it's all here: a
             // second decoder then never waits on (or steers) the download. (Long mixes,
             // never kept whole, end as before.)
-            if fades
+            if scan_tail
                 && tail.is_none()
                 && let (Some(d), Some(s)) = (length, &shared)
                 && pos + TAIL * 2 >= d
                 && s.is_complete()
             {
                 let (slot, s) = (Arc::new(std::sync::OnceLock::new()), s.clone());
+                let silent_db = if trim_on { TRIM_SILENT_DB } else { SILENT_DB };
                 tail = Some(slot.clone());
                 std::thread::spawn(move || {
-                    let found = Tail::scan(s, d);
+                    let found = Tail::scan_at(s, d, silent_db);
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
                         let _ = slot.set(t);
@@ -2528,13 +2646,34 @@ fn run(
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 // A song with hardly any music before its silence crossfades from its
                 // end, as before.
-                && let Some(end) = music_end(length, tail_known(&tail)).filter(|e| *e > crossfade * 2).or(length)
+                && let Some(end) = music_end(length, known_tail).filter(|e| *e > crossfade * 2).or(length)
                 && end > crossfade * 2
                 && pos + crossfade >= end
             {
                 ending_sent = true;
                 let _ = events.send(AudioEvent::Ending { generation: current });
                 wake();
+            }
+            // When Silence Trimming is active without crossfade, end cleanly right where trailing silence begins.
+            if trim_on
+                && !fades
+                && !status.hushed.load(Ordering::Relaxed)
+                && !seek_busy.load(Ordering::Acquire)
+                && !queued.as_ref().is_some_and(|q| q.started.load(Ordering::Acquire))
+                && let Some(t) = known_tail
+                && t.silence >= Duration::from_millis(500)
+                && let Some(end) = music_end(length, Some(t))
+                && end > Duration::from_secs(5)
+                && pos >= Duration::from_secs(3)
+                && pos >= end
+            {
+                if queued.is_some() {
+                    if fade_out.load(Ordering::Relaxed) != QUICK_FADE_MS {
+                        fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
+                    }
+                } else {
+                    clear(&mut player, &output);
+                }
             }
             // Stage the next song's decoder ahead of the end so it chains sample-accurately.
             let stage_before = GAPLESS_STAGE_BEFORE.mul_f32(status.speed());
@@ -3131,6 +3270,32 @@ mod tests {
         assert_eq!(levels.len(), 30);
         assert!((levels[0] + 9.0).abs() < 0.5, "{}", levels[0]);
         assert_eq!(Tail::measure(&levels, TAIL_WINDOW).silence, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn equal_power_and_smooth_curves_preserve_dj_blend() {
+        let mid_in = Ramp::In { at: 50, len: 100 }.gain_curved(CrossfadeCurve::EqualPower);
+        let mid_out = Ramp::Out { from: 1.0, at: 50, len: 100, hold: 0 }.gain_curved(CrossfadeCurve::EqualPower);
+        let power = mid_in * mid_in + mid_out * mid_out;
+        assert!((power - 1.0).abs() < 1e-4, "expected constant power ~1.0, got {power}");
+        assert!(mid_in > 0.70 && mid_in < 0.72);
+        let s0 = Ramp::In { at: 0, len: 100 }.gain_curved(CrossfadeCurve::Smooth);
+        let s50 = Ramp::In { at: 50, len: 100 }.gain_curved(CrossfadeCurve::Smooth);
+        let s100 = Ramp::In { at: 100, len: 100 }.gain_curved(CrossfadeCurve::Smooth);
+        assert!(s0.abs() < 1e-6 && (s50 - 0.5).abs() < 1e-6 && (s100 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smart_auto_dj_adapts_crossfade_to_outro_vs_abrupt_ending() {
+        let base = Duration::from_secs(8);
+        // Abrupt ending (< 1.5s fade): punchy 4s DJ blend instead of 8s clash.
+        let abrupt = Tail { silence: Duration::from_secs(1), fade: Duration::from_millis(500) };
+        assert_eq!(smart_crossfade_duration(base, Some(abrupt), true), Duration::from_secs(4));
+        // Natural 5s outro: blends over 5s.
+        let outro = Tail { silence: Duration::from_secs(2), fade: Duration::from_secs(5) };
+        assert_eq!(smart_crossfade_duration(base, Some(outro), true), Duration::from_secs(5));
+        // Disabled Auto-DJ: always uses base.
+        assert_eq!(smart_crossfade_duration(base, Some(abrupt), false), base);
     }
 
     #[test]

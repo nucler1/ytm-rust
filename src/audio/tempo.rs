@@ -62,6 +62,7 @@ pub fn lowest_semitones(speed: f32, keep_pitch: bool) -> i32 {
 impl Speed {
     /// Rounded, so a slider's steps land on exactly 1x, which costs nothing.
     pub fn set(&self, speed: f32) {
+        let speed = if speed.is_finite() { speed } else { 1.0 };
         let speed = (speed.clamp(MIN_SPEED, MAX_SPEED) * 1000.0).round() / 1000.0;
         self.bits.store(speed.to_bits(), Ordering::Relaxed);
     }
@@ -565,6 +566,15 @@ impl<S: rodio::Source> rodio::Source for Tempo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_speed_falls_back_to_unity() {
+        let p = Speed::default();
+        p.set(f32::NAN);
+        assert_eq!(p.get(), 1.0);
+        p.set(f32::INFINITY);
+        assert_eq!(p.get(), 1.0);
+    }
     use std::num::NonZero;
 
     const RATE: u32 = 48_000;

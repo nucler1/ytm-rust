@@ -2015,7 +2015,7 @@ fn shelf_page_starts(count: usize, visible: usize) -> Vec<usize> {
         starts.push(next);
         next += visible;
     }
-    if last > *starts.last().unwrap() {
+    if last > starts.last().copied().unwrap_or(0) {
         starts.push(last);
     }
     starts
@@ -2023,9 +2023,9 @@ fn shelf_page_starts(count: usize, visible: usize) -> Vec<usize> {
 
 fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 {
     let next = if nudge > 0 {
-        starts.iter().copied().find(|&start| start as f32 * step > from + 0.5).unwrap_or(*starts.last().unwrap())
+        starts.iter().copied().find(|&start| start as f32 * step > from + 0.5).unwrap_or_else(|| starts.last().copied().unwrap_or(0))
     } else {
-        starts.iter().copied().rev().find(|&start| (start as f32 * step) < from - 0.5).unwrap_or(starts[0])
+        starts.iter().copied().rev().find(|&start| (start as f32 * step) < from - 0.5).unwrap_or_else(|| starts.first().copied().unwrap_or(0))
     };
     next as f32 * step
 }
@@ -2066,7 +2066,7 @@ pub fn h_scroll_drag<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_wi
     let step = item_width + gap;
     let visible = ((viewport + gap) / step).floor().max(1.0) as usize;
     let starts = shelf_page_starts(count, visible);
-    let last_start = *starts.last().unwrap();
+    let last_start = starts.last().copied().unwrap_or(0);
     // Give the last page enough trailing room to land exactly on its first item.
     let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
     let max_scroll = (content_width - viewport).max(0.0);

@@ -1610,7 +1610,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         // last line, and the lyrics must carry their attribution here too.
         app.mini.pill_lyric_lines = Some(lyrics.clone());
     }
-    let full = app.mini.pill_lyric_lines.as_ref().expect("the pill's lyrics were cached above");
+    let Some(full) = app.mini.pill_lyric_lines.as_ref() else { return };
     let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
     let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
@@ -1695,7 +1695,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         // last line, and the lyrics must carry their attribution here too.
         app.mini.lyric_lines = Some(lyrics.clone());
     }
-    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
+    let Some(full) = app.mini.lyric_lines.as_ref() else { return };
     let playing = app.playing();
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);

@@ -90,11 +90,11 @@ pub fn is_fragmented(path: &Path) -> std::io::Result<bool> {
         if &head[4..8] == b"moof" {
             return Ok(true);
         }
-        let size = match u32::from_be_bytes(head[..4].try_into().unwrap()) {
+        let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
             0 => return Ok(false),
             1 => {
                 f.read_exact(&mut head[8..])?;
-                u64::from_be_bytes(head[8..].try_into().unwrap())
+                u64::from_be_bytes([head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15]])
             }
             n => n as u64,
         };

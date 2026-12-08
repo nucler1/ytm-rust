@@ -154,6 +154,9 @@ fn solve(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
         let p = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap_or(c);
         a.swap(c, p);
         b.swap(c, p);
+        if a[c][c].abs() < 1e-12 || !a[c][c].is_finite() {
+            continue;
+        }
         for r in c + 1..n {
             let k = a[r][c] / a[c][c];
             let pivot = a[c];
@@ -165,7 +168,12 @@ fn solve(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
     }
     let mut x = [0.0; 10];
     for c in (0..n).rev() {
-        x[c] = (b[c] - (c + 1..n).map(|j| a[c][j] * x[j]).sum::<f64>()) / a[c][c];
+        if a[c][c].abs() < 1e-12 || !a[c][c].is_finite() {
+            x[c] = 0.0;
+        } else {
+            let v = (b[c] - (c + 1..n).map(|j| a[c][j] * x[j]).sum::<f64>()) / a[c][c];
+            x[c] = if v.is_finite() { v } else { 0.0 };
+        }
     }
     x
 }
@@ -223,7 +231,8 @@ impl EqParams {
     pub fn set(&self, on: bool, gains: &Gains, no_clip: bool) {
         self.on.store(on, Ordering::Relaxed);
         for (a, g) in self.gains.iter().zip(gains) {
-            a.store(g.clamp(-MAX_DB, MAX_DB).to_bits(), Ordering::Relaxed);
+            let clean = if g.is_finite() { g.clamp(-MAX_DB, MAX_DB) } else { 0.0 };
+            a.store(clean.to_bits(), Ordering::Relaxed);
         }
         self.no_clip.store(no_clip, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
@@ -434,6 +443,19 @@ impl Eq {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn non_finite_gains_are_sanitized() {
+        let mut gains = [0.0; 10];
+        gains[0] = f32::NAN;
+        gains[1] = f32::INFINITY;
+        gains[2] = f32::NEG_INFINITY;
+        let (mut e, _) = eq(true, gains, true, 48_000);
+        for k in 0..4_800 {
+            let s = (2.0 * PI * 440.0 * k as f64 / 48_000.0).sin() as f32 * 0.5;
+            assert!(e.process(s, 0).is_finite());
+        }
+    }
 
     fn eq(on: bool, gains: Gains, no_clip: bool, rate: u32) -> (Eq, Arc<EqParams>) {
         let p = Arc::new(EqParams::default());

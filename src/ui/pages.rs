@@ -820,7 +820,7 @@ fn home_personal_mixes_shelf(app: &mut App, ui: &mut Ui) {
     let (l, r) = shelf_header(
         ui,
         "Made for you",
-        Some("Daily & monthly mixes built from your listening"),
+        Some("Built from your listening"),
         None,
         overflows.then_some((true, true)),
     );
@@ -1724,6 +1724,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let mut pending_toast: Option<String> = None;
     let mut save_profile = false;
     let mut clear_profile = false;
+    let spotify_link = app.transfer.sync_link_for_yt(id);
+    let spotify_sync_running = app.transfer.running();
+    let mut start_spotify_sync = false;
+    let mut unlink_spotify_sync = false;
+    let mut open_spotify_link = false;
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
@@ -1854,6 +1859,16 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = logged_in && !auto && !is_album && c.owned;
+                    if own && let Some(link) = &spotify_link {
+                        ui.add_enabled_ui(!spotify_sync_running, |ui| {
+                            if pill(ui, "Sync", Some(icon::REPEAT), false)
+                                .on_hover_text(format!("Sync from Spotify: {}", link.spotify_name))
+                                .clicked()
+                            {
+                                start_spotify_sync = true;
+                            }
+                        });
+                    }
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
                         widgets::menu_body(ui, 210.0);
@@ -1936,6 +1951,19 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                             {
                                 acts.push(Action::ResetPlaylistImage(id.to_owned()));
                             }
+                            if own {
+                                widgets::menu_divider(ui);
+                                if spotify_link.is_some() {
+                                    if !spotify_sync_running && widgets::menu_action(ui, Some(icon::REPEAT), "Sync from Spotify") {
+                                        start_spotify_sync = true;
+                                    }
+                                    if widgets::menu_action(ui, Some(icon::X), "Unlink Spotify sync") {
+                                        unlink_spotify_sync = true;
+                                    }
+                                } else if widgets::menu_action(ui, Some(icon::LINK), "Link to Spotify…") {
+                                    open_spotify_link = true;
+                                }
+                            }
                         }
                     });
                 });
@@ -1964,6 +1992,17 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     }
     if clear_profile {
         app.clear_playlist_profile(id);
+    }
+    if start_spotify_sync && app.transfer.start_sync(&app.backend, id) {
+        app.toast("Syncing playlist from Spotify…");
+    }
+    if unlink_spotify_sync {
+        app.transfer.remove_sync_link(id);
+        app.toast("Unlinked Spotify playlist sync");
+    }
+    if open_spotify_link {
+        app.xfer.prepare_link_for_yt(id);
+        app.actions.push(Action::Go(Page::Transfer));
     }
     if let Some(msg) = pending_toast {
         app.toast(msg);
@@ -2789,7 +2828,7 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if cfg!(target_os = "linux") && super::titlebar::Choice::load(dir).own_here() != super::titlebar::custom() && std::env::var_os("YTM_NATIVE_TITLEBAR").is_none() {
         why.push(tr!("settings-title-bar-restart-desc"));
     }
-    if app.wgpu_renderer != (renderer::active() == Renderer::Wgpu) {
+    if app.wgpu_renderer != (renderer::active() == Renderer::Wgpu) || app.gpu_pref != renderer::active_gpu_pref() {
         why.push(tr!("settings-renderer-restart-desc"));
     }
     #[cfg(windows)]
@@ -3150,8 +3189,34 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        setting_row(
+            ui,
+            "Smart Auto-DJ",
+            Some("Adaptive DJ crossfade (matches track outros vs abrupt endings), equal-power blending, and silence trimming."),
+            |ui| {
+                if toggle(ui, &mut app.auto_dj, "Smart Auto-DJ").changed() {
+                    if app.auto_dj {
+                        if !app.crossfade {
+                            app.crossfade = true;
+                            if app.crossfade_secs < 4 {
+                                app.crossfade_secs = 6;
+                            }
+                            app.set_crossfade();
+                        }
+                        app.crossfade_curve = crate::audio::CrossfadeCurve::EqualPower;
+                        app.trim_silence = true;
+                    }
+                    app.set_auto_dj();
+                }
+            },
+        );
+        divider(ui);
         setting_row(ui, tr!("settings-crossfade-songs"), Some(tr!("settings-crossfade-songs-desc")), |ui| {
             if toggle(ui, &mut app.crossfade, tr!("settings-crossfade-songs")).changed() {
+                if !app.crossfade {
+                    app.auto_dj = false;
+                    app.set_auto_dj();
+                }
                 app.set_crossfade();
             }
         });
@@ -3163,10 +3228,34 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 }
             });
             divider(ui);
+            setting_row(ui, "Crossfade curve", Some("Equal-Power prevents the midpoint volume dip during DJ transitions."), |ui| {
+                for (curve, label) in [
+                    (crate::audio::CrossfadeCurve::Linear, "Linear"),
+                    (crate::audio::CrossfadeCurve::EqualPower, "Equal-Power"),
+                    (crate::audio::CrossfadeCurve::Smooth, "Smooth"),
+                ] {
+                    if widgets::chip(ui, label, app.crossfade_curve == curve).clicked() {
+                        app.crossfade_curve = curve;
+                        app.set_auto_dj();
+                    }
+                }
+            });
+            divider(ui);
             setting_row(ui, tr!("settings-crossfade-when-skipping"), Some(tr!("settings-crossfade-when-skipping-desc")), |ui| {
                 toggle(ui, &mut app.crossfade_skips, tr!("settings-crossfade-when-skipping"));
             });
         }
+        divider(ui);
+        setting_row(
+            ui,
+            "Trim leading & trailing silence",
+            Some("Automatically trim quiet intros and outros (-48 dBFS) for tighter, seamless transitions."),
+            |ui| {
+                if toggle(ui, &mut app.trim_silence, "Trim leading & trailing silence").changed() {
+                    app.set_auto_dj();
+                }
+            },
+        );
         divider(ui);
         setting_row(ui, tr!("settings-skip-silence"), Some(tr!("settings-skip-silence-desc")), |ui| {
             if toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed() {
@@ -4203,6 +4292,27 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+        divider(ui);
+        setting_row(
+            ui,
+            "GPU preference",
+            Some("Integrated (Low Power) keeps hybrid laptops on Intel/AMD integrated graphics and saves battery. Takes effect on restart."),
+            |ui| {
+                use crate::renderer::GpuPreference;
+                for (pref, label) in [
+                    (GpuPreference::Integrated, "Integrated"),
+                    (GpuPreference::Auto, "Auto"),
+                    (GpuPreference::Dedicated, "Dedicated"),
+                ] {
+                    if widgets::chip(ui, label, app.gpu_pref == pref).clicked() {
+                        app.gpu_pref = pref;
+                        if let Err(e) = crate::renderer::save_gpu_pref(app.backend.data_dir(), pref) {
+                            log::warn!("renderer: couldn't save GPU preference: {e}");
+                        }
+                    }
+                }
+            },
+        );
         if cfg!(windows) {
             divider(ui);
             let title = tr!("settings-disable-rtss");
@@ -4345,15 +4455,32 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
             None => tr!("settings-lastfm-desc").to_owned(),
         };
         let (mut connect, mut disconnect) = (false, false);
+        let keys_typed = !app.lastfm_api_key.trim().is_empty() && !app.lastfm_api_secret.trim().is_empty();
         setting_row(ui, "Last.fm", Some(&desc), |ui| {
             if app.lastfm_user.is_some() {
                 disconnect = pill(ui, tr!("settings-disconnect"), None, false).clicked();
             } else if busy {
                 widgets::loader(ui);
             } else {
-                connect = pill(ui, tr!("settings-connect"), None, false).clicked();
+                connect = pill(ui, tr!("settings-connect"), None, keys_typed).clicked();
             }
         });
+        if app.lastfm_user.is_none() && filter_hit(&format!("Last.fm {desc} api key secret scrobble")) {
+            let r1 = super::text_field(ui, "API key", &mut app.lastfm_api_key, false, "Paste your Last.fm API key");
+            let r2 = super::text_field(ui, "Shared secret", &mut app.lastfm_api_secret, true, "Paste your Last.fm shared secret");
+            connect |= keys_typed && !busy && (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    widgets::ui_text(
+                        "Create a free Last.fm API key on last.fm",
+                        theme::regular(12.5),
+                        if theme::light() { Color32::from_rgb(0, 102, 204) } else { Color32::from_rgb(62, 166, 255) },
+                    ),
+                    "https://www.last.fm/api/account/create",
+                );
+            });
+            ui.add_space(12.0);
+        }
         if connect {
             app.lastfm_sign_in();
         }
@@ -5101,11 +5228,13 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
     painter.text(pos2(x + 38.0, rect.center().y), Align2::LEFT_CENTER, "9:41 PM", theme::regular(12.0), Color32::from_gray(230));
 }
 
-/// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
-fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
+/// Paint `v` into `rect`, preferring any custom icon dropped onto this slot and
+/// busting egui's texture cache whenever the slot's custom icon changes.
+pub(super) fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
     let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    let png = v.png(px);
-    egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", v.id, png.len()), png).paint_at(ui, rect);
+    let (bytes, len) = v.png_egui_bytes(px);
+    let ver = crate::appicon::custom_version(v.id);
+    egui::Image::from_bytes(format!("bytes://app-icon/{}-{ver}-{len}.png", v.id), bytes).paint_at(ui, rect);
 }
 
 /// The font setting: the theme's own, a bundled face, or one installed on this PC.
@@ -5515,8 +5644,15 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                                 .add_filter("AutoEQ text", &["txt"])
                                 .pick_file()
                             {
-                                let res = std::fs::read_to_string(&path)
+                                let res = std::fs::metadata(&path)
                                     .map_err(|e| e.to_string())
+                                    .and_then(|m| {
+                                        if m.len() > 2 * 1024 * 1024 {
+                                            Err("AutoEQ file is too large (max 2 MB)".to_owned())
+                                        } else {
+                                            std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                                        }
+                                    })
                                     .and_then(|txt| {
                                         let gains = crate::addons::parse_autoeq_txt(&txt)
                                             .ok_or_else(|| "No valid Parametric or GraphicEQ filters found".to_owned())?;
@@ -6336,491 +6472,567 @@ mod eq_preset_tests {
 
 
 fn settings_addons(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, "Addons", None, None, |ui| {
-        setting_row(
-            ui,
-            "Auto-pause on headphones disconnect / screen lock",
-            Some("Pause playback automatically when headphones unplug or Windows locks."),
-            |ui| {
-                if toggle(ui, &mut app.addon_auto_pause, "Auto-pause on headphones disconnect / screen lock").changed() {
-                    app.audio.set_auto_pause(app.addon_auto_pause);
-                }
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Auto-resume on Windows unlock",
-            Some("Resume playback automatically when Windows unlocks, only if it was paused by locking."),
-            |ui| {
-                toggle(ui, &mut app.addon_auto_resume_unlock, "Auto-resume on Windows unlock");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Sleep timer",
-            Some("Show a sleep timer control in the player bar to pause after 15, 30, or 60 minutes, or at the end of the track."),
-            |ui| {
-                if toggle(ui, &mut app.addon_sleep_timer, "Sleep timer").changed() && !app.addon_sleep_timer {
-                    app.sleep_timer = super::SleepTimer::Off;
-                    app.sleep_track_id = None;
-                }
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Start with Windows (in tray)",
-            Some("Launch YouTube Music automatically on Windows sign-in, minimized to the system tray."),
-            |ui| {
-                if toggle(ui, &mut app.addon_start_with_windows, "Start with Windows (in tray)").changed()
-                    && let Err(e) = crate::installer::set_run_on_startup(app.addon_start_with_windows)
-                {
-                    app.addon_start_with_windows = crate::installer::run_on_startup();
-                    app.toast(format!("Couldn't update Windows startup: {e}"));
-                }
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Taskbar playback progress",
-            Some("Show live song progress on the Windows taskbar icon (green while playing, yellow while paused)."),
-            |ui| {
-                toggle(ui, &mut app.addon_taskbar_progress, "Taskbar playback progress");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "A–B section loop",
-            Some("Show A–B loop controls in the player bar to repeat any section of a track."),
-            |ui| {
-                if toggle(ui, &mut app.addon_ab_loop, "A–B section loop").changed() && !app.addon_ab_loop {
-                    app.ab_loop_pair = (None, None);
-                }
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Queue duplicate remover",
-            Some("Automatically remove duplicate upcoming tracks from the queue and radio autoplay."),
-            |ui| {
-                if toggle(ui, &mut app.addon_dedupe_queue, "Queue duplicate remover").changed()
-                    && app.addon_dedupe_queue
-                    && !app.jam.guest()
-                {
-                    let removed = app.queue.remove_upcoming_duplicates();
-                    app.dedupe_last_len = app.queue.entries.len();
-                    if removed > 0 {
-                        app.prefetch_next();
-                        app.toast(format!("Removed {removed} duplicate track(s) from queue"));
+    // 1. Audio & Sound Effects
+    settings_section(
+        ui,
+        "Audio & Sound Effects",
+        None,
+        Some("Binaural spatial audio, loudness control, and per-device sound memory."),
+        |ui| {
+            setting_row(
+                ui,
+                "Binaural 8D Spatial Audio",
+                Some("Sample-accurate 360° headphone orbit with head-delay (ITD), ear-shadow cues, bass anchoring, and subtle room space."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_8d_pan, "Binaural 8D Spatial Audio").changed() {
+                        app.sync_8d();
                     }
+                },
+            );
+            if app.addon_8d_pan {
+                let orbit_secs = 1.0 / (0.05 + (f32::from(app.addon_8d_speed.clamp(10, 100)) - 10.0) / 90.0 * 0.30);
+                let speed_desc = format!("Full 360° circle every {orbit_secs:.1} s (slow & chill to energetic).");
+                setting_row(ui, "8D orbit speed", Some(&speed_desc), |ui| {
+                    let mut sp = f32::from(app.addon_8d_speed);
+                    if ui.add(egui::Slider::new(&mut sp, 10.0..=100.0).step_by(5.0).suffix("%")).changed() {
+                        app.addon_8d_speed = sp.round().clamp(10.0, 100.0) as u8;
+                        app.sync_8d();
+                    }
+                });
+                let depth_desc = format!("{}% spatial width, ear-shadow depth, and concert-hall room cues.", app.addon_8d_depth);
+                setting_row(ui, "8D space & depth", Some(&depth_desc), |ui| {
+                    let mut dp = f32::from(app.addon_8d_depth);
+                    if ui.add(egui::Slider::new(&mut dp, 0.0..=100.0).step_by(5.0).suffix("%")).changed() {
+                        app.addon_8d_depth = dp.round().clamp(0.0, 100.0) as u8;
+                        app.sync_8d();
+                    }
+                });
+            }
+            divider(ui);
+            setting_row(
+                ui,
+                "Night Mode (soft loudness compression)",
+                Some("Lifts quiet vocals and gently tames sudden loud peaks for late-night listening."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_night_mode, "Night Mode").changed() {
+                        app.audio.set_night_mode(app.addon_night_mode);
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Micro-fade on play / skip",
+                Some("Smooth 180 ms volume fade-in when resuming or switching songs."),
+                |ui| {
+                    toggle(ui, &mut app.addon_micro_fade, "Micro-fade");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Auto-duck on microphone / voice call",
+                Some("Automatically lower music to ~22% while another app uses your mic (Discord, Zoom, Teams)."),
+                |ui| {
+                    toggle(ui, &mut app.addon_auto_duck, "Auto-duck on mic");
+                },
+            );
+            divider(ui);
+            let cap_desc = if app.volume_cap_pct >= 100 {
+                "Off (full 100% volume allowed).".to_owned()
+            } else {
+                format!("Volume capped at {}% to protect your ears.", app.volume_cap_pct)
+            };
+            setting_row(ui, "Volume safe-guard cap", Some(&cap_desc), |ui| {
+                let mut cap = app.volume_cap_pct as f32;
+                if ui.add(egui::Slider::new(&mut cap, 50.0..=100.0).step_by(5.0).suffix("%")).changed() {
+                    app.volume_cap_pct = cap.round() as u8;
                 }
-            },
-        );
-        if app.addon_dedupe_queue {
-            setting_row(ui, "Clean current queue", Some("Remove any duplicate upcoming songs right now."), |ui| {
-                if pill(ui, "Remove duplicates", None, false).clicked() {
-                    if app.jam.guest() {
-                        app.toast(crate::tr!("jam-host-only-queue"));
-                    } else {
+            });
+            divider(ui);
+            setting_row(
+                ui,
+                "Per-output-device EQ & volume memory",
+                Some("Remember separate EQ presets and volume levels for each audio output device."),
+                |ui| {
+                    toggle(ui, &mut app.addon_device_profiles, "Per-device EQ & volume");
+                },
+            );
+        },
+    );
+
+    // 2. Playback & Queue
+    settings_section(
+        ui,
+        "Playback & Queue",
+        None,
+        Some("Smart playback automation, filters, loops, and saved queue snapshots."),
+        |ui| {
+            setting_row(
+                ui,
+                "Auto-pause on headphones disconnect / screen lock",
+                Some("Pause playback automatically when headphones unplug or Windows locks."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_auto_pause, "Auto-pause on headphones disconnect / screen lock").changed() {
+                        app.audio.set_auto_pause(app.addon_auto_pause);
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Auto-resume on Windows unlock",
+                Some("Resume playback automatically when Windows unlocks, only if it was paused by locking."),
+                |ui| {
+                    toggle(ui, &mut app.addon_auto_resume_unlock, "Auto-resume on Windows unlock");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "A–B section loop",
+                Some("Show A–B loop controls in the player bar to repeat any section of a track."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_ab_loop, "A–B section loop").changed() && !app.addon_ab_loop {
+                        app.ab_loop_pair = (None, None);
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Smart artist shuffle",
+                Some("Space out songs by the same artist when shuffling so they don't play back-to-back."),
+                |ui| {
+                    toggle(ui, &mut app.addon_smart_artist_shuffle, "Smart artist shuffle");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Freshness filter (24h)",
+                Some("Automatically skip songs you already played in the last 24 hours."),
+                |ui| {
+                    toggle(ui, &mut app.addon_freshness_filter, "Freshness filter");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Queue duplicate remover",
+                Some("Automatically remove duplicate upcoming tracks from the queue and radio autoplay."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_dedupe_queue, "Queue duplicate remover").changed()
+                        && app.addon_dedupe_queue
+                        && !app.jam.guest()
+                    {
                         let removed = app.queue.remove_upcoming_duplicates();
                         app.dedupe_last_len = app.queue.entries.len();
                         if removed > 0 {
                             app.prefetch_next();
+                            app.toast(format!("Removed {removed} duplicate track(s) from queue"));
                         }
-                        app.toast(if removed == 0 {
-                            "No duplicates in queue".to_owned()
+                    }
+                },
+            );
+            if app.addon_dedupe_queue {
+                setting_row(ui, "Clean current queue", Some("Remove any duplicate upcoming songs right now."), |ui| {
+                    if pill(ui, "Remove duplicates", None, false).clicked() {
+                        if app.jam.guest() {
+                            app.toast(crate::tr!("jam-host-only-queue"));
                         } else {
-                            format!("Removed {removed} duplicate track(s)")
-                        });
-                    }
-                }
-            });
-        }
-
-        divider(ui);
-        setting_row(
-            ui,
-            "Saved queue snapshots",
-            Some("Save your current Up Next queue locally and restore it later in one click."),
-            |ui| {
-                toggle(ui, &mut app.addon_queue_snapshots, "Saved queue snapshots");
-            },
-        );
-        if app.addon_queue_snapshots {
-            setting_row(ui, "Save current queue", Some("Store up to 20 queue snapshots locally on your PC."), |ui| {
-                if pill(ui, "Save snapshot", None, false).clicked() {
-                    if app.queue.entries.is_empty() {
-                        app.toast("Queue is empty");
-                    } else {
-                        const MAX_SNAP_TRACKS: usize = 500;
-                        let cur = app.queue.index.unwrap_or(0).min(app.queue.entries.len().saturating_sub(1));
-                        let from = cur.saturating_sub(100);
-                        let to = (from + MAX_SNAP_TRACKS).min(app.queue.entries.len());
-                        let slice: Vec<_> = app.queue.entries[from..to].iter().map(|e| e.track.clone()).collect();
-                        let title = app.current().map_or("Queue", |t| t.title.as_str());
-                        let name = format!("{} tracks · {title}", slice.len());
-                        app.queue_snapshots.insert(0, super::queue::QueueSnapshot { name, index: cur - from, tracks: slice });
-                        app.queue_snapshots.truncate(20);
-                        super::queue::save_snapshots(app.backend.data_dir(), &app.queue_snapshots);
-                        app.toast("Queue snapshot saved");
-                    }
-                }
-            });
-            let mut load_idx: Option<usize> = None;
-            let mut del_idx: Option<usize> = None;
-            if !app.queue_snapshots.is_empty() && filter_show(ui, "queue snapshots save load restore") {
-                for (i, snap) in app.queue_snapshots.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if pill(ui, "Delete", None, false).clicked() {
-                                del_idx = Some(i);
+                            let removed = app.queue.remove_upcoming_duplicates();
+                            app.dedupe_last_len = app.queue.entries.len();
+                            if removed > 0 {
+                                app.prefetch_next();
                             }
-                            if pill(ui, "Load", None, false).clicked() {
-                                load_idx = Some(i);
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&snap.name).font(theme::regular(12.5)).color(theme::text_dim())).truncate());
+                            app.toast(if removed == 0 {
+                                "No duplicates in queue".to_owned()
+                            } else {
+                                format!("Removed {removed} duplicate track(s)")
+                            });
+                        }
+                    }
+                });
+            }
+            divider(ui);
+            setting_row(
+                ui,
+                "Blocked artists & title keywords",
+                Some("Auto-skip tracks by muted artists or matching unwanted keywords (e.g. karaoke, sped up)."),
+                |ui| {
+                    let mut add_a = false;
+                    let te_a = ui.add(egui::TextEdit::singleline(&mut app.blocked_artist_input).desired_width(110.0).hint_text("Artist…"));
+                    if te_a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add_a = true;
+                    }
+                    if pill(ui, "+ Artist", None, false).clicked() {
+                        add_a = true;
+                    }
+                    if add_a && !app.blocked_artist_input.trim().is_empty() {
+                        let s = app.blocked_artist_input.clone();
+                        app.blocked_filters.add_artist(&s, app.backend.data_dir());
+                        app.blocked_artist_input.clear();
+                    }
+                    let mut add_k = false;
+                    let te_k = ui.add(egui::TextEdit::singleline(&mut app.blocked_keyword_input).desired_width(110.0).hint_text("Keyword…"));
+                    if te_k.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add_k = true;
+                    }
+                    if pill(ui, "+ Word", None, false).clicked() {
+                        add_k = true;
+                    }
+                    if add_k && !app.blocked_keyword_input.trim().is_empty() {
+                        let s = app.blocked_keyword_input.clone();
+                        app.blocked_filters.add_keyword(&s, app.backend.data_dir());
+                        app.blocked_keyword_input.clear();
+                    }
+                },
+            );
+            if (!app.blocked_filters.artists.is_empty() || !app.blocked_filters.keywords.is_empty())
+                && filter_hit("blocked artists title keywords muted")
+            {
+                let mut del_a = None;
+                let mut del_k = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (i, a) in app.blocked_filters.artists.iter().enumerate() {
+                        if chip(ui, &format!("Artist: {a} ×"), false).clicked() {
+                            del_a = Some(i);
+                        }
+                    }
+                    for (i, k) in app.blocked_filters.keywords.iter().enumerate() {
+                        if chip(ui, &format!("Word: {k} ×"), false).clicked() {
+                            del_k = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = del_a {
+                    app.blocked_filters.remove_artist(i, app.backend.data_dir());
+                }
+                if let Some(i) = del_k {
+                    app.blocked_filters.remove_keyword(i, app.backend.data_dir());
+                }
+            }
+            divider(ui);
+            setting_row(
+                ui,
+                "Saved queue snapshots",
+                Some("Save your current Up Next queue locally and restore it later in one click."),
+                |ui| {
+                    toggle(ui, &mut app.addon_queue_snapshots, "Saved queue snapshots");
+                },
+            );
+            if app.addon_queue_snapshots {
+                setting_row(ui, "Save current queue", Some("Store up to 20 queue snapshots locally on your PC."), |ui| {
+                    if pill(ui, "Save snapshot", None, false).clicked() {
+                        if app.queue.entries.is_empty() {
+                            app.toast("Queue is empty");
+                        } else {
+                            const MAX_SNAP_TRACKS: usize = 500;
+                            let cur = app.queue.index.unwrap_or(0).min(app.queue.entries.len().saturating_sub(1));
+                            let from = cur.saturating_sub(100);
+                            let to = (from + MAX_SNAP_TRACKS).min(app.queue.entries.len());
+                            let slice: Vec<_> = app.queue.entries[from..to].iter().map(|e| e.track.clone()).collect();
+                            let title = app.current().map_or("Queue", |t| t.title.as_str());
+                            let name = format!("{} tracks · {title}", slice.len());
+                            app.queue_snapshots.insert(0, super::queue::QueueSnapshot { name, index: cur - from, tracks: slice });
+                            app.queue_snapshots.truncate(20);
+                            super::queue::save_snapshots(app.backend.data_dir(), &app.queue_snapshots);
+                            app.toast("Queue snapshot saved");
+                        }
+                    }
+                });
+                let mut load_idx: Option<usize> = None;
+                let mut del_idx: Option<usize> = None;
+                if !app.queue_snapshots.is_empty() && filter_show(ui, "queue snapshots save load restore") {
+                    for (i, snap) in app.queue_snapshots.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill(ui, "Delete", None, false).clicked() {
+                                    del_idx = Some(i);
+                                }
+                                if pill(ui, "Load", None, false).clicked() {
+                                    load_idx = Some(i);
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(&snap.name).font(theme::regular(12.5)).color(theme::text_dim())).truncate());
+                                });
                             });
                         });
-                    });
-                }
-            }
-            if let Some(i) = load_idx
-                && let Some(snap) = app.queue_snapshots.get(i).cloned()
-                && !snap.tracks.is_empty()
-            {
-                let start = snap.index.min(snap.tracks.len().saturating_sub(1));
-                app.queue_source = None;
-                app.radio_pending = None;
-                app.play_list(snap.tracks, start);
-                app.toast("Queue snapshot restored");
-            }
-            if let Some(i) = del_idx {
-                app.queue_snapshots.remove(i);
-                super::queue::save_snapshots(app.backend.data_dir(), &app.queue_snapshots);
-            }
-        }
-    });
-    settings_section(ui, "Taskbar widget", None, None, |ui| {
-        let status = app.widbar_status.get_or_insert_with(crate::widbar::detect_fast).clone();
-        setting_row(
-            ui,
-            "WidBar",
-            Some(if status.widbar_installed() {
-                "WidBar is installed on this PC — click to open it."
-            } else {
-                "Native Windows 11 taskbar widget system (free on Microsoft Store)."
-            }),
-            |ui| {
-                let label = if status.widbar_installed() { "Open WidBar" } else { "Download WidBar" };
-                if pill(ui, label, None, false).clicked() {
-                    let ctx = ui.ctx().clone();
-                    crate::widbar::open_or_download_async(false, crate::widbar::WIDBAR_STORE_URL, app.widbar_pending.clone(), move || ctx.request_repaint());
-                }
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Media — WidBar Widget",
-            Some(if status.widbar_installed() && status.media_installed {
-                "Installed — click to open WidBar and configure your taskbar media widget."
-            } else {
-                "Now Playing cover art, controls, seekbar, lyrics, and audio visualizer for WidBar (free on Microsoft Store)."
-            }),
-            |ui| {
-                let both = status.widbar_installed() && status.media_installed;
-                let label = if both { "Open WidBar" } else { "Download Media Widget" };
-                if pill(ui, label, None, false).clicked() {
-                    let ctx = ui.ctx().clone();
-                    crate::widbar::open_or_download_async(true, crate::widbar::MEDIA_WIDGET_STORE_URL, app.widbar_pending.clone(), move || ctx.request_repaint());
-                }
-            },
-        );
-        divider(ui);
-        setting_row(ui, "Auto-start WidBar with YT Music", Some("Automatically launch WidBar when YouTube Music starts (if installed)."), |ui| {
-            if toggle(ui, &mut app.widbar_auto_start, "Auto-start WidBar with YT Music").changed() {
-                crate::widbar::set_auto_start_pref(app.widbar_auto_start);
-                if app.widbar_auto_start {
-                    std::thread::spawn(crate::widbar::launch_if_not_running);
-                }
-            }
-        });
-        divider(ui);
-        setting_row(ui, "Auto-close WidBar with YT Music", Some("Automatically close WidBar when you quit YouTube Music."), |ui| {
-            toggle(ui, &mut app.widbar_auto_close, "Auto-close WidBar with YT Music");
-        });
-        divider(ui);
-        setting_row(
-            ui,
-            "Local listening stats",
-            Some("Track plays and listening time locally on your PC for the Recap tab."),
-            |ui| {
-                toggle(ui, &mut app.addon_listening_stats, "Local listening stats");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Game Mode (auto low-resource)",
-            Some("Automatically pause animated shaders and visualizer while a fullscreen game is in focus."),
-            |ui| {
-                toggle(ui, &mut app.addon_game_mode, "Game Mode");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Smart artist shuffle",
-            Some("Space out songs by the same artist when shuffling so they don't play back-to-back."),
-            |ui| {
-                toggle(ui, &mut app.addon_smart_artist_shuffle, "Smart artist shuffle");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Freshness filter (24h)",
-            Some("Automatically skip songs you already played in the last 24 hours."),
-            |ui| {
-                toggle(ui, &mut app.addon_freshness_filter, "Freshness filter");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "8D Audio auto-pan",
-            Some("Gently sweep stereo balance left and right while playing (best with headphones + reverb)."),
-            |ui| {
-                toggle(ui, &mut app.addon_8d_pan, "8D Audio auto-pan");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Night Mode (soft loudness compression)",
-            Some("Lifts quiet vocals and gently tames sudden loud peaks for late-night listening."),
-            |ui| {
-                toggle(ui, &mut app.addon_night_mode, "Night Mode");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Micro-fade on play / skip",
-            Some("Smooth 180 ms volume fade-in when resuming or switching songs."),
-            |ui| {
-                toggle(ui, &mut app.addon_micro_fade, "Micro-fade");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Auto-duck on microphone / voice call",
-            Some("Automatically lower music to ~22% while another app uses your mic (Discord, Zoom, Teams)."),
-            |ui| {
-                toggle(ui, &mut app.addon_auto_duck, "Auto-duck on mic");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Floating click-through lyrics strip",
-            Some("Show a minimal transparent always-on-top synced lyrics bar (auto-hides when paused or in Game Mode)."),
-            |ui| {
-                toggle(ui, &mut app.addon_floating_lyrics, "Floating lyrics");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Blocked artists & title keywords",
-            Some("Auto-skip tracks by muted artists or matching unwanted keywords (e.g. karaoke, sped up)."),
-            |ui| {
-                let mut add_a = false;
-                let te_a = ui.add(egui::TextEdit::singleline(&mut app.blocked_artist_input).desired_width(110.0).hint_text("Artist…"));
-                if te_a.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    add_a = true;
-                }
-                if pill(ui, "+ Artist", None, false).clicked() {
-                    add_a = true;
-                }
-                if add_a && !app.blocked_artist_input.trim().is_empty() {
-                    let s = app.blocked_artist_input.clone();
-                    app.blocked_filters.add_artist(&s, app.backend.data_dir());
-                    app.blocked_artist_input.clear();
-                }
-                let mut add_k = false;
-                let te_k = ui.add(egui::TextEdit::singleline(&mut app.blocked_keyword_input).desired_width(110.0).hint_text("Keyword…"));
-                if te_k.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    add_k = true;
-                }
-                if pill(ui, "+ Word", None, false).clicked() {
-                    add_k = true;
-                }
-                if add_k && !app.blocked_keyword_input.trim().is_empty() {
-                    let s = app.blocked_keyword_input.clone();
-                    app.blocked_filters.add_keyword(&s, app.backend.data_dir());
-                    app.blocked_keyword_input.clear();
-                }
-            },
-        );
-        if (!app.blocked_filters.artists.is_empty() || !app.blocked_filters.keywords.is_empty())
-            && filter_hit("blocked artists title keywords muted")
-        {
-            let mut del_a = None;
-            let mut del_k = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for (i, a) in app.blocked_filters.artists.iter().enumerate() {
-                    if chip(ui, &format!("Artist: {a} ×"), false).clicked() {
-                        del_a = Some(i);
                     }
                 }
-                for (i, k) in app.blocked_filters.keywords.iter().enumerate() {
-                    if chip(ui, &format!("Word: {k} ×"), false).clicked() {
-                        del_k = Some(i);
+                if let Some(i) = load_idx
+                    && let Some(snap) = app.queue_snapshots.get(i).cloned()
+                    && !snap.tracks.is_empty()
+                {
+                    let start = snap.index.min(snap.tracks.len().saturating_sub(1));
+                    app.queue_source = None;
+                    app.radio_pending = None;
+                    app.play_list(snap.tracks, start);
+                    app.toast("Queue snapshot restored");
+                }
+                if let Some(i) = del_idx {
+                    app.queue_snapshots.remove(i);
+                    super::queue::save_snapshots(app.backend.data_dir(), &app.queue_snapshots);
+                }
+            }
+        },
+    );
+
+    // 3. Timers & Focus
+    settings_section(
+        ui,
+        "Timers & Focus",
+        None,
+        Some("Sleep timer, Pomodoro focus blocks, and scheduled wake-up playback."),
+        |ui| {
+            setting_row(
+                ui,
+                "Sleep timer",
+                Some("Show a sleep timer control in the player bar to pause after 15, 30, or 60 minutes, or at the end of the track."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_sleep_timer, "Sleep timer").changed() && !app.addon_sleep_timer {
+                        app.sleep_timer = super::SleepTimer::Off;
+                        app.sleep_track_id = None;
+                    }
+                },
+            );
+            divider(ui);
+            let pomo_desc = match app.pomodoro.phase {
+                crate::addons::PomodoroPhase::Off => format!("Focus timer ({}m work / {}m break). Auto-pauses on break.", app.pomodoro.work_mins, app.pomodoro.break_mins),
+                crate::addons::PomodoroPhase::Work => {
+                    let s = app.pomodoro.remaining_secs();
+                    format!("Working — {:02}:{:02} left", s / 60, s % 60)
+                }
+                crate::addons::PomodoroPhase::Break => {
+                    let s = app.pomodoro.remaining_secs();
+                    format!("On break — {:02}:{:02} left", s / 60, s % 60)
+                }
+            };
+            setting_row(ui, "Pomodoro focus timer", Some(&pomo_desc), |ui| {
+                if app.pomodoro.phase == crate::addons::PomodoroPhase::Off {
+                    if pill(ui, "25/5", None, app.pomodoro.work_mins == 25).clicked() {
+                        app.pomodoro.work_mins = 25;
+                        app.pomodoro.break_mins = 5;
+                    }
+                    if pill(ui, "50/10", None, app.pomodoro.work_mins == 50).clicked() {
+                        app.pomodoro.work_mins = 50;
+                        app.pomodoro.break_mins = 10;
+                    }
+                    if pill(ui, "Start", None, true).clicked() {
+                        app.pomodoro.start_work();
+                        if !app.playing() && app.current().is_some() {
+                            app.toggle();
+                        }
+                    }
+                } else if pill(ui, "Stop", None, false).clicked() {
+                    app.pomodoro.stop();
+                }
+            });
+            divider(ui);
+            let alarm_desc = format!("Start playback daily at {:02}:{:02} (local time) with a 30s volume fade-in.", app.alarm.hour, app.alarm.minute);
+            setting_row(ui, "Scheduled auto-play alarm", Some(&alarm_desc), |ui| {
+                let prev = (app.alarm.enabled, app.alarm.hour, app.alarm.minute);
+                let mut hr = app.alarm.hour as i32;
+                let mut mn = app.alarm.minute as i32;
+                toggle(ui, &mut app.alarm.enabled, "Scheduled alarm");
+                ui.add(egui::DragValue::new(&mut mn).range(0..=59).suffix("m"));
+                ui.add(egui::DragValue::new(&mut hr).range(0..=23).suffix("h"));
+                app.alarm.hour = hr.clamp(0, 23) as u8;
+                app.alarm.minute = mn.clamp(0, 59) as u8;
+                if (app.alarm.enabled, app.alarm.hour, app.alarm.minute) != prev {
+                    app.alarm.last_fired_day = 0;
+                }
+            });
+        },
+    );
+
+    // 4. Desktop & Windows
+    settings_section(
+        ui,
+        "Desktop & Windows",
+        None,
+        Some("Startup behavior, taskbar progress, gaming mode, and floating overlays."),
+        |ui| {
+            setting_row(
+                ui,
+                "Start with Windows (in tray)",
+                Some("Launch YouTube Music automatically on Windows sign-in, minimized to the system tray."),
+                |ui| {
+                    if toggle(ui, &mut app.addon_start_with_windows, "Start with Windows (in tray)").changed()
+                        && let Err(e) = crate::installer::set_run_on_startup(app.addon_start_with_windows)
+                    {
+                        app.addon_start_with_windows = crate::installer::run_on_startup();
+                        app.toast(format!("Couldn't update Windows startup: {e}"));
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Taskbar playback progress",
+                Some("Show live song progress on the Windows taskbar icon (green while playing, yellow while paused)."),
+                |ui| {
+                    toggle(ui, &mut app.addon_taskbar_progress, "Taskbar playback progress");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Game Mode (auto low-resource)",
+                Some("Automatically pause animated shaders and visualizer while a fullscreen game is in focus."),
+                |ui| {
+                    toggle(ui, &mut app.addon_game_mode, "Game Mode");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Floating click-through lyrics strip",
+                Some("Show a minimal transparent always-on-top synced lyrics bar (auto-hides when paused or in Game Mode)."),
+                |ui| {
+                    toggle(ui, &mut app.addon_floating_lyrics, "Floating lyrics");
+                },
+            );
+        },
+    );
+
+    // 5. Taskbar Widget (WidBar)
+    settings_section(
+        ui,
+        "Taskbar Widget (WidBar)",
+        None,
+        Some("Native Windows 11 taskbar media widget integration."),
+        |ui| {
+            let status = app.widbar_status.get_or_insert_with(crate::widbar::detect_fast).clone();
+            setting_row(
+                ui,
+                "WidBar",
+                Some(if status.widbar_installed() {
+                    "WidBar is installed on this PC — click to open it."
+                } else {
+                    "Native Windows 11 taskbar widget system (free on Microsoft Store)."
+                }),
+                |ui| {
+                    let label = if status.widbar_installed() { "Open WidBar" } else { "Download WidBar" };
+                    if pill(ui, label, None, false).clicked() {
+                        let ctx = ui.ctx().clone();
+                        crate::widbar::open_or_download_async(false, crate::widbar::WIDBAR_STORE_URL, app.widbar_pending.clone(), move || ctx.request_repaint());
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Media — WidBar Widget",
+                Some(if status.widbar_installed() && status.media_installed {
+                    "Installed — click to open WidBar and configure your taskbar media widget."
+                } else {
+                    "Now Playing cover art, controls, seekbar, lyrics, and audio visualizer for WidBar (free on Microsoft Store)."
+                }),
+                |ui| {
+                    let both = status.widbar_installed() && status.media_installed;
+                    let label = if both { "Open WidBar" } else { "Download Media Widget" };
+                    if pill(ui, label, None, false).clicked() {
+                        let ctx = ui.ctx().clone();
+                        crate::widbar::open_or_download_async(true, crate::widbar::MEDIA_WIDGET_STORE_URL, app.widbar_pending.clone(), move || ctx.request_repaint());
+                    }
+                },
+            );
+            divider(ui);
+            setting_row(ui, "Auto-start WidBar with YT Music", Some("Automatically launch WidBar when YouTube Music starts (if installed)."), |ui| {
+                if toggle(ui, &mut app.widbar_auto_start, "Auto-start WidBar with YT Music").changed() {
+                    crate::widbar::set_auto_start_pref(app.widbar_auto_start);
+                    if app.widbar_auto_start {
+                        std::thread::spawn(crate::widbar::launch_if_not_running);
                     }
                 }
             });
-            if let Some(i) = del_a {
-                app.blocked_filters.remove_artist(i, app.backend.data_dir());
-            }
-            if let Some(i) = del_k {
-                app.blocked_filters.remove_keyword(i, app.backend.data_dir());
-            }
-        }
-        divider(ui);
-        let cap_desc = if app.volume_cap_pct >= 100 {
-            "Off (full 100% volume allowed).".to_owned()
-        } else {
-            format!("Volume capped at {}% to protect your ears.", app.volume_cap_pct)
-        };
-        setting_row(ui, "Volume safe-guard cap", Some(&cap_desc), |ui| {
-            let mut cap = app.volume_cap_pct as f32;
-            if ui.add(egui::Slider::new(&mut cap, 50.0..=100.0).step_by(5.0).suffix("%")).changed() {
-                app.volume_cap_pct = cap.round() as u8;
-            }
-        });
-        divider(ui);
-        let pomo_desc = match app.pomodoro.phase {
-            crate::addons::PomodoroPhase::Off => format!("Focus timer ({}m work / {}m break). Auto-pauses on break.", app.pomodoro.work_mins, app.pomodoro.break_mins),
-            crate::addons::PomodoroPhase::Work => {
-                let s = app.pomodoro.remaining_secs();
-                format!("Working — {:02}:{:02} left", s / 60, s % 60)
-            }
-            crate::addons::PomodoroPhase::Break => {
-                let s = app.pomodoro.remaining_secs();
-                format!("On break — {:02}:{:02} left", s / 60, s % 60)
-            }
-        };
-        setting_row(ui, "Pomodoro focus timer", Some(&pomo_desc), |ui| {
-            if app.pomodoro.phase == crate::addons::PomodoroPhase::Off {
-                if pill(ui, "25/5", None, app.pomodoro.work_mins == 25).clicked() {
-                    app.pomodoro.work_mins = 25;
-                    app.pomodoro.break_mins = 5;
-                }
-                if pill(ui, "50/10", None, app.pomodoro.work_mins == 50).clicked() {
-                    app.pomodoro.work_mins = 50;
-                    app.pomodoro.break_mins = 10;
-                }
-                if pill(ui, "Start", None, true).clicked() {
-                    app.pomodoro.start_work();
-                    if !app.playing() && app.current().is_some() {
-                        app.toggle();
-                    }
-                }
-            } else if pill(ui, "Stop", None, false).clicked() {
-                app.pomodoro.stop();
-            }
-        });
-        divider(ui);
-        let alarm_desc = format!("Start playback daily at {:02}:{:02} (local time) with a 30s volume fade-in.", app.alarm.hour, app.alarm.minute);
-        setting_row(ui, "Scheduled auto-play alarm", Some(&alarm_desc), |ui| {
-            let mut hr = app.alarm.hour as i32;
-            let mut mn = app.alarm.minute as i32;
-            toggle(ui, &mut app.alarm.enabled, "Scheduled alarm");
-            ui.add(egui::DragValue::new(&mut mn).range(0..=59).suffix("m"));
-            ui.add(egui::DragValue::new(&mut hr).range(0..=23).suffix("h"));
-            app.alarm.hour = hr.clamp(0, 23) as u8;
-            app.alarm.minute = mn.clamp(0, 59) as u8;
-        });
-        divider(ui);
-        setting_row(
-            ui,
-            "Per-output-device EQ & volume memory",
-            Some("Remember separate EQ presets and volume levels for each audio output device."),
-            |ui| {
-                toggle(ui, &mut app.addon_device_profiles, "Per-device EQ & volume");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "OBS / Streamer Now-Playing file",
-            Some("Write the current song to obs/now_playing.txt for OBS & Streamlabs overlays."),
-            |ui| {
-                if app.addon_obs_export && pill(ui, "Open folder", Some(icon::FOLDER_OPEN), false).clicked() {
-                    let dir = crate::addons::obs_dir(app.backend.data_dir());
-                    let _ = std::fs::create_dir_all(&dir);
-                    crate::downloads::show_file(&dir);
-                }
-                toggle(ui, &mut app.addon_obs_export, "OBS Now-Playing export");
-            },
-        );
-        divider(ui);
-        setting_row(
-            ui,
-            "Backup & restore settings (.zip)",
-            Some("Export or restore your Recap stats, per-song EQ, bookmarks, device profiles, and custom covers."),
-            |ui| {
-                if pill(ui, "Restore…", None, false).clicked() {
-                    let slot = app.backup_pick_pending.clone();
-                    let data_dir = app.backend.data_dir().to_path_buf();
-                    let backend = app.backend.clone();
-                    std::thread::spawn(move || {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Restore YouTube Music backup")
-                            .add_filter("Backup ZIP", &["zip"])
-                            .pick_file()
-                        {
-                            let res = crate::addons::import_backup_zip(&path, &data_dir)
-                                .map(|n| (true, format!("Restored {n} file(s) from backup")))
-                                .map_err(|e| e.to_string());
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                            backend.wake();
-                        }
-                    });
-                }
-                if pill(ui, "Export…", None, false).clicked() {
-                    let slot = app.backup_pick_pending.clone();
-                    let data_dir = app.backend.data_dir().to_path_buf();
-                    let backend = app.backend.clone();
-                    std::thread::spawn(move || {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Export YouTube Music backup")
-                            .set_file_name("youtube-music-backup.zip")
-                            .add_filter("Backup ZIP", &["zip"])
-                            .save_file()
-                        {
-                            let res = crate::addons::export_backup_zip(&data_dir, &path)
-                                .map(|n| (false, format!("Exported {n} file(s) to backup ZIP")))
-                                .map_err(|e| e.to_string());
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                            backend.wake();
-                        }
-                    });
-                }
-            },
-        );
-    });
-}
+            divider(ui);
+            setting_row(ui, "Auto-close WidBar with YT Music", Some("Automatically close WidBar when you quit YouTube Music."), |ui| {
+                toggle(ui, &mut app.widbar_auto_close, "Auto-close WidBar with YT Music");
+            });
+        },
+    );
 
+    // 6. Stats, Streaming & Backup
+    settings_section(
+        ui,
+        "Stats, Streaming & Backup",
+        None,
+        Some("Local Recap insights, OBS overlays, and portable settings backups."),
+        |ui| {
+            setting_row(
+                ui,
+                "Local listening stats",
+                Some("Track plays and listening time locally on your PC for the Recap tab."),
+                |ui| {
+                    toggle(ui, &mut app.addon_listening_stats, "Local listening stats");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "OBS / Streamer Now-Playing file",
+                Some("Write the current song to obs/now_playing.txt for OBS & Streamlabs overlays."),
+                |ui| {
+                    if app.addon_obs_export && pill(ui, "Open folder", Some(icon::FOLDER_OPEN), false).clicked() {
+                        let dir = crate::addons::obs_dir(app.backend.data_dir());
+                        let _ = std::fs::create_dir_all(&dir);
+                        crate::downloads::show_file(&dir);
+                    }
+                    toggle(ui, &mut app.addon_obs_export, "OBS Now-Playing export");
+                },
+            );
+            divider(ui);
+            setting_row(
+                ui,
+                "Backup & restore settings (.zip)",
+                Some("Export or restore Recap stats, per-song EQ, bookmarks, queue snapshots, synced playlists, device profiles, and custom covers."),
+                |ui| {
+                    if pill(ui, "Restore…", None, false).clicked() {
+                        let slot = app.backup_pick_pending.clone();
+                        let data_dir = app.backend.data_dir().to_path_buf();
+                        let backend = app.backend.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Restore YouTube Music backup")
+                                .add_filter("Backup ZIP", &["zip"])
+                                .pick_file()
+                            {
+                                let res = crate::addons::import_backup_zip(&path, &data_dir)
+                                    .map(|n| (true, format!("Restored {n} file(s) from backup")))
+                                    .map_err(|e| e.to_string());
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                backend.wake();
+                            }
+                        });
+                    }
+                    if pill(ui, "Export…", None, false).clicked() {
+                        let slot = app.backup_pick_pending.clone();
+                        let data_dir = app.backend.data_dir().to_path_buf();
+                        let backend = app.backend.clone();
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Export YouTube Music backup")
+                                .set_file_name("youtube-music-backup.zip")
+                                .add_filter("Backup ZIP", &["zip"])
+                                .save_file()
+                            {
+                                let res = crate::addons::export_backup_zip(&data_dir, &path)
+                                    .map(|n| (false, format!("Exported {n} file(s) to backup ZIP")))
+                                    .map_err(|e| e.to_string());
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                backend.wake();
+                            }
+                        });
+                    }
+                },
+            );
+        },
+    );
+}
 fn settings_recap(app: &mut App, ui: &mut Ui) {
     let fmt_dur = |secs: u64| -> String {
         let mins = secs / 60;

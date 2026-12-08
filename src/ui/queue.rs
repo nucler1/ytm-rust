@@ -799,10 +799,17 @@ const SNAPSHOTS_FILE: &str = "queue_snapshots.json";
 const MAX_SNAPSHOTS: usize = 20;
 
 pub fn load_snapshots(data_dir: &std::path::Path) -> Vec<QueueSnapshot> {
-    let Ok(bytes) = std::fs::read(data_dir.join(SNAPSHOTS_FILE)) else {
+    const MAX_SNAPSHOTS_BYTES: u64 = 16 * 1024 * 1024;
+    let path = data_dir.join(SNAPSHOTS_FILE);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SNAPSHOTS_BYTES) {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    let mut snaps: Vec<QueueSnapshot> = serde_json::from_slice(&bytes).unwrap_or_default();
+    snaps.truncate(MAX_SNAPSHOTS);
+    snaps
 }
 
 pub fn save_snapshots(data_dir: &std::path::Path, snaps: &[QueueSnapshot]) {

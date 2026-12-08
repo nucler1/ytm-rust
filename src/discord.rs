@@ -407,7 +407,9 @@ fn run(id: &str, rx: Receiver<Option<Card>>) {
                 }
             }
         }
-        let c = client.as_mut().expect("connected above");
+        let Some(c) = client.as_mut() else {
+            continue;
+        };
         let res = match &want {
             Some(card) => c.set_activity(activity(card)),
             None => c.clear_activity(),
