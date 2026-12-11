@@ -1,7 +1,7 @@
 # YouTube Music
 
 A fast, lightweight native desktop client for YouTube Music written in Rust (`v0.4.5`), built with `eframe` / `egui`, `rodio`, and `tokio`.
-
+This is a fork of https://github.com/grapedjuice/ytm-rs
 ---
 
 ## Features
