@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 const LIB: &str = include_str!("../assets/ejs/yt.solver.lib.min.js");
 const CORE: &str = include_str!("../assets/ejs/yt.solver.core.min.js");
 /// A song's resolve and the next one's prefetch solve within seconds of each other.
-const IDLE: Duration = Duration::from_secs(20);
+const IDLE: Duration = Duration::from_secs(3);
 /// YouTube rolls out new player versions every few days.
 const PLAYER_TTL: Duration = Duration::from_secs(3600);
 /// Far longer than preparing a player or a solve takes, even on a slow machine.
@@ -176,10 +176,16 @@ impl Solver {
                         }
                         if let Some((_, rt, ctx)) = loaded.as_ref() {
                             watchdog(rt);
-                            let _ = reply.send(solve(ctx, n, sig));
+                            let res = solve(ctx, n, sig);
+                            rt.run_gc();
+                            let _ = reply.send(res);
                         }
                     }
-                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                        drop(loaded);
+                        crate::trim_working_set();
+                        return;
+                    }
                 }
             }
         })?;

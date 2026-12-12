@@ -41,7 +41,7 @@ impl App {
                 AudioEvent::Finished { generation } if generation == self.generation && self.ab_stretch().is_some() => {
                     if let Some((start, _)) = self.ab_stretch() {
                         self.loop_sought = Some(std::time::Instant::now());
-                        self.play_current_at(Duration::from_secs_f64(start), false);
+                        self.play_current_at(Duration::from_secs_f64(if start.is_finite() { start.max(0.0) } else { 0.0 }), false);
                     }
                 }
                 AudioEvent::Finished { generation } if generation == self.generation => {
@@ -141,11 +141,15 @@ impl App {
             self.prefetch_next();
             // Dev hook: YTM_SEEK=<secs> jumps into the first track once it starts.
             if self.generation == 1 {
-                if let Some(s) = std::env::var("YTM_SEEK").ok().and_then(|v| v.parse::<f32>().ok()) {
+                if let Some(s) = std::env::var("YTM_SEEK").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
                     self.audio.send(AudioCmd::Seek(Duration::from_secs_f32(s)));
                 }
                 // YTM_SEEK_LATER=<secs>@<delay> seeks again that many seconds later.
-                if let Some((s, d)) = dev_var("YTM_SEEK_LATER").and_then(|v| v.split_once('@')).and_then(|(s, d)| Some((s.parse::<f32>().ok()?, d.parse::<f32>().ok()?))) {
+                if let Some((s, d)) = dev_var("YTM_SEEK_LATER")
+                    .and_then(|v| v.split_once('@'))
+                    .and_then(|(s, d)| Some((s.parse::<f32>().ok()?, d.parse::<f32>().ok()?)))
+                    .filter(|(s, d)| s.is_finite() && *s >= 0.0 && d.is_finite() && *d >= 0.0)
+                {
                     let audio = self.audio.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs_f32(d));
@@ -393,7 +397,7 @@ impl App {
                 });
             }
             Resp::Lyrics { video_id, lyrics } => {
-                if self.playing_id() == Some(video_id.as_str()) {
+                if self.lyrics_id() == Some(video_id.as_str()) || self.playing_id() == Some(video_id.as_str()) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
                     let missing: Vec<&str> = self.lyric_prefs.order.iter().filter(|(p, on)| *on && !available.contains(p)).map(|(p, _)| p.key()).collect();
@@ -433,7 +437,7 @@ impl App {
                 }
             }
             Resp::LyricsExtras { video_id, source, target, extras } => {
-                if self.playing_id() == Some(video_id.as_str()) {
+                if self.lyrics_id() == Some(video_id.as_str()) || self.playing_id() == Some(video_id.as_str()) {
                     self.lyrics_extras = Some((video_id, source, target, extras));
                 }
             }
@@ -748,7 +752,8 @@ impl App {
                         }
                     };
                     self.show_in_media(&shown);
-                    self.refresh_lyrics(shown);
+                    let lyr = self.heard_song().cloned().unwrap_or(shown);
+                    self.refresh_lyrics(lyr);
                     // A jam began while it was being looked up: everyone plays the host's upload.
                     if self.jam.active() {
                         self.play_listed_upload();
@@ -764,7 +769,17 @@ impl App {
                 }
             }
             Resp::MusicVideo { song, video } => {
-                self.music_videos.insert(song, video);
+                let has_video = video.is_some();
+                self.music_videos.insert(song.clone(), video);
+                if has_video
+                    && self.current_id() == Some(song.as_str())
+                    && self.wants_video()
+                    && !self.jam.active()
+                    && self.playing_as().is_none()
+                    && self.current().is_some_and(|t| !t.has_video())
+                {
+                    self.play_music_video();
+                }
             }
             Resp::PlayError { generation, msg, offer_backup_at } => self.on_play_error(generation, msg, offer_backup_at),
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
@@ -1121,7 +1136,7 @@ impl App {
         self.play_pending = None;
         self.queue_pending.clear();
         (self.link_pending, self.link_preview) = (None, None);
-        if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {
+        if self.page_list().is_some() || matches!(self.page, Page::Artist(_) | Page::Library(LibTab::History | LibTab::Uploads)) {
             self.refresh();
         }
         self.home = None;

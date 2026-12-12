@@ -333,7 +333,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     let (header, content) = np_rects(area, app.fullscreen);
     // Decided every frame, a video's too, so what it was is never one from before a resize.
     let wide = content_wide(ui.ctx(), content);
-    let video_lyrics = video_mode && look.now_playing.video_lyrics && !app.no_lyrics() && wide;
+    let video_lyrics = video_mode && ((look.now_playing.video_lyrics && wide) || app.video_with_lyrics) && !app.no_lyrics();
     let no_lyrics = app.no_lyrics() || (video_mode && !video_lyrics);
     // In some themes full screen's header leaves until the pointer moves. It comes back at once, and for the keyboard too.
     let hide = look.now_playing.header_autohide && app.fullscreen;
@@ -358,8 +358,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     // music videos, with videos off: no switch on a song, and no music video looked up for
     // it. A music video keeps its own: it's the only way from its song back to the video.
     // A song standing in for a liked video is that video's too, as a music video is.
-    let songs_only = app.play_songs && !app.show_video && track.stands_for.is_none();
-    if look.now_playing.show_video_switch && !app.jam.active() && (track.has_video() || (!songs_only && (app.playing_as().is_some() || app.song_video().is_some()))) {
+    let has_mv = app.playing_as().is_some() || app.song_video().is_some();
+    if look.now_playing.show_video_switch && !app.jam.active() && (track.has_video() || has_mv) {
         song_video_switch(app, ui, header);
     }
     // Its actions (like, download, share…) are for what's heard: a song version
@@ -584,7 +584,7 @@ fn panel_motion(app: &App, ctx: &egui::Context, track_id: &str, no_lyrics: bool,
                         // A while in its usual place, then smoothly over to the middle.
                         let since = ctx.memory_mut(|m| *m.data.get_temp_mut_or_insert_with(egui::Id::unique(("no-lyrics-wait", track_id)), || now));
                         if now - since < wait as f64 {
-                            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait as f64 - (now - since) + 0.01));
+                            ctx.request_repaint_after(std::time::Duration::from_secs_f64((wait as f64 - (now - since) + 0.01).max(0.0)));
                             false
                         } else {
                             true
@@ -627,15 +627,24 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
     let layout = cs.layout_in(app.fullscreen);
     let cover_side = cs.fullscreen.filter(|_| app.fullscreen).and_then(|f| f.side).unwrap_or(cs.side);
     if let Some(video) = video {
-        // Lyrics beside the video, with the video keeping the rest of the view.
+        // Lyrics beside the video (wide) or stacked beneath it (narrow/portrait).
         if video_lyrics && app.np_tab == NpTab::Lyrics {
-            let share = look.now_playing.video_panel_frac.map_or(0.63, |[win, full]| if app.fullscreen { full } else { win });
-            let split = content.left() + content.width() * share;
-            video_stage(app, ui, Rect::from_min_max(content.min, pos2(split - 24.0, content.bottom())), video);
-            let r = Rect::from_min_max(pos2(split, content.top()), content.max);
-            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r));
-            rui.set_clip_rect(r.intersect(ui.clip_rect()));
-            lyrics_panel(app, &mut rui, r, now, false);
+            if content_wide(ui.ctx(), content) {
+                let share = look.now_playing.video_panel_frac.map_or(0.60, |[win, full]| if app.fullscreen { full } else { win });
+                let split = content.left() + content.width() * share;
+                video_stage(app, ui, Rect::from_min_max(content.min, pos2(split - 20.0, content.bottom())), video);
+                let r = Rect::from_min_max(pos2(split, content.top()), content.max);
+                let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                rui.set_clip_rect(r.intersect(ui.clip_rect()));
+                lyrics_panel(app, &mut rui, r, now, false);
+            } else {
+                let split = content.top() + (content.height() * 0.44).max(160.0).min(content.height() - 120.0);
+                video_stage(app, ui, Rect::from_min_max(content.min, pos2(content.right(), split - 10.0)), video);
+                let r = Rect::from_min_max(pos2(content.left(), split + 6.0), content.max);
+                let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                rui.set_clip_rect(r.intersect(ui.clip_rect()));
+                lyrics_panel(app, &mut rui, r, now, true);
+            }
         } else {
             video_stage(app, ui, content, video);
         }
@@ -1567,7 +1576,8 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
         Some(f) => stage.width() * f,
         None => stage.width(),
     };
-    let scale = (room_w / w.max(1.0)).min((stage.height() - 64.0).max(120.0) / h.max(1.0));
+    let title_room = if app.look().now_playing.shows_title(app.fullscreen) { 64.0 } else { 12.0 };
+    let scale = (room_w / w.max(1.0)).min((stage.height() - title_room).max(80.0) / h.max(1.0));
     let fit = vec2(w * scale, h * scale);
     // In the middle of what's left over, with the title under it (the 64 kept for it): a
     // window taller than the video is wide leaves room above and below, not all below.
@@ -1891,8 +1901,8 @@ pub(super) fn video_placeholder(ui: &Ui, picture: Rect, track: &crate::model::Tr
 fn video_line_pill(app: &App, ui: &Ui, picture: Rect) {
     let Some((id, set)) = app.lyrics.as_ref() else { return };
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else { return };
-    // As the lyrics panel has it: what's audible, on the listener's timing.
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    // As the lyrics panel has it: what's audible, on the listener's timing (adjusted for MV offset).
+    let pos = app.lyric_position_secs();
     let t = ((pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word)) * 1000.0) as i32;
     let pill = |size: Vec2| {
         let r = Rect::from_center_size(pos2(picture.center().x, picture.bottom() - 34.0), size + vec2(24.0, 12.0));
@@ -2222,8 +2232,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let accent = app.accent_color();
     let centered = narrow;
     let playing = app.playing();
-    // Audible position: the device plays what the player hands it a buffer later.
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    // Audible position: accounts for audio buffer latency and any music-video intro/outro offset.
+    let pos = app.lyric_position_secs();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let (roman, trans) = decorations(app.show_roman, app.show_trans, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
@@ -2255,7 +2265,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     app.lyric_view = view;
     if let Some(s) = out.seek {
         // The line's time on the player's clock: `t` above, the other way round.
-        let at = s + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+        let at = app.lyric_to_player_secs(s, id, lyrics.provider, lyrics.sync == Sync::Word);
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
     if out.animating && !app.window_hidden {
@@ -2410,6 +2420,23 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
         menu_divider(ui);
         if lyrics {
             lyric_options(app, ui);
+            menu_divider(ui);
+        }
+        if !app.jam.active() {
+            let prev = app.video_with_lyrics;
+            switch_row(ui, "Video with lyrics", &mut app.video_with_lyrics);
+            if app.video_with_lyrics && !prev {
+                app.np_tab = NpTab::Lyrics;
+                if app.shown_video().is_none()
+                    && let Some(cur) = app.current().cloned()
+                {
+                    if cur.has_video() {
+                        app.actions.push(Action::ToggleVideo);
+                    } else if app.playing_as().is_some() || app.cached_song_video(&cur.id).is_some() || app.song_video().is_some() {
+                        app.actions.push(Action::SongVideo(true));
+                    }
+                }
+            }
             menu_divider(ui);
         }
         if app.shown_video().is_some() {

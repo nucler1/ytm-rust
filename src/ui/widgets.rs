@@ -2316,6 +2316,39 @@ pub fn skeleton_rows(ui: &mut Ui, time: f64, rows: usize) {
     }
 }
 
+/// Shimmering placeholder for a playlist or album page while its tracks load.
+pub fn skeleton_collection(ui: &mut Ui, time: f64) {
+    let shimmer = |ui: &Ui, r: Rect, radius: f32| {
+        ui.painter().rect_filled(r, radius, theme::glass_panel(0.06));
+        shimmer_band(ui, r, radius, time);
+    };
+    let top = ui.cursor().top();
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        let art_sz = 180.0;
+        let (art, _) = ui.allocate_exact_size(Vec2::splat(art_sz), Sense::hover());
+        shimmer(ui, art, 10.0);
+        ui.add_space(20.0);
+        ui.vertical(|ui| {
+            ui.add_space(18.0);
+            let w = ui.available_width().clamp(140.0, 320.0);
+            let (t, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+            shimmer(ui, t, 6.0);
+            ui.add_space(12.0);
+            let (sub, _) = ui.allocate_exact_size(vec2((w * 0.65).max(100.0), 14.0), Sense::hover());
+            shimmer(ui, sub, 4.0);
+            ui.add_space(24.0);
+            let (btn, _) = ui.allocate_exact_size(vec2(110.0, 34.0), Sense::hover());
+            shimmer(ui, btn, 17.0);
+        });
+    });
+    ui.add_space(24.0);
+    skeleton_rows(ui, time, 6);
+    if ui.is_rect_visible(Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top())) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+    }
+}
+
 /// Shimmering placeholder blocks while a page loads.
 pub fn skeleton(ui: &mut Ui, time: f64, rows: usize, card: f32) {
     let shimmer = |ui: &Ui, r: Rect, radius: f32| {
@@ -2323,13 +2356,15 @@ pub fn skeleton(ui: &mut Ui, time: f64, rows: usize, card: f32) {
         shimmer_band(ui, r, radius, time);
     };
     let top = ui.cursor().top();
+    let gap = ui.spacing().item_spacing.x.max(8.0);
+    let cols = ((ui.available_width() + gap) / (card + gap)).floor().clamp(1.0, 8.0) as usize;
     for _ in 0..rows {
         ui.add_space(26.0);
         let (t, _) = ui.allocate_exact_size(vec2(220.0, 26.0), Sense::hover());
         shimmer(ui, t, 6.0);
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            for _ in 0..8 {
+            for _ in 0..cols {
                 let (r, _) = ui.allocate_exact_size(vec2(card, card + 50.0), Sense::hover());
                 shimmer(ui, Rect::from_min_size(r.min, Vec2::splat(card)), 8.0);
                 shimmer(ui, Rect::from_min_size(r.min + vec2(0.0, card + 12.0), vec2(card * 0.8, 12.0)), 4.0);

@@ -1003,72 +1003,161 @@ pub fn check_playlist_health(tracks: &[crate::model::Track]) -> PlaylistHealth {
 // 18. Windows Auto-Duck on Active Microphone / Voice Call
 // -----------------------------------------------------------------------------
 
-/// Returns `true` if Windows CapabilityAccessManager reports an app actively using the microphone.
+/// Lightweight background WASAPI microphone monitor.
+///
+/// Running WASAPI on a dedicated low-frequency background thread (reusing a single
+/// `IMMDeviceEnumerator` COM instance) avoids waking `eframe`/OpenGL while hidden
+/// (keeping background RAM at ~0.5–2.5 MB) and avoids per-second COM heap churn while open.
+/// Only wakes the UI when the active-microphone state actually changes.
 #[cfg(windows)]
-pub fn is_microphone_in_use() -> bool {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW};
-    use windows::core::PCWSTR;
+pub fn poll_microphone_in_use(ctx: &eframe::egui::Context, enabled: bool, playing: bool) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
-    fn subkey_active(parent: HKEY, sub: &[u16]) -> bool {
-        let mut h = HKEY::default();
-        if unsafe { RegOpenKeyExW(parent, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut h) }.is_err() {
-            return false;
-        }
-        let read_u64 = |name: &str| -> Option<u64> {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut val = 0u64;
-            let mut ty = REG_VALUE_TYPE(0);
-            let mut len = std::mem::size_of::<u64>() as u32;
-            let ok = unsafe {
-                RegQueryValueExW(h, PCWSTR(wide.as_ptr()), None, Some(&mut ty), Some((&mut val as *mut u64).cast()), Some(&mut len))
-            };
-            ok.is_ok().then_some(val)
-        };
-        let start = read_u64("LastUsedTimeStart").unwrap_or(0);
-        let stop = read_u64("LastUsedTimeStop").unwrap_or(1);
-        let _ = unsafe { RegCloseKey(h) };
-        start > 0 && stop == 0
+    static WANTED: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static STARTED: OnceLock<()> = OnceLock::new();
+    static CTX_SLOT: OnceLock<Mutex<Option<eframe::egui::Context>>> = OnceLock::new();
+
+    let want = enabled && playing;
+    WANTED.store(want, Ordering::Relaxed);
+    if !want {
+        ACTIVE.store(false, Ordering::Relaxed);
+        return false;
     }
 
-    fn scan_root(path: &str) -> bool {
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut root_h = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), Some(0), KEY_READ, &mut root_h) }.is_err() {
-            return false;
-        }
-        let mut idx = 0u32;
-        let mut active = false;
-        let mut name_buf = [0u16; 260];
-        loop {
-            let mut len = name_buf.len() as u32;
-            let res = unsafe {
-                RegEnumKeyExW(root_h, idx, Some(windows::core::PWSTR(name_buf.as_mut_ptr())), &mut len, None, None, None, None)
-            };
-            if res.is_err() {
-                break;
-            }
-            let end = (len as usize).min(name_buf.len() - 1);
-            name_buf[end] = 0;
-            if end > 0 && subkey_active(root_h, &name_buf[..=end]) {
-                active = true;
-                break;
-            }
-            idx += 1;
-        }
-        let _ = unsafe { RegCloseKey(root_h) };
-        active
+    if let Some(mut guard) = CTX_SLOT.get_or_init(|| Mutex::new(None)).try_lock().ok()
+        && guard.is_none()
+    {
+        *guard = Some(ctx.clone());
     }
 
-    scan_root(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone")
-        || scan_root(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged")
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("wasapi-mic-watch".into()).spawn(|| {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::Media::Audio::{
+                AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, eCapture,
+            };
+            use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+            use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+            use windows::core::{GUID, Interface, PWSTR};
+
+            const CLSID_MMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xBCDE0395_E52F_467C_8E3D_C457_9291_692E);
+
+            fn is_ignored_capture_pid(pid: u32) -> bool {
+                let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+                    // Elevated process (e.g. Admin Discord/game): do NOT ignore it.
+                    return false;
+                };
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                if !ok || len == 0 {
+                    return false;
+                }
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                matches!(
+                    name,
+                    "youtube-music.exe"
+                        | "ytm-rs.exe"
+                        | "audiodg.exe"
+                        | "nvcontainer.exe"
+                        | "speechruntime.exe"
+                        | "voiceaccess.exe"
+                        | "searchhost.exe"
+                        | "searchapp.exe"
+                )
+            }
+
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let my_pid = unsafe { GetCurrentProcessId() };
+            let mut enumerator: Option<IMMDeviceEnumerator> = None;
+            let mut last_pid: Option<u32> = None;
+
+            loop {
+                if !WANTED.load(Ordering::Relaxed) {
+                    if ACTIVE.swap(false, Ordering::Relaxed) {
+                        last_pid = None;
+                    }
+                    // Release COM enumerator while auto-duck is idle/off.
+                    enumerator = None;
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    continue;
+                }
+
+                if enumerator.is_none() {
+                    enumerator = unsafe { CoCreateInstance(&CLSID_MMDEVICE_ENUMERATOR, None, CLSCTX_ALL) }.ok();
+                }
+
+                let mut active_pid: Option<u32> = None;
+                if let Some(ref enumr) = enumerator
+                    && let Ok(collection) = (unsafe { enumr.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) })
+                {
+                    let dev_count = unsafe { collection.GetCount() }.unwrap_or(0);
+                    'devices: for i in 0..dev_count {
+                        let Ok(device) = (unsafe { collection.Item(i) }) else { continue };
+                        let Ok(mgr): windows::core::Result<IAudioSessionManager2> = (unsafe { device.Activate(CLSCTX_ALL, None) }) else {
+                            continue;
+                        };
+                        let Ok(sessions) = (unsafe { mgr.GetSessionEnumerator() }) else { continue };
+                        let sess_count = unsafe { sessions.GetCount() }.unwrap_or(0);
+                        for j in 0..sess_count {
+                            let Ok(ctrl) = (unsafe { sessions.GetSession(j) }) else { continue };
+                            if unsafe { ctrl.GetState() }.ok() != Some(AudioSessionStateActive) {
+                                continue;
+                            }
+                            let pid = ctrl
+                                .cast::<IAudioSessionControl2>()
+                                .ok()
+                                .and_then(|c2| unsafe { c2.GetProcessId() }.ok())
+                                .unwrap_or(0);
+                            if pid == my_pid {
+                                continue;
+                            }
+                            if pid != 0 && is_ignored_capture_pid(pid) {
+                                continue;
+                            }
+                            active_pid = Some(pid);
+                            break 'devices;
+                        }
+                    }
+                }
+
+                if last_pid != active_pid {
+                    match active_pid {
+                        Some(pid) => log::info!("auto-duck: active WASAPI microphone capture detected (pid={pid})"),
+                        None => log::info!("auto-duck: microphone capture ended"),
+                    }
+                    last_pid = active_pid;
+                }
+
+                let now_active = active_pid.is_some();
+                let prev = ACTIVE.swap(now_active, Ordering::Relaxed);
+                if prev != now_active
+                    && let Some(guard) = CTX_SLOT.get().and_then(|m| m.lock().ok())
+                    && let Some(ref c) = *guard
+                {
+                    c.request_repaint();
+                }
+
+                let sleep_secs = if crate::is_window_hidden() { 4 } else { 2 };
+                std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
+            }
+        });
+    });
+
+    ACTIVE.load(Ordering::Relaxed)
 }
 
 #[cfg(not(windows))]
-pub fn is_microphone_in_use() -> bool {
+pub fn poll_microphone_in_use(_ctx: &eframe::egui::Context, _enabled: bool, _playing: bool) -> bool {
     false
 }
 
-// -----------------------------------------------------------------------------
 // 19. Spotify-Style Daily Mixes (1-3) & Monthly Mix
 // -----------------------------------------------------------------------------
 

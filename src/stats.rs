@@ -186,6 +186,28 @@ impl Stats {
         }
     }
 
+    /// Stamp `last_played_at` for an alternate/listed track ID without double-counting listening time.
+    pub fn touch_last_played(&mut self, id: &str, title: &str, artist: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if self.tracks.len() >= MAX_TRACKS
+            && !self.tracks.contains_key(id)
+            && let Some(drop_key) = self.tracks.iter().min_by_key(|(_, v)| v.secs).map(|(k, _)| k.clone())
+        {
+            self.tracks.remove(&drop_key);
+        }
+        let entry = self.tracks.entry(id.to_owned()).or_insert_with(|| TrackStat {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            plays: 0,
+            secs: 0,
+            last_played_at: 0,
+        });
+        entry.last_played_at = now_s;
+    }
+
     /// Returns true if `id` was played within the last `hours` hours.
     pub fn played_within_hours(&self, id: &str, hours: u64) -> bool {
         let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

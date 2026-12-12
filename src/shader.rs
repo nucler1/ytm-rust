@@ -702,6 +702,35 @@ pub fn install_glass(gl: &glow::Context) {
     }
 }
 
+/// Shrink the frosted-glass FBO textures to 1x1 while the window is hidden so OpenGL
+/// releases ~12-25 MB of full-screen blur buffers back to the OS. They grow back
+/// automatically on the next visible frame.
+pub fn shrink_glass(gl: &glow::Context) {
+    if let Some(mut guard) = GLASS.get().and_then(|g| g.lock().ok())
+        && let Some(g) = guard.as_mut()
+        && g.size != [0, 0]
+    {
+        unsafe {
+            for t in g.tex {
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    1,
+                    1,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        g.size = [0, 0];
+    }
+}
+
 pub fn destroy_glass(gl: &glow::Context) {
     if let Some(g) = GLASS.get().and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take()) {
         unsafe {

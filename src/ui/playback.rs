@@ -110,6 +110,32 @@ impl App {
         self.playing_as().filter(|t| !t.has_video()).or(self.current())
     }
 
+    /// The track id whose lyrics timeline is active (the song when playing a song's music
+    /// video, so lyrics stay synced via `video_offset_secs` instead of re-fetching for the MV).
+    pub(super) fn lyrics_id(&self) -> Option<&str> {
+        self.heard_song().map(|t| t.id.as_str())
+    }
+
+    /// How far ahead (in seconds) a song's music video runs relative to the song's lyrics.
+    pub(super) fn video_offset_secs(&self) -> f64 {
+        self.video_offset() as f64 / 1000.0
+    }
+
+    /// Audible playback position on the active lyrics' timeline (accounting for audio buffer
+    /// latency and any music-video intro/outro offset relative to the song).
+    pub(super) fn lyric_position_secs(&self) -> f64 {
+        self.audio.status.position_smooth().as_secs_f64()
+            - self.audio.status.lyric_latency().as_secs_f64()
+            - self.video_offset_secs()
+    }
+
+    /// Convert a timestamp on the lyrics' timeline back to the player's seek clock.
+    pub(super) fn lyric_to_player_secs(&self, s: f64, id: &str, provider: crate::lyrics::Provider, word_sync: bool) -> f64 {
+        s + self.lyric_prefs.offset(id, provider, word_sync)
+            + self.audio.status.lyric_latency().as_secs_f64()
+            + self.video_offset_secs()
+    }
+
     /// Play the current track as itself again, from where its stand-in is now: a music
     /// video rather than its song (a jam plays everyone the host's exact upload), or a
     /// song rather than its music video.
@@ -117,10 +143,20 @@ impl App {
         if self.playing_as().is_none() {
             return;
         }
+        // Preserve a song's music video (e.g., after a restored session) so the Song/Video
+        // switch never disappears when switching from Video back to Song.
+        let save_mv = self
+            .current()
+            .zip(self.playing_as())
+            .filter(|(track, mv)| !track.has_video() && mv.has_video() && self.music_videos.get(&track.id).and_then(Option::as_ref).is_none())
+            .map(|(track, mv)| (track.id.clone(), mv.clone()));
+        if let Some((id, video)) = save_mv {
+            self.music_videos.insert(id, Some(crate::ytm::MusicVideo { video, offset_ms: 0 }));
+        }
         let at = shifted(self.current_at(), -self.video_offset());
         self.playing_as = None;
         if self.playing() || self.buffering {
-            self.play_current_at(at, false);
+            self.start_current(at, false, Start::Swap);
         } else {
             self.resume_at = Some(at);
             if let Some(track) = self.current().cloned() {
@@ -322,7 +358,8 @@ impl App {
         self.listened_at = s.listened_at;
         self.request_art();
         self.show_in_media(&shown);
-        self.backend.request(Req::Lyrics(shown));
+        let lyr = self.heard_song().cloned().unwrap_or(shown);
+        self.backend.request(Req::Lyrics(lyr));
     }
 
     /// Ask for the queue YouTube Music keeps across devices when the app starts and
@@ -516,14 +553,22 @@ impl App {
         }
     }
 
+    /// Already-discovered music video for song `id`, without starting a new lookup.
+    /// Keeps the Song/Video switch visible after switching from Video back to Song.
+    pub(super) fn cached_song_video(&self, id: &str) -> Option<&crate::ytm::MusicVideo> {
+        let found = self.music_videos.get(id)?.as_ref()?;
+        (!(self.hide_explicit && found.video.explicit)).then_some(found)
+    }
+
     /// The current song's music video, for its Song/Video switch. Asked for the first
     /// time it's wanted, once per song.
     pub(super) fn song_video(&mut self) -> Option<&crate::ytm::MusicVideo> {
         let t = self.current().filter(|t| !t.has_video() && !self.jam.active())?;
         if !self.music_videos.contains_key(&t.id) {
             let t = t.clone();
-            if self.music_videos.len() >= 1000 {
-                self.music_videos.clear();
+            if self.music_videos.len() >= 128 {
+                let keep = self.current_id().map(str::to_owned);
+                self.music_videos.retain(|k, _| keep.as_deref() == Some(k.as_str()));
             }
             if let Some(id) = &t.stands_for {
                 // A video liked on YouTube, listed as its matched song: that video is its own.
@@ -580,7 +625,8 @@ impl App {
             self.audio.status.duration_ms.store(video.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
             self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
             self.show_in_media(&video);
-            self.refresh_lyrics(video);
+            let lyr = self.heard_song().cloned().unwrap_or(video);
+            self.refresh_lyrics(lyr);
         }
     }
 
@@ -602,9 +648,24 @@ impl App {
         // Picking up mid-song (a resume, a download that broke off): the position is the
         // song version's when one was playing, so that goes on; a music video stays one.
         // Likewise a song's music video.
-        let carried = if kept || (at.is_zero() && !swap) || self.jam.active() { None } else { self.playing_as().cloned() };
+        let mut carried = if kept || (at.is_zero() && !swap) || self.jam.active() { None } else { self.playing_as().cloned() };
         // A link's time is a new play starting partway in: no picking up, as from 0:00.
-        let from = linked.unwrap_or(at);
+        let mut from = linked.unwrap_or(at);
+        // Stay in Video mode across songs when Video is on: if this song's music video is
+        // already cached, start directly on it; otherwise kick off the lookup so `Resp::MusicVideo`
+        // switches once found. Songs with no music video play as songs without clearing `show_video`.
+        if carried.is_none()
+            && !swap
+            && !track.has_video()
+            && self.wants_video()
+            && !self.jam.active()
+            && let Some(found) = self.song_video().cloned()
+        {
+            carried = Some(found.video);
+            if !from.is_zero() {
+                from = shifted(from, found.offset_ms);
+            }
+        }
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -612,8 +673,21 @@ impl App {
         self.ended = false;
         let before = self.generation;
         self.generation = self.alloc_generation();
-        // The same play going on (a download that broke off, a video swapped for its song):
-        // Last.fm and ListenBrainz have heard of it, and it may have been scrobbled.
+        // The same play going on (a Song/Video swap, seek while buffering, A-B loop, or
+        // stream recovery): carry forward per-play guards so Freshness/Blocked filters never
+        // treat the swapped version as a new track and skip to the next song, and history,
+        // listening stats, and start-trim aren't re-triggered on the same song.
+        if swap || !report {
+            self.freshness_skip_gen = self.generation;
+            self.blocked_skip_gen = self.generation;
+            self.history_last_gen = self.generation;
+            if self.trim_applied_gen == before {
+                self.trim_applied_gen = self.generation;
+            }
+            if self.stats_play_gen == before {
+                self.stats_play_gen = self.generation;
+            }
+        }
         if !report
             && let Some((g, _)) = &mut self.scrobble
             && *g == before
@@ -642,9 +716,10 @@ impl App {
         if let Some(m) = &mut self.media {
             m.start(from);
         }
-        // Background art follows the track; lyrics and segments, what plays.
+        // Background art follows the track; lyrics follow the heard song so Video+Lyrics stays synced.
         self.request_art();
-        self.refresh_lyrics(shown);
+        let lyr = self.heard_song().cloned().unwrap_or(shown);
+        self.refresh_lyrics(lyr);
         self.top_up();
         if let Some(at) = resumed {
             self.toast(crate::tr!("status-resumed-at", time = super::fmt_time(at.as_secs() as u32)));
@@ -685,14 +760,21 @@ impl App {
         }
     }
 
-    /// Lyrics and SponsorBlock segments for `playing`, which timing is its own.
+    /// Lyrics and SponsorBlock segments for `playing`. Keeps already-loaded lyrics when
+    /// swapping between a song and its music video so lyrics snap cleanly to `video_offset_secs`.
     pub(super) fn refresh_lyrics(&mut self, playing: Track) {
-        self.lyrics = None;
-        self.lyrics_extras = None;
-        self.extras_asked = None;
-        self.lyric_view.reset();
-        if !self.window_hidden || self.addon_floating_lyrics {
-            self.backend.request(Req::Lyrics(playing));
+        self.lyric_clock.reset();
+        let same_lyrics = self.lyrics.as_ref().is_some_and(|(id, _)| id == &playing.id);
+        if same_lyrics {
+            self.lyric_view.resume();
+        } else {
+            self.lyrics = None;
+            self.lyrics_extras = None;
+            self.extras_asked = None;
+            self.lyric_view.reset();
+            if !self.window_hidden || self.addon_floating_lyrics {
+                self.backend.request(Req::Lyrics(playing));
+            }
         }
         self.segments = None;
         self.request_segments();
@@ -860,6 +942,24 @@ impl App {
         }
         let repeat_one = self.repeats_one();
         let Some(track) = self.gapless_next(repeat_one).cloned() else { return };
+        // In Video mode, warm the next song's music video lookup ahead of time; if it has a
+        // video (or lookup is still in flight), let `start_current` start the video directly
+        // rather than staging audio-only. Songs confirmed to have no video still stage gaplessly.
+        if self.show_video && !self.jam.active() && !track.has_video() {
+            if !self.music_videos.contains_key(&track.id) {
+                if let Some(id) = &track.stands_for {
+                    let video = Track { id: id.clone(), video: true, stands_for: None, ..track.clone() };
+                    self.music_videos.insert(track.id.clone(), Some(crate::ytm::MusicVideo { video, offset_ms: 0 }));
+                } else {
+                    self.music_videos.insert(track.id.clone(), None);
+                    self.backend.request(Req::MusicVideo(track.clone()));
+                }
+                return;
+            }
+            if self.cached_song_video(&track.id).is_some() {
+                return;
+            }
+        }
         let song_of = self.song_of(&track);
         let generation = self.alloc_generation();
         let fallback_duration_ms = track.duration.map_or(0, |d| d as u64 * 1000);
@@ -887,7 +987,11 @@ impl App {
             && !self.jam.guest()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
-            && expected.is_some_and(|t| t.id == staged.track.id && self.wants_song_version(t) == staged.want_song);
+            && expected.is_some_and(|t| {
+                t.id == staged.track.id
+                    && self.wants_song_version(t) == staged.want_song
+                    && !(self.show_video && !self.jam.active() && !t.has_video() && self.cached_song_video(&t.id).is_some())
+            });
         if !matches {
             self.clear_staged();
         }
@@ -963,9 +1067,18 @@ impl App {
             m.start(Duration::ZERO);
         }
         self.request_art();
-        self.refresh_lyrics(shown);
+        let lyr = self.heard_song().cloned().unwrap_or(shown);
+        self.refresh_lyrics(lyr);
         self.top_up();
         self.prefetch_next();
+        if self.wants_video()
+            && !self.jam.active()
+            && self.playing_as().is_none()
+            && self.current().is_some_and(|t| !t.has_video())
+            && self.song_video().is_some()
+        {
+            self.play_music_video();
+        }
     }
 
     /// `t` is explicit while those are hidden: it won't play, and the toast says why.
@@ -1068,11 +1181,13 @@ impl App {
         let pos = self.audio.status.position().as_secs_f64();
         // Not one an A-B loop starts in: picked to be heard, and skipped it'd only go back there.
         let from = self.ab_stretch().map(|(start, _)| start);
-        let mut segs = segs.iter().filter(|s| s.fits(duration) && !from.is_some_and(|a| a >= s.start && a < s.end));
+        let mut segs = segs.iter().filter(|s| {
+            s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end >= 0.0 && s.fits(duration) && !from.is_some_and(|a| a >= s.start && a < s.end)
+        });
         let Some(seg) = segs.clone().find(|s| pos >= s.start && pos < s.end - 0.3).copied() else {
             // Wake up for the next one even when nothing else repaints.
             if let Some(next) = segs.find(|s| s.start > pos) {
-                ctx.request_repaint_after(Duration::from_secs_f64(next.start - pos + 0.05));
+                ctx.request_repaint_after(Duration::from_secs_f64((next.start - pos + 0.05).max(0.0)));
             }
             return;
         };
@@ -1089,7 +1204,7 @@ impl App {
                     self.next();
                 }
             }
-            _ => self.audio.send(AudioCmd::Seek(Duration::from_secs_f64(seg.end))),
+            _ => self.audio.send(AudioCmd::Seek(Duration::from_secs_f64(seg.end.max(0.0)))),
         }
     }
 

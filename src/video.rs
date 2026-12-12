@@ -18,8 +18,8 @@ use openh264::formats::YUVSource;
 use crate::audio::AudioStatus;
 use crate::innertube::VideoStream;
 
-/// Frames kept ready: under half a second, about 30 MB at 720p.
-const READY: usize = 12;
+/// Frames kept ready: ~160 ms lookahead (~14 MB at 720p instead of ~44 MB).
+const READY: usize = 4;
 /// Decoded this far behind the clock, a frame isn't worth converting: it would never show.
 const LATE: f64 = 0.05;
 /// The clock this far before what's waiting to show is a seek back.

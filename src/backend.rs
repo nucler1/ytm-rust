@@ -1150,6 +1150,8 @@ impl Backend {
     ) -> anyhow::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .thread_name("net")
             .enable_all()
             .build()?;
@@ -2534,7 +2536,7 @@ impl Backend {
             *cur = None;
         }
         let mut songs = self.songs.lock().unwrap_or_else(|e| e.into_inner());
-        if songs.len() > 200 {
+        if (!active && !songs.is_empty()) || songs.len() > 8 {
             songs.clear();
             songs.shrink_to_fit();
         }

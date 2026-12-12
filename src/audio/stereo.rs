@@ -282,7 +282,7 @@ impl Spatial8dState {
 
     fn process(&mut self, x: [f32; 2], cfg: Spatial8d, rate: f64) -> [f32; 2] {
         // Advance 360° orbit smoothly at sample rate.
-        self.phase += TAU * cfg.orbit_hz() / rate;
+        self.phase += TAU * cfg.orbit_hz() / rate.max(1.0);
         if self.phase >= TAU {
             self.phase -= TAU;
         }

@@ -109,6 +109,10 @@ impl Remote {
         self.stop.is_some()
     }
 
+    pub fn has_clients(&self) -> bool {
+        self.state.receiver_count() > 0
+    }
+
     /// Listen until [`Self::stop`]. A port already taken is retried; the previous
     /// thread may still be letting go of it.
     pub fn start(&mut self, wake: impl Fn() + Send + Sync + 'static) {

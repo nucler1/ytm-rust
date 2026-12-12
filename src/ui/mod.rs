@@ -457,6 +457,17 @@ type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
 type PendingPick<T> = Arc<std::sync::Mutex<Option<Result<T, String>>>>;
 
+/// Two-step memory release while the window is hidden or minimized:
+/// `No` -> flush images & request one hidden paint (`Paint`) -> shrink GL glass FBOs & schedule
+/// working-set page-out (`Page`) -> return freed pages to the OS and stay asleep (`Done`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Trim {
+    No,
+    Paint,
+    Page,
+    Done,
+}
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -684,6 +695,8 @@ pub struct App {
     play_songs: bool,
     /// Show music videos moving, playing their own audio to stay in time.
     show_video: bool,
+    /// Show video and live lyrics at the same time in Now Playing (toggled from the ⋯ menu).
+    pub(super) video_with_lyrics: bool,
     /// The tallest a music video plays at, one of [`VIDEO_QUALITIES`].
     video_quality: u32,
     /// The video on show or on its way, by id.
@@ -829,11 +842,15 @@ pub struct App {
     queue_snapshots: Vec<queue::QueueSnapshot>,
     dedupe_last_len: usize,
     theme_mix: crate::preset::ThemeMix,
-    #[allow(dead_code)]
-    hidden_trim_at: Option<f64>,
+    hidden_since: Option<std::time::Instant>,
+    trim: Trim,
     hidden_trim_gen: u64,
     idle_since: Option<f64>,
     idle_trimmed: bool,
+    unfocused_since: Option<f64>,
+    unfocused_trimmed: bool,
+    last_interact_at: f64,
+    open_trimmed: bool,
     paused_by_lock: bool,
     paused_by_lock_at: f64,
     eq_per_song: bool,
@@ -1104,7 +1121,7 @@ pub struct App {
     pub(super) addon_8d_pan: bool,
     pub(super) addon_8d_speed: u8,
     pub(super) addon_8d_depth: u8,
-    pub(super) volume_cap_pct: u8,
+    pub(super) duck_volume_pct: u8,
     pub(super) poster_mode: bool,
     pub(super) playlist_profiles: crate::addons::PlaylistProfiles,
     playlist_profile_applied: Option<String>,
@@ -1120,7 +1137,6 @@ pub struct App {
     micro_fade_last_gen: u64,
     micro_fade_start: Option<(std::time::Instant, f32)>,
     pub(super) addon_auto_duck: bool,
-    duck_checked_at: f64,
     duck_saved_vol: Option<f32>,
     pub(super) addon_floating_lyrics: bool,
     obs_last_cover_id: String,
@@ -1449,6 +1465,7 @@ impl App {
             backup_setting_highlight_until: 0.0,
             play_songs: get("play_songs").is_none_or(|v| v == "1"),
             show_video: dev_var("YTM_VIDEO").is_some() || get("show_video").is_some_and(|v| v == "1"),
+            video_with_lyrics: get("video_with_lyrics").is_some_and(|v| v == "1"),
             video_quality: get("video_quality").and_then(|v| v.parse().ok()).filter(|h| VIDEO_QUALITIES.contains(h)).unwrap_or(720),
             video: None,
             video_frame: None,
@@ -1601,10 +1618,15 @@ impl App {
             queue_snapshots: queue::load_snapshots(backend.data_dir()),
             dedupe_last_len: 0,
             theme_mix: get("theme_mix").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
-            hidden_trim_at: None,
+            hidden_since: None,
+            trim: Trim::No,
             hidden_trim_gen: 0,
             idle_since: None,
             idle_trimmed: false,
+            unfocused_since: None,
+            unfocused_trimmed: false,
+            last_interact_at: 0.0,
+            open_trimmed: false,
             paused_by_lock: false,
             paused_by_lock_at: 0.0,
             eq_per_song: get("eq_per_song").is_some_and(|v| v == "1"),
@@ -1758,7 +1780,7 @@ impl App {
             addon_8d_pan: get("addon_8d_pan").is_some_and(|v| v == "1"),
             addon_8d_speed: get("addon_8d_speed").and_then(|v| v.parse().ok()).unwrap_or(35).clamp(crate::audio::stereo::Spatial8d::MIN_SPEED, crate::audio::stereo::Spatial8d::MAX_SPEED),
             addon_8d_depth: get("addon_8d_depth").and_then(|v| v.parse().ok()).unwrap_or(70).min(100),
-            volume_cap_pct: get("volume_cap_pct").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(50, 100),
+            duck_volume_pct: get("duck_volume_pct").and_then(|v| v.parse().ok()).unwrap_or(20).clamp(0, 90),
             poster_mode: false,
             playlist_profiles: crate::addons::PlaylistProfiles::load(backend.data_dir()),
             playlist_profile_applied: None,
@@ -1774,7 +1796,6 @@ impl App {
             micro_fade_last_gen: 0,
             micro_fade_start: None,
             addon_auto_duck: get("addon_auto_duck").is_some_and(|v| v == "1"),
-            duck_checked_at: -10.0,
             duck_saved_vol: None,
             addon_floating_lyrics: get("addon_floating_lyrics").is_some_and(|v| v == "1"),
             obs_last_cover_id: String::new(),
@@ -2162,7 +2183,7 @@ impl App {
     }
 
     pub(super) fn max_volume(&self) -> f32 {
-        (f32::from(self.volume_cap_pct) / 100.0).clamp(0.5, 1.0)
+        1.0
     }
 
     /// Remove a saved playlist profile and immediately restore prior global EQ/preset if active.
@@ -2267,11 +2288,11 @@ impl App {
     fn current_floating_lyric(&self, now: f64) -> Option<String> {
         let track = self.playing_track()?;
         if let Some((lid, set)) = &self.lyrics
-            && lid == &track.id
+            && (self.lyrics_id() == Some(lid.as_str()) || lid == &track.id)
             && let Some(lyr) = self.lyric_prefs.choose(lid, set).and_then(|p| set.get(p))
             && lyr.sync != crate::lyrics::Sync::None
         {
-            let pos = self.audio.status.position_smooth().as_secs_f64() - self.audio.status.lyric_latency().as_secs_f64();
+            let pos = self.lyric_position_secs();
             let t = pos - self.lyric_prefs.offset(lid, lyr.provider, lyr.sync == crate::lyrics::Sync::Word);
             let t_ms = (t * 1000.0) as i32;
             let _ = now;
@@ -2557,63 +2578,157 @@ impl eframe::App for App {
         self.sync_title(ctx);
         let was_hidden = self.window_hidden;
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
+        crate::set_window_hidden(self.window_hidden);
         // Turn off audio FFT spectrum analysis whenever the visualizer cannot be seen.
         self.audio.set_spectrum(!self.window_hidden && !self.game_mode_active && self.visualizer && (self.np_open || self.mini.showing()));
-        if self.window_hidden && !was_hidden {
-            ctx.forget_all_images();
-            crate::canvas::clear_cache();
-            self.lyrics = None;
-            self.lyrics_extras = None;
-            if self.artist_pics.len() > 200 {
-                self.artist_pics.clear();
-                self.artist_pics.shrink_to_fit();
+        if self.window_hidden {
+            if !was_hidden {
+                self.hidden_since = Some(std::time::Instant::now());
+                self.trim = Trim::No;
+                self.hidden_trim_gen = self.generation;
+            } else if self.generation != self.hidden_trim_gen {
+                // A new track started while hidden: trim once after 3 s so the old stream & QuickJS
+                // heap are released, then go completely back to sleep (0 periodic wakeups).
+                self.hidden_trim_gen = self.generation;
+                self.hidden_since = Some(std::time::Instant::now());
+                self.trim = Trim::No;
             }
-            if self.all_downloaded.len() > 200 {
-                self.all_downloaded.clear();
-                self.all_downloaded.shrink_to_fit();
+            let since = *self.hidden_since.get_or_insert_with(std::time::Instant::now);
+            match self.trim {
+                Trim::No => {
+                    let left = 3.0 - since.elapsed().as_secs_f64();
+                    if left > 0.0 {
+                        ctx.request_repaint_after(Duration::from_secs_f64(left.max(0.0)));
+                    } else {
+                        ctx.forget_all_images();
+                        crate::canvas::clear_cache();
+                        self.lyric_view.clear_cache();
+                        self.glow = None;
+                        self.track_art = None;
+                        self.clip_art = None;
+                        self.art_key = None;
+                        self.lyrics = None;
+                        self.lyrics_extras = None;
+                        if !self.artist_pics.is_empty() {
+                            self.artist_pics.clear();
+                            self.artist_pics.shrink_to_fit();
+                        }
+                        if !self.all_downloaded.is_empty() {
+                            self.all_downloaded.clear();
+                            self.all_downloaded.shrink_to_fit();
+                        }
+                        if !self.music_videos.is_empty() {
+                            let keep = self.current_id().map(str::to_owned);
+                            self.music_videos.retain(|k, _| keep.as_deref() == Some(k.as_str()));
+                            self.music_videos.shrink_to_fit();
+                        }
+                        let keep_pl = match &self.queue_source {
+                            Some(Target::Playlist(id) | Target::Album(id)) => Some(id.clone()),
+                            _ => None,
+                        };
+                        if let Some(id) = keep_pl.as_deref() {
+                            self.lists.trim_hidden(&[id]);
+                        } else {
+                            self.lists.trim_hidden(&[]);
+                        }
+                        self.backend.trim_idle(self.playing());
+                        // Force one hidden paint so eframe executes `textures_delta.free` and
+                        // `shrink_glass` releases the 6 full-screen blur FBO mip textures now.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
+                        self.trim = Trim::Paint;
+                    }
+                }
+                Trim::Page => {
+                    crate::trim_working_set();
+                    self.trim = Trim::Done;
+                }
+                Trim::Done => {
+                    // If an external event woke `logic()` while already hidden & trimmed,
+                    // return any newly faulted pages immediately without requesting a paint.
+                    crate::trim_working_set();
+                }
+                Trim::Paint => {}
             }
-            if self.music_videos.len() > 200 {
-                self.music_videos.clear();
-                self.music_videos.shrink_to_fit();
+        } else {
+            self.hidden_since = None;
+            self.trim = Trim::No;
+            if !self.np_open && !self.mini.showing() {
+                self.lyric_view.clear_cache();
             }
-            // Drop idle prefetched/staged buffers while hidden (current track keeps playing).
-            self.backend.trim_idle(false);
-            trim_working_set();
-            self.hidden_trim_gen = self.generation;
-            self.hidden_trim_at = Some(now + 1.0);
-            ctx.request_repaint_after(Duration::from_secs(1));
-        } else if !self.window_hidden {
-            self.hidden_trim_at = None;
             if was_hidden {
-                // Restored from tray/minimized: fetch art & lyrics for whatever is playing now.
+                // Restored from tray/minimized: fetch art, lyrics, and any evicted page list.
                 self.request_art();
-                if let Some(playing) = self.playing_track().cloned()
+                if let Some(playing) = self.heard_song().cloned()
                     && self.lyrics.is_none()
                 {
                     self.backend.request(Req::Lyrics(playing));
                 }
+                if let Some(id) = self.page_list().map(str::to_owned) {
+                    let needs_login = matches!(self.page, Page::Library(LibTab::Songs | LibTab::Saved));
+                    if (!needs_login || self.logged_in)
+                        && self.opened(&id).is_none()
+                        && !self.lists.loading(&id)
+                        && !self.load_failed
+                    {
+                        self.visit_list(&id, matches!(self.page, Page::Album(_)));
+                        self.loading = true;
+                    }
+                }
             }
-        } else {
-            // When a new track starts while hidden in tray/minimized, trim once its buffer settles.
-            if self.generation != self.hidden_trim_gen {
+            // Track user interaction & track changes so an idle open window trims startup/old-track
+            // heap pages back to the OS once activity settles.
+            if self.generation != self.hidden_trim_gen && ctx.input(|i| i.viewport().focused != Some(false)) {
                 self.hidden_trim_gen = self.generation;
-                let soon = now + 3.0;
-                self.hidden_trim_at = Some(self.hidden_trim_at.map_or(soon, |t| t.min(soon)));
+                self.last_interact_at = now;
+                self.open_trimmed = false;
             }
-            if let Some(at) = self.hidden_trim_at {
-                if now >= at {
-                    ctx.forget_all_images();
+            let interacted = ctx.input(|i| {
+                i.pointer.any_down()
+                    || i.smooth_scroll_delta != egui::Vec2::ZERO
+                    || i.events.iter().any(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone))
+            });
+            if interacted || self.last_interact_at == 0.0 {
+                self.last_interact_at = now;
+                self.open_trimmed = false;
+            } else if !self.open_trimmed && now - self.last_interact_at >= 3.0 {
+                self.open_trimmed = true;
+                crate::canvas::clear_cache();
+                if (!self.np_open || self.np_tab != NpTab::Lyrics) && !self.mini.showing() {
+                    self.lyric_view.clear_cache();
+                }
+                if !self.np_open && !self.mini.showing() {
+                    self.clip_art = None;
+                }
+                if self.artist_pics.len() > 64 {
+                    self.artist_pics.clear();
+                    self.artist_pics.shrink_to_fit();
+                }
+                self.backend.trim_idle(self.playing());
+                crate::trim_working_set();
+            }
+            let focused = ctx.input(|i| i.viewport().focused != Some(false));
+            if focused || self.mini.showing() {
+                self.unfocused_since = None;
+                self.unfocused_trimmed = false;
+            } else {
+                if self.generation != self.hidden_trim_gen {
+                    self.hidden_trim_gen = self.generation;
+                    self.unfocused_trimmed = false;
+                }
+                let since = *self.unfocused_since.get_or_insert(now);
+                if !self.unfocused_trimmed && now - since >= 10.0 {
+                    self.unfocused_trimmed = true;
                     crate::canvas::clear_cache();
-                    self.backend.trim_idle(false);
-                    trim_working_set();
-                    // Keep periodic trimming only while actively playing; when paused, stay asleep (0% CPU).
-                    self.hidden_trim_at = (self.playing() || self.buffering).then_some(now + 30.0);
-                } else if !self.playing() && !self.buffering {
-                    ctx.request_repaint_after(Duration::from_secs_f64((at - now).max(0.5)));
+                    if !self.np_open {
+                        self.lyric_view.clear_cache();
+                    }
+                    self.backend.trim_idle(self.playing());
+                    crate::trim_working_set();
                 }
             }
         }
-        if self.playing() || self.buffering {
+        if self.window_hidden || self.playing() || self.buffering {
             self.idle_since = None;
             self.idle_trimmed = false;
         } else {
@@ -2622,7 +2737,7 @@ impl eframe::App for App {
                 self.idle_trimmed = true;
                 crate::canvas::clear_cache();
                 self.backend.trim_idle(false);
-                trim_working_set();
+                crate::trim_working_set();
             } else if !self.idle_trimmed {
                 ctx.request_repaint_after(Duration::from_secs_f64((15.0 - (now - since)).max(0.5)));
             }
@@ -2632,7 +2747,13 @@ impl eframe::App for App {
             self.drop_cover_clip(now);
         }
         // Picture in picture goes on with the video, on the way there and back included.
-        if (self.window_hidden || (self.mini.busy() && !mini::video_active())) && self.video.take().is_some() {
+        // Drop the video decoder & frame texture as soon as video is hidden, Now Playing is closed,
+        // or the user switches back to Song mode (unless PiP is actively showing video).
+        if (self.window_hidden
+            || ((!self.np_open || self.shown_video().is_none()) && !mini::video_active())
+            || (self.mini.busy() && !mini::video_active()))
+            && self.video.take().is_some()
+        {
             self.video_frame = None;
             self.glow = None;
             self.restore_art();
@@ -2646,13 +2767,6 @@ impl eframe::App for App {
         self.tick_updates(ctx, now);
         // Night Mode soft DRC sync (atomic, zero allocations)
         self.audio.set_night_mode(self.addon_night_mode);
-        // Volume Safe-Guard / Ear Protection Cap
-        if self.volume_cap_pct < 100 {
-            let max_v = self.max_volume();
-            if self.audio.own_volume() > max_v + 0.005 {
-                self.audio.set_volume(max_v);
-            }
-        }
         // Micro-Fade on resume / track change (180 ms smooth ramp)
         let is_playing_now = self.playing();
         if self.addon_micro_fade && self.alarm.fade_start.is_none() && self.duck_saved_vol.is_none() {
@@ -2679,26 +2793,29 @@ impl eframe::App for App {
                 }
             }
         } else if let Some((_, target)) = self.micro_fade_start.take() {
-            self.audio.set_volume(target.min(self.max_volume()));
+            // Never overwrite an active auto-duck or alarm fade-in volume.
+            if self.alarm.fade_start.is_none() && self.duck_saved_vol.is_none() {
+                self.audio.set_volume(target.min(self.max_volume()));
+            }
         }
         self.micro_fade_was_playing = is_playing_now;
         self.micro_fade_last_gen = self.generation;
-        // Auto-Duck on Windows active microphone / voice call (checked every 2.5 s)
+        // Auto-Duck on Windows active microphone / voice call (background WASAPI monitor;
+        // zero hidden UI wakeups unless mic state actually changes).
+        let mic = crate::addons::poll_microphone_in_use(ctx, self.addon_auto_duck, is_playing_now);
         if self.addon_auto_duck && is_playing_now {
-            if now - self.duck_checked_at >= 2.5 {
-                self.duck_checked_at = now;
-                let mic = crate::addons::is_microphone_in_use();
-                if mic && self.duck_saved_vol.is_none() {
-                    let cur_v = self.micro_fade_start.take().map_or_else(|| self.audio.own_volume(), |(_, t)| t).min(self.max_volume());
+            if mic && self.duck_saved_vol.is_none() {
+                let cur_v = self.micro_fade_start.take().map_or_else(|| self.audio.own_volume(), |(_, t)| t).min(self.max_volume());
+                if cur_v > 0.01 {
                     self.duck_saved_vol = Some(cur_v);
-                    self.audio.set_volume((cur_v * 0.22).min(0.25));
-                } else if !mic
-                    && let Some(saved) = self.duck_saved_vol.take()
-                {
-                    self.audio.set_volume(saved.min(self.max_volume()));
+                    let frac = f32::from(self.duck_volume_pct.min(90)) / 100.0;
+                    self.audio.set_volume((cur_v * frac).clamp(0.0, 1.0));
                 }
+            } else if !mic
+                && let Some(saved) = self.duck_saved_vol.take()
+            {
+                self.audio.set_volume(saved.min(self.max_volume()));
             }
-            ctx.request_repaint_after(Duration::from_secs(3));
         } else if let Some(saved) = self.duck_saved_vol.take() {
             self.audio.set_volume(saved.min(self.max_volume()));
         }
@@ -2743,7 +2860,11 @@ impl eframe::App for App {
         // or crossfade pileups), and never override a song the user explicitly clicked.
         let mut freshness_skipped = false;
         let blocked_on = !self.blocked_filters.artists.is_empty() || !self.blocked_filters.keywords.is_empty();
-        let fresh_on = self.addon_freshness_filter && !self.playing_personal_mix;
+        // Only apply Freshness Filter during Shuffle or Radio/Autoplay — never skip tracks in
+        // an ordered, non-shuffled playlist (which made sequential playlists jump to random songs).
+        let fresh_on = self.addon_freshness_filter
+            && !self.playing_personal_mix
+            && (self.queue.shuffled() || self.queue.plays_elsewhere());
         let check_blocked = blocked_on && self.generation != self.blocked_skip_gen;
         let check_fresh = fresh_on && self.generation != self.freshness_skip_gen;
         if (check_blocked || check_fresh)
@@ -2756,7 +2877,10 @@ impl eframe::App for App {
             self.blocked_skip_gen = self.generation;
             self.freshness_skip_gen = self.generation;
             let cur_blocked = check_blocked && self.blocked_filters.matches(&cur.title, &cur.artist_line());
-            let cur_stale = check_fresh && self.stats.played_within_hours(&cur.id, 24);
+            let listed_id = self.current_id();
+            let cur_stale = check_fresh
+                && (self.stats.played_within_hours(&cur.id, 24)
+                    || listed_id.is_some_and(|id| id != cur.id && self.stats.played_within_hours(id, 24)));
             if cur_blocked || cur_stale {
                 let start_idx = self.queue.index;
                 let max_hops = self.queue.entries.len().min(50);
@@ -2902,7 +3026,7 @@ impl eframe::App for App {
                 self.alarm.last_fired_day = day;
                 let can_play = self.playing() || self.current().is_some() || !self.queue.entries.is_empty();
                 if can_play {
-                    let cap = f32::from(self.volume_cap_pct) / 100.0;
+                    let cap = self.max_volume();
                     let target_v = self.audio.own_volume().max(0.25).min(cap);
                     self.alarm.fade_start = Some((std::time::Instant::now(), target_v));
                     self.audio.set_volume(0.05_f32.min(target_v));
@@ -2920,7 +3044,7 @@ impl eframe::App for App {
                 }
             } else {
                 // Wake every 15 s even while paused/hidden so the alarm fires reliably on time.
-                ctx.request_repaint_after(Duration::from_secs(15));
+                ctx.request_repaint_after(Duration::from_secs(if self.window_hidden { 60 } else { 15 }));
             }
         }
         if let Some((started, target_v)) = self.alarm.fade_start {
@@ -3215,7 +3339,7 @@ impl eframe::App for App {
         if let Some(m) = &mut self.media {
             m.set_taskbar_progress(progress_active, pos_ms, dur_ms, playing);
         }
-        if self.addon_listening_stats && self.playing() {
+        if (self.addon_listening_stats || self.addon_freshness_filter) && self.playing() {
             if self.stats_last_tick == 0.0 {
                 self.stats_last_tick = now;
             }
@@ -3226,7 +3350,7 @@ impl eframe::App for App {
                 self.stats_gen_counted = false;
             }
             if dt >= 1.0 {
-                let secs = (dt as u64).min(5);
+                let secs = (dt as u64).min(3600);
                 self.stats_last_tick = now;
                 self.stats_gen_secs = self.stats_gen_secs.saturating_add(secs);
                 let newly_counted = !self.stats_gen_counted && self.stats_gen_secs >= 30;
@@ -3234,7 +3358,16 @@ impl eframe::App for App {
                     self.stats_gen_counted = true;
                 }
                 if let Some(t) = self.playing_track().cloned() {
-                    self.stats.record_tick(&t.id, &t.title, &t.artist_line(), secs, newly_counted);
+                    if self.addon_listening_stats {
+                        self.stats.record_tick(&t.id, &t.title, &t.artist_line(), secs, newly_counted);
+                    } else {
+                        self.stats.touch_last_played(&t.id, &t.title, &t.artist_line());
+                    }
+                    if let Some(listed) = self.current().cloned()
+                        && listed.id != t.id
+                    {
+                        self.stats.touch_last_played(&listed.id, &listed.title, &listed.artist_line());
+                    }
                     self.stats_dirty = true;
                 }
             }
@@ -3294,32 +3427,40 @@ impl eframe::App for App {
         // (the karaoke sweep must be smooth), or the screen's rate with "Lyrics at the
         // screen's refresh rate" on. Each egui frame re-lays-out the UI, so frame rate is the main CPU cost.
         let playing = self.playing();
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
         if self.window_hidden {
-            // In the tray or minimized: nothing to draw, only player bookkeeping.
-            // Tick at 1 Hz to avoid unnecessary wakeups/page faults, speeding up to 250 ms
-            // only when A-B loop is active or within 4 s of a track boundary.
+            // In the tray or minimized: zero periodic polling! Normal track end/crossfade wakes
+            // the UI automatically from the audio thread (`audio.rs`). Only schedule a wakeup when
+            // actively buffering, running an A-B loop, or approaching a user-configured trim end.
+            if self.buffering {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else if playing {
+                if self.addon_ab_loop && self.ab_loop_pair.1.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                } else if let Some(trim_end) = self.current_id().and_then(|id| self.track_trims.by_song.get(id)).and_then(|t| t.end_ms).map(|ms| ms as f64 / 1000.0) {
+                    let pos = self.audio.status.position().as_secs_f64();
+                    let wait = (trim_end - pos - 1.5).max(0.25);
+                    ctx.request_repaint_after(Duration::from_secs_f64(wait));
+                }
+            }
+        } else if !focused && !self.mini.showing() {
+            // Unfocused behind other windows: slow down to 0.5 fps so RAM & GPU stay flat.
             if playing || self.buffering {
-                let dur = self.audio.status.duration().map_or(0.0, |d| d.as_secs_f64());
-                let pos = self.audio.status.position().as_secs_f64();
-                let trim_end = self.current_id().and_then(|id| self.track_trims.by_song.get(id)).and_then(|t| t.end_ms).map_or(f64::INFINITY, |ms| ms as f64 / 1000.0);
-                let eff_end = if dur > 0.0 { dur.min(trim_end) } else { trim_end };
-                let near_end = eff_end.is_finite() && eff_end - pos <= 6.0;
-                let fast = self.buffering || near_end || (self.addon_ab_loop && self.ab_loop_pair.1.is_some());
-                ctx.request_repaint_after(Duration::from_millis(if fast { 250 } else { 4000 }));
+                ctx.request_repaint_after(Duration::from_millis(if self.buffering { 250 } else { 2000 }));
             }
         } else if self.np_open && playing && !self.mini.busy() {
             pace::repaint_after(ctx, Duration::from_millis(33));
         } else if playing && widgets::equalizer_shown(ctx) {
-            // The playing row's bars need a steady, full rate to read as smooth.
-            pace::repaint_after(ctx, Duration::from_millis(16));
+            // 15 fps keeps the tiny 3-bar row indicator smooth with 4x less GPU/RAM churn.
+            pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing && !self.game_mode_active && self.anim_bg && !self.flat_bg && shell::pages_bg_moves(self.look()) {
             pace::repaint_after(ctx, Duration::from_millis(66));
         } else if playing || self.buffering {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(if self.buffering { 250 } else { 500 }));
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         // Full screen is now playing's: whatever closes it (L, a link to a page, the queue
@@ -3330,6 +3471,11 @@ impl eframe::App for App {
         }
         self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
         crate::shader::set_glass_on(self.glass_on);
+        if !self.glass_on
+            && let Some(gl) = frame.gl()
+        {
+            crate::shader::shrink_glass(gl);
+        }
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
         recognize::popout(self, &ctx);
@@ -3383,6 +3529,15 @@ impl eframe::App for App {
         // or X11), and would otherwise draw the whole window, background and glass included,
         // for every frame the player asks for. The player's bookkeeping is all in `logic`.
         if self.window_hidden {
+            if self.trim == Trim::Paint {
+                // This frame is painted specifically so freed egui textures and the 6 glass blur
+                // FBO mip textures are released right now, not when the window comes back.
+                if let Some(gl) = frame.gl() {
+                    crate::shader::shrink_glass(gl);
+                }
+                self.trim = Trim::Page;
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
             if !self.mini.showing() {
                 self.autoscroll.cancel();
                 self.autoscroll.after_frame(&ctx);
@@ -3846,6 +4001,7 @@ impl eframe::App for App {
         storage.set_string("local_network", b(self.local_network));
         storage.set_string("play_songs", b(self.play_songs));
         storage.set_string("show_video", b(self.show_video));
+        storage.set_string("video_with_lyrics", b(self.video_with_lyrics));
         storage.set_string("video_quality", self.video_quality.to_string());
         storage.set_string("video_fill", b(self.video_fill));
         storage.set_string("ambient_light", b(self.ambient_light));
@@ -3975,7 +4131,7 @@ impl eframe::App for App {
         storage.set_string("addon_device_profiles", b(self.addon_device_profiles));
         storage.set_string("addon_smart_artist_shuffle", b(self.addon_smart_artist_shuffle));
         storage.set_string("addon_freshness_filter", b(self.addon_freshness_filter));
-        storage.set_string("volume_cap_pct", self.volume_cap_pct.to_string());
+        storage.set_string("duck_volume_pct", self.duck_volume_pct.to_string());
         storage.set_string("addon_8d_pan", b(self.addon_8d_pan));
         storage.set_string("addon_8d_speed", self.addon_8d_speed.to_string());
         storage.set_string("addon_8d_depth", self.addon_8d_depth.to_string());
@@ -4254,17 +4410,7 @@ pub(super) fn updatable() -> bool {
     cfg!(windows) || (crate::update::installed() && !crate::update::flatpak()) || std::env::var_os("YTM_UPDATE_FEED").is_some()
 }
 
-fn trim_working_set() {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
-        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        if let Ok(heap) = GetProcessHeap() {
-            let _ = HeapCompact(heap, HEAP_FLAGS(0));
-        }
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
+
 
 pub fn fmt_time(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)

@@ -1700,7 +1700,16 @@ fn radio(first: &Track, mix: &Option<String>) -> Action {
 
 fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if app.opened(id).is_none() {
-        placeholder(app, ui, now, 1, 232.0);
+        let needs_login = id == super::LIKED_MUSIC || id == super::LIBRARY_SONGS;
+        if !app.load_failed && !app.lists.loading(id) && (!needs_login || app.logged_in) {
+            app.visit_list(id, matches!(app.page, Page::Album(_)));
+            app.loading = true;
+        }
+        if app.load_failed {
+            placeholder(app, ui, now, 1, 232.0);
+        } else {
+            widgets::skeleton_collection(ui, now);
+        }
         return;
     }
     let rows = Rows::new(app, now);
@@ -2398,7 +2407,15 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         LibTab::Songs | LibTab::Saved => {
             let id = if tab == LibTab::Songs { super::LIKED_MUSIC } else { super::LIBRARY_SONGS };
             if app.opened(id).is_none() {
-                placeholder(app, ui, now, 1, 48.0);
+                if !app.load_failed && !app.lists.loading(id) && app.logged_in {
+                    app.visit_list(id, false);
+                    app.loading = true;
+                }
+                if app.load_failed {
+                    placeholder(app, ui, now, 1, 48.0);
+                } else {
+                    widgets::skeleton_rows(ui, now, 6);
+                }
                 return;
             }
             let more = app.receiving(id);
@@ -6125,8 +6142,8 @@ fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, control_w:
     // A control wider than its room (a long button label, in some languages) takes
     // more, as wide as it was last frame, so the text never runs under it.
     let drawn = ui.scope_id().with(("setting-control", title));
-    let control_w = control_w.max(ui.data(|d| d.get_temp::<f32>(drawn)).unwrap_or(0.0));
-    let text_w = (w - control_w - 20.0).max(200.0);
+    let control_w = control_w.max(ui.data(|d| d.get_temp::<f32>(drawn)).unwrap_or(0.0)).min((w - 140.0).max(0.0));
+    let text_w = (w - control_w - 20.0).clamp(120.0, (w - 20.0).max(120.0));
     let base = widgets::ui_base();
     let title_g = widgets::galley_based(ui, title, theme::semibold(14.5), theme::text(), text_w, base);
     // Up to three lines, and as many again for each line the description starts itself.
@@ -6144,7 +6161,8 @@ fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, control_w:
         let desc_pos = pos2(x(&g), top + title_g.size().y + 3.0);
         widgets::galley_tipped(ui, desc_pos, g, theme::with_alpha(theme::text_dim(), fade), d);
     }
-    let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
+    let ctl_left = (rect.left() + text_w + 20.0).min(rect.right());
+    let ctl = Rect::from_min_max(pos2(ctl_left, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));
     control(&mut cui);
     let used = cui.min_rect().width();
@@ -6529,24 +6547,32 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
                 },
             );
             divider(ui);
+            let duck_toggle_desc = format!(
+                "Automatically lower music to {}% of its current volume while on a call (Discord, Zoom, Teams).",
+                app.duck_volume_pct
+            );
             setting_row(
                 ui,
                 "Auto-duck on microphone / voice call",
-                Some("Automatically lower music to ~22% while another app uses your mic (Discord, Zoom, Teams)."),
+                Some(&duck_toggle_desc),
                 |ui| {
                     toggle(ui, &mut app.addon_auto_duck, "Auto-duck on mic");
                 },
             );
             divider(ui);
-            let cap_desc = if app.volume_cap_pct >= 100 {
-                "Off (full 100% volume allowed).".to_owned()
+            let duck_desc = if app.duck_volume_pct == 0 {
+                "Mute music completely (0%) while on a call.".to_owned()
             } else {
-                format!("Volume capped at {}% to protect your ears.", app.volume_cap_pct)
+                format!("Lower song volume to {}% of your current volume while on a call.", app.duck_volume_pct)
             };
-            setting_row(ui, "Volume safe-guard cap", Some(&cap_desc), |ui| {
-                let mut cap = app.volume_cap_pct as f32;
-                if ui.add(egui::Slider::new(&mut cap, 50.0..=100.0).step_by(5.0).suffix("%")).changed() {
-                    app.volume_cap_pct = cap.round() as u8;
+            setting_row(ui, "Auto-duck call volume", Some(&duck_desc), |ui| {
+                let mut pct = app.duck_volume_pct as f32;
+                if ui.add(egui::Slider::new(&mut pct, 0.0..=90.0).step_by(5.0).suffix("%")).changed() {
+                    app.duck_volume_pct = (pct.round() as u8).min(90);
+                    if let Some(saved) = app.duck_saved_vol {
+                        let frac = f32::from(app.duck_volume_pct) / 100.0;
+                        app.audio.set_volume((saved * frac).clamp(0.0, 1.0));
+                    }
                 }
             });
             divider(ui);
@@ -6611,7 +6637,7 @@ fn settings_addons(app: &mut App, ui: &mut Ui) {
             setting_row(
                 ui,
                 "Freshness filter (24h)",
-                Some("Automatically skip songs you already played in the last 24 hours."),
+                Some("Automatically skip songs you already played in the last 24 hours during shuffle and autoplay."),
                 |ui| {
                     toggle(ui, &mut app.addon_freshness_filter, "Freshness filter");
                 },

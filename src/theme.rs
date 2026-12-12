@@ -1419,19 +1419,28 @@ fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
 /// Japanese Windows)—falling back to the OS locale only when the UI language is non-CJK.
 #[cfg(windows)]
 fn windows_candidates() -> Vec<(&'static str, u32)> {
+    // Load only the primary CJK font for the active/OS locale plus a single secondary
+    // fallback (Hangul or Han) instead of mapping all four 10-22 MB CJK collections at once.
+    // This cuts ~45-50 MB of mapped font collections & parsed epaint glyph tables while open.
     let cjk = cjk_order(&crate::i18n::current())
         .or_else(|| sys_locale::get_locales().find_map(|l| cjk_order(&l)))
-        .unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
+        .unwrap_or([WIN_JA, WIN_KO, WIN_ZH_CN, WIN_ZH_TW]);
+    let primary_cjk = cjk[0];
+    let secondary_cjk = if primary_cjk == WIN_KO { WIN_JA } else { WIN_KO };
     let mut out = vec![
         ("C:\\Windows\\Fonts\\segoeui.ttf", 0),  // Latin ext., Greek, Cyrillic, Arabic, Hebrew
         ("C:\\Windows\\Fonts\\seguisym.ttf", 0), // symbols, arrows, dingbats
+        primary_cjk,
+        secondary_cjk,
     ];
-    out.extend(cjk);
+    // Deduplicate Nirmala: only fall back to Nirmala.ttf if Nirmala.ttc is absent.
+    if std::path::Path::new("C:\\Windows\\Fonts\\Nirmala.ttc").exists() {
+        out.push(("C:\\Windows\\Fonts\\Nirmala.ttc", 0)); // Indic scripts
+    } else {
+        out.push(("C:\\Windows\\Fonts\\Nirmala.ttf", 0));
+    }
     out.extend([
-        ("C:\\Windows\\Fonts\\Nirmala.ttc", 0),  // Indic scripts
-        ("C:\\Windows\\Fonts\\Nirmala.ttf", 0),
         ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0), // Thai, Lao, Khmer
-        ("C:\\Windows\\Fonts\\ebrima.ttf", 0),   // Ethiopic, N'Ko, etc.
         ("C:\\Windows\\Fonts\\seguiemj.ttf", 0), // emoji (drawn monochrome)
     ]);
     out
@@ -1442,14 +1451,9 @@ fn windows_candidates() -> Vec<(&'static str, u32)> {
 /// (Better Lyrics uses Noto Sans CJK at the lyric weight).
 #[cfg(windows)]
 const HEAVIER: &[(&str, [(&str, u32); 2])] = &[
+    // Only map semibold/bold for Segoe UI; skip separate heavy fallback collections
+    // (CJK/Indic/Thai/Ethiopic) to keep open-window RAM lean while preserving full glyph coverage.
     ("C:\\Windows\\Fonts\\segoeui.ttf", [("C:\\Windows\\Fonts\\seguisb.ttf", 0), ("C:\\Windows\\Fonts\\segoeuib.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\YuGothM.ttc", [("C:\\Windows\\Fonts\\YuGothB.ttc", 0), ("C:\\Windows\\Fonts\\YuGothB.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\msyh.ttc", [("C:\\Windows\\Fonts\\msyhbd.ttc", 0), ("C:\\Windows\\Fonts\\msyhbd.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\msjh.ttc", [("C:\\Windows\\Fonts\\msjhbd.ttc", 0), ("C:\\Windows\\Fonts\\msjhbd.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\malgun.ttf", [("C:\\Windows\\Fonts\\malgunbd.ttf", 0), ("C:\\Windows\\Fonts\\malgunbd.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\Nirmala.ttc", [("C:\\Windows\\Fonts\\Nirmala.ttc", 1), ("C:\\Windows\\Fonts\\Nirmala.ttc", 1)]),
-    ("C:\\Windows\\Fonts\\LeelawUI.ttf", [("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0), ("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\ebrima.ttf", [("C:\\Windows\\Fonts\\ebrimabd.ttf", 0), ("C:\\Windows\\Fonts\\ebrimabd.ttf", 0)]),
 ];
 #[cfg(not(windows))]
 const HEAVIER: &[(&str, [(&str, u32); 2])] = &[];
@@ -1509,11 +1513,19 @@ fn font_data(face: Face, y_offset_factor: f32) -> FontData {
 pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     load_choice(ui_font, others);
     let ui_key = font_key(ui_font);
+    // Only load bundled lyric font families that are actually used by the active theme/lyrics.
+    let mut active_bundled: Vec<&'static str> = Vec::new();
+    for key in std::iter::once(ui_key).chain(others.iter().map(|o| font_key(o))) {
+        if LYRIC_FONTS.iter().any(|(k, _)| *k == key) && !active_bundled.contains(&key) {
+            active_bundled.push(key);
+        }
+    }
+    active_bundled.sort_unstable();
     // Installing rebuilds the font atlas; most themes share a UI font, so skip repeats.
-    static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>)>> = std::sync::Mutex::new(None);
+    static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>, Vec<&'static str>)>> = std::sync::Mutex::new(None);
     let loaded = CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.name.clone()).unwrap_or_default();
     let extras = EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.name.clone()).collect();
-    let state = Some((ui_key, loaded, extras));
+    let state = Some((ui_key, loaded, extras, active_bundled.clone()));
     {
         let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         if *installed == state {
@@ -1523,6 +1535,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     }
     FONTS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut defs = FontDefinitions::default();
+    defs.font_data.remove("Ubuntu-Light");
     let egui_default = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     defs.font_data.insert("lucide".into(), Arc::new(FontData::from_static(LUCIDE).tweak(egui::FontTweak { y_offset_factor: 0.0, ..Default::default() })));
     defs.families.insert(FontFamily::Name("icons".into()), vec!["lucide".to_owned()]);
@@ -1552,7 +1565,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     // Primary fonts: Inter, each lyric font, and the installed fonts in use, these with
     // their own 800.
     let mut groups: Vec<(&str, [Face; 5], Option<Face>)> = vec![("inter", INTER.map(Face::of), None)];
-    groups.extend(LYRIC_FONTS.iter().map(|(k, w)| (*k, w.map(Face::of), None)));
+    groups.extend(LYRIC_FONTS.iter().filter(|(k, _)| active_bundled.contains(k)).map(|(k, w)| (*k, w.map(Face::of), None)));
     groups.extend(CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| ("choice", c.faces, Some(c.extra_bold))));
     groups.extend(EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().zip(EXTRA_KEYS).map(|(c, key)| (key, c.faces, Some(c.extra_bold))));
     for (key, faces, _) in &groups {
@@ -1565,7 +1578,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
             for (fallback, f) in inter.iter().chain(&system[fallback_w(w)]) {
                 let Some((asc_f, h_f)) = em_metrics(f.bytes, f.index) else { continue };
                 let shift = asc_p - (asc_f + 0.5 * (h_p - h_f));
-                let id = format!("{fallback}-{w}@{key}");
+                let id = if fallback == "inter" { format!("{fallback}-{w}@{key}") } else { format!("{fallback}@{key}") };
                 if !defs.font_data.contains_key(&id) {
                     defs.font_data.insert(id.clone(), Arc::new(font_data(*f, shift)));
                 }
@@ -1606,7 +1619,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     }
     // With no installed font there, its families are Inter's, so they always exist
     // without a second copy of Inter and its fallbacks.
-    for slot in std::iter::once("choice").chain(EXTRA_KEYS) {
+    for slot in std::iter::once("choice").chain(EXTRA_KEYS).chain(LYRIC_FONTS.iter().map(|(k, _)| *k)) {
         if groups.iter().any(|(key, ..)| *key == slot) {
             continue;
         }

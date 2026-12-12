@@ -129,11 +129,136 @@ pub struct Client {
     hashes: Hashes,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Hashes {
     /// The bundle they were read from.
     bundle: String,
+    /// Cached `appServerConfig.clientVersion` for fallback when open.spotify.com returns 503.
+    #[serde(default)]
+    client_version: String,
+    /// Cached `sp_t` device id for fallback when open.spotify.com returns 503.
+    #[serde(default)]
+    device_id: String,
     ops: std::collections::BTreeMap<String, String>,
+}
+
+/// Retry transient 5xx, 429, and network errors with exponential backoff (respecting `Retry-After`).
+async fn send_with_retry<F>(mut make_req: F) -> std::result::Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    const MAX_TRIES: u32 = 4;
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        match make_req().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if tries < MAX_TRIES && (status.is_server_error() || status.as_u16() == 429) {
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| std::time::Duration::from_secs(secs.clamp(1, 5)));
+                    let delay = retry_after.unwrap_or_else(|| std::time::Duration::from_millis(700 * (1u64 << (tries - 1))));
+                    log::warn!("spotify: HTTP {} from {} (attempt {tries}/{MAX_TRIES}), retrying in {}ms", status.as_u16(), resp.url().host_str().unwrap_or("spotify"), delay.as_millis());
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return resp.error_for_status();
+            }
+            Err(e) if tries < MAX_TRIES && (e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()) => {
+                let delay = std::time::Duration::from_millis(700 * (1u64 << (tries - 1)));
+                log::warn!("spotify: transient network error (attempt {tries}/{MAX_TRIES}): {e}; retrying in {}ms", delay.as_millis());
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Format transient Spotify HTTP errors into a clear, user-friendly message.
+fn format_http_error(e: reqwest::Error, context: &str) -> anyhow::Error {
+    if let Some(status) = e.status() {
+        let code = status.as_u16();
+        if status.is_server_error() {
+            return anyhow!("Spotify is temporarily unavailable (HTTP {code}). Wait a moment and click Try again.");
+        }
+        if code == 429 {
+            return anyhow!("Spotify is rate-limiting requests right now (HTTP 429). Wait a moment and click Try again.");
+        }
+    }
+    anyhow::Error::new(e).context(context.to_owned())
+}
+
+/// Parse an RFC 7231 HTTP `Date` header (e.g. `Fri, 11 Dec 2026 23:45:00 GMT`) into Unix seconds.
+fn parse_http_date(s: &str) -> Option<u64> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: u64 = parts[1].parse().ok()?;
+    let month: u64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm (Unix epoch = 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn response_server_time(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers().get(reqwest::header::DATE)?.to_str().ok().and_then(parse_http_date)
+}
+
+async fn fetch_server_time(http: &reqwest::Client) -> Option<u64> {
+    let resp = http
+        .get("https://open.spotify.com/api/server-time")
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    let header_time = response_server_time(&resp);
+    let json_time = resp.json::<Value>().await.ok().and_then(|v| v["serverTime"].as_u64());
+    json_time.or(header_time)
+}
+
+async fn load_cached_hashes(data_dir: &Path) -> Option<Hashes> {
+    let cache = data_dir.join(HASH_CACHE);
+    tokio::task::spawn_blocking(move || std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Hashes>(&b).ok()))
+        .await
+        .ok()
+        .flatten()
 }
 
 impl Client {
@@ -141,31 +266,86 @@ impl Client {
     pub async fn connect(sp_dc: Option<&str>, data_dir: &Path) -> Result<Self> {
         let http = crate::proxy::apply(reqwest::Client::builder())
             .user_agent(UA)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
             .build()?;
 
-        let resp = http.get("https://open.spotify.com").send().await?.error_for_status()?;
-        let device_id = resp
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .filter_map(|v| v.to_str().ok()?.strip_prefix("sp_t=")?.split(';').next().map(str::to_owned))
-            .next()
-            .unwrap_or_default();
-        let html = resp.text().await?;
+        let fetch_page = |url: &'static str| {
+            let http = http.clone();
+            async move {
+                send_with_retry(|| {
+                    let mut req = http
+                        .get(url)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+                        .header("Accept-Language", "en-US,en;q=0.9")
+                        .header("Upgrade-Insecure-Requests", "1")
+                        .header("Sec-Fetch-Dest", "document")
+                        .header("Sec-Fetch-Mode", "navigate")
+                        .header("Sec-Fetch-Site", "none")
+                        .header("Sec-Fetch-User", "?1");
+                    if let Some(cookie) = sp_dc {
+                        req = req.header("Cookie", format!("sp_dc={cookie}"));
+                    }
+                    req
+                })
+                .await
+            }
+        };
 
-        let config = between(&html, r#"<script id="appServerConfig" type="text/plain">"#, "</script>")
-            .context("open.spotify.com is missing appServerConfig")?;
-        let config: Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(config.trim())?)?;
-        let client_version = config["clientVersion"].as_str().context("appServerConfig has no clientVersion")?.to_owned();
-        let bundle = script_srcs(&html)
-            .find(|s| s.contains("web-player/web-player") && s.ends_with(".js"))
-            .context("open.spotify.com has no web-player bundle")?
-            .to_owned();
+        let page_resp = match fetch_page("https://open.spotify.com/").await {
+            Ok(r) => Ok(r),
+            Err(first_err) => {
+                log::warn!("spotify: open.spotify.com/ failed ({first_err}); trying /search fallback");
+                fetch_page("https://open.spotify.com/search").await.map_err(|_| first_err)
+            }
+        };
+
+        let (device_id, client_version, bundle, server_time, cached_hashes) = match page_resp {
+            Ok(resp) => {
+                let server_time = response_server_time(&resp);
+                let device_id = resp
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()?.strip_prefix("sp_t=")?.split(';').next().map(str::to_owned))
+                    .next()
+                    .unwrap_or_default();
+                let html = resp.text().await.map_err(|e| format_http_error(e, "reading open.spotify.com"))?;
+                let config = between(&html, r#"<script id="appServerConfig" type="text/plain">"#, "</script>")
+                    .context("open.spotify.com is missing appServerConfig")?;
+                let config: Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(config.trim())?)?;
+                let client_version = config["clientVersion"].as_str().context("appServerConfig has no clientVersion")?.to_owned();
+                let bundle = script_srcs(&html)
+                    .find(|s| s.contains("web-player/web-player") && s.ends_with(".js"))
+                    .context("open.spotify.com has no web-player bundle")?
+                    .to_owned();
+                (device_id, client_version, Some(bundle), server_time, None)
+            }
+            Err(err) => {
+                // If open.spotify.com is returning 503/5xx, reuse cached clientVersion + hashes if available.
+                if let Some(cached) = load_cached_hashes(data_dir).await
+                    && cached.ops.contains_key("fetchPlaylist")
+                    && !cached.client_version.is_empty()
+                {
+                    log::warn!("spotify: open.spotify.com unavailable ({err}); falling back to cached client version and query hashes");
+                    (cached.device_id.clone(), cached.client_version.clone(), None, None, Some(cached))
+                } else {
+                    return Err(format_http_error(err, "connecting to open.spotify.com"));
+                }
+            }
+        };
 
         // The access token, client token and query hashes don't depend on each other.
-        let (token, hashes) = tokio::try_join!(access_token(&http, sp_dc, &device_id), query_hashes(&http, &bundle, data_dir))?;
+        let (token, hashes) = match (bundle, cached_hashes) {
+            (Some(bundle), _) => {
+                tokio::try_join!(
+                    access_token(&http, sp_dc, &device_id, server_time),
+                    query_hashes(&http, &bundle, &client_version, &device_id, data_dir)
+                )?
+            }
+            (None, Some(cached)) => (access_token(&http, sp_dc, &device_id, server_time).await?, cached),
+            (None, None) => bail!("open.spotify.com has no web-player bundle"),
+        };
         let (access_token, client_id) = token;
         let client_token = client_token(&http, &client_version, &client_id, &device_id).await?;
         Ok(Self { http, access_token, client_token, client_version, hashes })
@@ -178,28 +358,21 @@ impl Client {
     /// One persisted GraphQL query, retried on server errors and rate limits.
     async fn query(&self, operation: &str, variables: Value) -> Result<Value> {
         let extensions = json!({"persistedQuery": {"version": 1, "sha256Hash": self.hash(operation)?}});
-        let mut tries = 0;
-        loop {
-            let resp = self
-                .http
+        let vars_s = variables.to_string();
+        let ext_s = extensions.to_string();
+        let resp = send_with_retry(|| {
+            self.http
                 .post("https://api-partner.spotify.com/pathfinder/v1/query")
-                .query(&[("operationName", operation), ("variables", &variables.to_string()), ("extensions", &extensions.to_string())])
+                .query(&[("operationName", operation), ("variables", vars_s.as_str()), ("extensions", ext_s.as_str())])
                 .bearer_auth(&self.access_token)
                 .header("Client-Token", &self.client_token)
                 .header("Spotify-App-Version", &self.client_version)
                 .header("Accept-Language", "en")
                 .header("Content-Length", "0")
-                .send()
-                .await;
-            tries += 1;
-            match resp.and_then(|r| r.error_for_status()) {
-                Ok(r) => return Ok(r.json().await?),
-                Err(e) if tries < 3 && e.status().is_none_or(|s| s.is_server_error() || s.as_u16() == 429) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
-                }
-                Err(e) => return Err(e).with_context(|| format!("Spotify's {operation} query failed")),
-            }
-        }
+        })
+        .await
+        .map_err(|e| format_http_error(e, &format!("Spotify's {operation} query failed")))?;
+        Ok(resp.json().await?)
     }
 
     /// The signed-in user's name and their playlists, Liked Songs first.
@@ -238,7 +411,11 @@ impl Client {
         let mut out = Vec::new();
         let mut url = Some("https://api.spotify.com/v1/me/playlists?limit=50".to_owned());
         while let Some(u) = url.take() {
-            let page: Value = self.http.get(&u).bearer_auth(&self.access_token).send().await?.error_for_status()?.json().await?;
+            let page: Value = send_with_retry(|| self.http.get(&u).bearer_auth(&self.access_token))
+                .await
+                .map_err(|e| format_http_error(e, "reading Spotify playlists"))?
+                .json()
+                .await?;
             for p in page["items"].as_array().into_iter().flatten() {
                 let (Some(id), Some(name)) = (p["id"].as_str(), p["name"].as_str()) else { continue };
                 out.push(Entry {
@@ -436,24 +613,42 @@ fn split_artists(s: &str) -> Vec<String> {
     s.split([',', ';']).map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned).collect()
 }
 
-async fn access_token(http: &reqwest::Client, sp_dc: Option<&str>, device_id: &str) -> Result<(String, String)> {
+async fn access_token(http: &reqwest::Client, sp_dc: Option<&str>, device_id: &str, server_time: Option<u64>) -> Result<(String, String)> {
     let (version, secret) = totp_secret(http).await;
-    let totp = totp(&secret, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let now = match server_time {
+        Some(t) => t,
+        None => match fetch_server_time(http).await {
+            Some(t) => t,
+            None => SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        },
+    };
+    let totp = totp(&secret, now);
     let version = version.to_string();
-    let mut cookie = format!("sp_t={device_id}");
-    if let Some(sp_dc) = sp_dc {
-        cookie.push_str(&format!("; sp_dc={sp_dc}"));
+    let mut cookies = Vec::new();
+    if !device_id.is_empty() {
+        cookies.push(format!("sp_t={device_id}"));
     }
-    let resp: Value = http
-        .get("https://open.spotify.com/api/token")
-        .query(&[("reason", "init"), ("productType", "web-player"), ("totp", &totp), ("totpServer", &totp), ("totpVer", &version)])
-        .header("Cookie", cookie)
-        .send()
-        .await?
-        .error_for_status()
-        .context("Spotify refused an access token")?
-        .json()
-        .await?;
+    if let Some(sp_dc) = sp_dc {
+        cookies.push(format!("sp_dc={sp_dc}"));
+    }
+    let cookie = cookies.join("; ");
+    let resp: Value = send_with_retry(|| {
+        let mut req = http
+            .get("https://open.spotify.com/api/token")
+            .query(&[("reason", "init"), ("productType", "web-player"), ("totp", totp.as_str()), ("totpServer", totp.as_str()), ("totpVer", version.as_str())])
+            .header("Accept", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/");
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie.as_str());
+        }
+        req
+    })
+    .await
+    .map_err(|e| format_http_error(e, "Spotify refused an access token"))?
+    .json()
+    .await?;
     if sp_dc.is_some() && resp["isAnonymous"] != false {
         bail!(SignedOut);
     }
@@ -478,7 +673,7 @@ impl std::error::Error for SignedOut {}
 async fn totp_secret(http: &reqwest::Client) -> (u32, Vec<u8>) {
     let fetched = async {
         let secrets: serde_json::Map<String, Value> =
-            http.get(SECRETS_URL).timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
+            http.get(SECRETS_URL).timeout(std::time::Duration::from_secs(10)).send().await?.error_for_status()?.json().await?;
         let (version, list) = secrets
             .iter()
             .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_array()?)))
@@ -498,7 +693,7 @@ fn totp(secret: &[u8], unix: u64) -> String {
     mac.update(&(unix / 30).to_be_bytes());
     let hash = mac.finalize().into_bytes();
     let offset = (hash[19] & 0xf) as usize;
-    let code = u32::from_be_bytes(hash[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
+    let code = u32::from_be_bytes([hash[offset], hash[offset + 1], hash[offset + 2], hash[offset + 3]]) & 0x7fff_ffff;
     format!("{:06}", code % 1_000_000)
 }
 
@@ -508,27 +703,28 @@ async fn client_token(http: &reqwest::Client, client_version: &str, client_id: &
         "client_id": client_id,
         "js_sdk_data": {"device_brand": "unknown", "device_model": "unknown", "os": "windows", "os_version": "NT 10.0", "device_id": device_id, "device_type": "computer"},
     }});
-    let resp: Value = http
-        .post("https://clienttoken.spotify.com/v1/clienttoken")
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()
-        .context("Spotify refused a client token")?
-        .json()
-        .await?;
+    let resp: Value = send_with_retry(|| {
+        http.post("https://clienttoken.spotify.com/v1/clienttoken")
+            .header("Accept", "application/json")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .json(&body)
+    })
+    .await
+    .map_err(|e| format_http_error(e, "Spotify refused a client token"))?
+    .json()
+    .await?;
     ensure!(resp["response_type"] == "RESPONSE_GRANTED_TOKEN_RESPONSE", "Spotify refused a client token: {}", resp["response_type"]);
     Ok(resp["granted_token"]["token"].as_str().context("no client token")?.to_owned())
 }
 
 /// The persisted-query hashes, from the cache when the bundle hasn't changed. They live in
 /// the main bundle; older builds kept them in lazy chunks, so those are searched as a fallback.
-async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> Result<Hashes> {
+async fn query_hashes(http: &reqwest::Client, bundle: &str, client_version: &str, device_id: &str, data_dir: &Path) -> Result<Hashes> {
     let cache = data_dir.join(HASH_CACHE);
     let cache_read = cache.clone();
     let bundle_owned = bundle.to_owned();
-    if let Ok(Some(h)) = tokio::task::spawn_blocking(move || {
+    if let Ok(Some(mut h)) = tokio::task::spawn_blocking(move || {
         std::fs::read(&cache_read)
             .ok()
             .and_then(|b| serde_json::from_slice::<Hashes>(&b).ok())
@@ -536,9 +732,26 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     })
     .await
     {
+        let mut updated = false;
+        if !client_version.is_empty() && h.client_version != client_version {
+            h.client_version = client_version.to_owned();
+            updated = true;
+        }
+        if !device_id.is_empty() && h.device_id != device_id {
+            h.device_id = device_id.to_owned();
+            updated = true;
+        }
+        if updated {
+            let bytes = serde_json::to_vec(&h).unwrap_or_default();
+            let _ = tokio::task::spawn_blocking(move || std::fs::write(&cache, bytes)).await;
+        }
         return Ok(h);
     }
-    let js = http.get(bundle).send().await?.error_for_status()?.text().await?;
+    let js = send_with_retry(|| http.get(bundle))
+        .await
+        .map_err(|e| format_http_error(e, "downloading Spotify web player bundle"))?
+        .text()
+        .await?;
     let mut ops = std::collections::BTreeMap::new();
     let scan = |ops: &mut std::collections::BTreeMap<String, String>, text: &str| {
         for op in OPERATIONS {
@@ -562,7 +775,7 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
         }
     }
     ensure!(ops.contains_key("fetchPlaylist"), "couldn't find Spotify's fetchPlaylist query");
-    let hashes = Hashes { bundle: bundle.to_owned(), ops };
+    let hashes = Hashes { bundle: bundle.to_owned(), client_version: client_version.to_owned(), device_id: device_id.to_owned(), ops };
     let bytes = serde_json::to_vec(&hashes).unwrap_or_default();
     let _ = tokio::task::spawn_blocking(move || std::fs::write(&cache, bytes)).await;
     Ok(hashes)
@@ -637,6 +850,13 @@ mod tests {
         // Computed independently with Python's hmac, the way pyotp derives it.
         assert_eq!(totp(FALLBACK_SECRET.1, 1_699_999_980), "371599");
         assert_eq!(totp(FALLBACK_SECRET.1, 1_700_000_009), "371599");
+    }
+
+    #[test]
+    fn http_date_parsing() {
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Fri, 11 Dec 2026 23:45:00 GMT"), Some(1_797_032_700));
+        assert_eq!(parse_http_date("invalid"), None);
     }
 
     #[test]

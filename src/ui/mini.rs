@@ -1525,7 +1525,7 @@ fn pill_credit(app: &App) -> Option<crate::lyrics::UnisonCredit> {
     if lyrics.sync == crate::lyrics::Sync::None {
         return None;
     }
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    let pos = app.lyric_position_secs();
     let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
     credit_due(app, lyrics, pos - off, off).and(lyrics.unison.clone())
 }
@@ -1583,7 +1583,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         return;
     }
     let playing = app.playing();
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    let pos = app.lyric_position_secs();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
     let t_ms = (t * 1000.0) as i32;
@@ -1697,7 +1697,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     }
     let Some(full) = app.mini.lyric_lines.as_ref() else { return };
     let playing = app.playing();
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    let pos = app.lyric_position_secs();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
     let t = pos - off;
@@ -1752,7 +1752,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
+        let at = app.lyric_to_player_secs(s, id, full.provider, full.sync == crate::lyrics::Sync::Word);
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
@@ -1796,7 +1796,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     // card; hovering closes them again as the bars come back.
     let open = if wants_autohide { 1.0 - chrome } else { 0.0 };
     if autohide && !hovered && lingering {
-        ctx.request_repaint_after(Duration::from_secs_f64(0.35 - (now - app.mini.chrome_at)));
+        ctx.request_repaint_after(Duration::from_secs_f64((0.35 - (now - app.mini.chrome_at)).max(0.0)));
     }
 
     if chrome > 0.001 {

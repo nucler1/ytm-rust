@@ -194,8 +194,8 @@ impl App {
             position: self.audio.status.position().as_secs(),
             duration: self.audio.status.duration().map(|d| d.as_secs()).unwrap_or(0),
         });
-        // The window may be hidden, and nothing else would move the position along.
-        if self.playing() {
+        // Only wake every second when a remote client is actually connected.
+        if self.playing() && self.remote.has_clients() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }

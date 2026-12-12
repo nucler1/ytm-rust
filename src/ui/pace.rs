@@ -34,10 +34,12 @@ pub(super) fn frame(ctx: &egui::Context) {
         return;
     }
     static DEV_HZ: OnceLock<Option<f64>> = OnceLock::new();
-    let dev_hz = *DEV_HZ.get_or_init(|| std::env::var("YTM_FPS").ok().and_then(|v| v.parse().ok()));
+    let dev_hz = *DEV_HZ.get_or_init(|| {
+        std::env::var("YTM_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&hz| hz.is_finite() && hz > 0.0)
+    });
     let gap = || match dev_hz {
         Some(hz) => Some(Duration::from_secs_f64(1.0 / hz)),
-        None => crate::fullscreen::refresh_rate().map(|hz| Duration::from_secs_f64(0.9 / hz)),
+        None => crate::fullscreen::refresh_rate().filter(|&hz| hz.is_finite() && hz > 0.0).map(|hz| Duration::from_secs_f64(0.9 / hz)),
     };
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();

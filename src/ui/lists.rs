@@ -19,7 +19,7 @@ const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// How many albums and playlists stay kept. The page on screen, what's playing, one
 /// still loading and Liked Music aren't the ones dropped.
-const KEEP_OPENED: usize = 8;
+const KEEP_OPENED: usize = 2;
 
 /// A row taken out of a list here, to put back with an Undo: where it was, its song and
 /// entry, and the nearest entry above it (`None`: none was).
@@ -338,6 +338,16 @@ impl Lists {
                 self.opened.remove(i);
             }
         }
+    }
+
+    /// Release browsed playlists/albums while hidden in tray or minimized, keeping only
+    /// what is currently playing or actively loading.
+    pub fn trim_hidden(&mut self, keep: &[&str]) {
+        self.opened.retain(|o| {
+            let id = o.c.id.as_str();
+            keep.contains(&id) || self.running.contains_key(id)
+        });
+        self.opened.shrink_to_fit();
     }
 
     /// Likes made here show at once in Liked Music as kept. (A whole reload asked for just

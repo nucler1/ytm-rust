@@ -234,12 +234,15 @@ impl App {
                     self.play_listed_upload();
                 } else if !self.show_video && self.current().is_some_and(|t| t.music_video) && self.play_songs && !self.jam.active() {
                     self.play_song_version();
+                } else if self.show_video && self.current().is_some_and(|t| !t.has_video()) && !self.jam.active() {
+                    self.play_music_video();
                 }
             }
             // Picked on a song's switch, Video or Song sticks for videos too, as their own
             // switch does.
             Action::SongVideo(video) => {
                 self.show_video = video;
+                self.video_override = None;
                 if video {
                     self.play_music_video();
                 } else {

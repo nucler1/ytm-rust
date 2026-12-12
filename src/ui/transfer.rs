@@ -548,29 +548,67 @@ fn synced_playlists_card(app: &mut App, ui: &mut Ui, links: &[SyncLink]) {
     let mut toggle_auto: Option<(String, bool)> = None;
     let mut toggle_mirror: Option<(String, bool)> = None;
     let mut open_yt: Option<String> = None;
+    let sync_toggle = |ui: &mut Ui, label: &str, on: bool, tip: &str| -> egui::Response {
+        let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+        let font = theme::semibold(12.0);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+        let w = galley.size().x + if on { 30.0 } else { 22.0 };
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14);
+        let (fill, stroke, fg) = if on {
+            (
+                theme::with_alpha(accent, 0.18 + 0.08 * h),
+                egui::Stroke::new(1.0, theme::with_alpha(accent, 0.48 + 0.18 * h)),
+                theme::text(),
+            )
+        } else {
+            (
+                theme::glass(0.05 + 0.06 * h),
+                egui::Stroke::new(1.0, theme::glass(0.11 + 0.09 * h)),
+                theme::lerp_color(theme::text_dim(), theme::text(), h),
+            )
+        };
+        ui.painter().rect_filled(rect, 14.0, fill);
+        ui.painter().rect_stroke(rect, 14.0, stroke, egui::StrokeKind::Inside);
+        let tx = if on {
+            let dot = pos2(rect.left() + 11.0, rect.center().y);
+            ui.painter().circle_filled(dot, 3.0, accent);
+            rect.left() + 19.0
+        } else {
+            rect.center().x - galley.size().x * 0.5
+        };
+        ui.painter().galley(pos2(tx, rect.center().y - galley.size().y * 0.5), galley, fg);
+        resp
+    };
     settings_card(ui, |ui| {
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("SYNCED PLAYLISTS ({})", links.len()))
-                    .font(theme::bold(11.5))
-                    .color(theme::text_faint()),
-            );
+            ui.set_min_height(30.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("SYNCED PLAYLISTS ({})", links.len()))
+                        .font(theme::bold(11.5))
+                        .color(theme::text_faint()),
+                );
+            });
             if links.len() > 1 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Sync all", Some(icon::REPEAT), true).clicked() {
+                    if pill(ui, "Sync all", Some(icon::REPEAT), false).clicked() {
                         sync_all = true;
                     }
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         for (idx, link) in links.iter().enumerate() {
             if idx > 0 {
                 super::pages::divider(ui);
             }
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let text_w = (ui.available_width() - 320.0).max(160.0);
+                ui.set_min_height(42.0);
+                let text_w = (ui.available_width() - 290.0).max(160.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
                     let heading = format!("{}  →  {}", link.spotify_name, link.yt_playlist_name);
@@ -592,32 +630,40 @@ fn synced_playlists_card(app: &mut App, ui: &mut Ui, links: &[SyncLink]) {
                     ui.add(egui::Label::new(RichText::new(meta).font(theme::regular(12.0)).color(theme::text_dim())).truncate());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "", Some(icon::X), false).on_hover_text("Unlink Spotify sync").clicked() {
+                    if widgets::icon_button(ui, icon::X, 14.0, "Unlink Spotify sync", false).clicked() {
                         unlink = Some(link.yt_playlist_id.clone());
                     }
                     ui.add_space(4.0);
-                    if pill(ui, "Sync", Some(icon::REPEAT), true).clicked() {
+                    if pill(ui, "Sync", Some(icon::REPEAT), false).clicked() {
                         sync_one = Some(link.yt_playlist_id.clone());
                     }
-                    ui.add_space(4.0);
-                    if widgets::chip(ui, "Mirror", link.remove_missing)
-                        .on_hover_text("Also remove songs from YouTube Music that were removed from Spotify")
-                        .clicked()
+                    ui.add_space(6.0);
+                    if sync_toggle(
+                        ui,
+                        "Mirror",
+                        link.remove_missing,
+                        "Also remove songs from YouTube Music that were removed from Spotify",
+                    )
+                    .clicked()
                     {
                         toggle_mirror = Some((link.yt_playlist_id.clone(), !link.remove_missing));
                     }
-                    ui.add_space(4.0);
-                    if widgets::chip(ui, "Auto", link.auto_sync)
-                        .on_hover_text("Automatically sync every 6 hours while the app is open")
-                        .clicked()
+                    ui.add_space(6.0);
+                    if sync_toggle(
+                        ui,
+                        "Auto",
+                        link.auto_sync,
+                        "Automatically sync every 6 hours while the app is open",
+                    )
+                    .clicked()
                     {
                         toggle_auto = Some((link.yt_playlist_id.clone(), !link.auto_sync));
                     }
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
     });
     if let Some((id, v)) = toggle_auto {
         xfer.set_sync_auto(&id, v);
@@ -703,17 +749,26 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
         Account::Failed(e) => (crate::tr!("transfer-spotify-account").to_owned(), e.clone()),
     };
     let signed_in = matches!(account, Account::SignedIn { .. } | Account::Unknown | Account::Loading);
+    let can_retry_account = matches!(account, Account::Failed(_)) && xfer.has_cookie();
+    let mut retry_account = false;
     setting_row(ui, &title, Some(&desc), |ui| {
         if busy {
             widgets::loader(ui);
         } else if signed_in {
             sign_out = pill(ui, if compact { crate::tr!("settings-change") } else { crate::tr!("settings-sign-out") }, None, false).clicked();
+        } else if can_retry_account {
+            sign_in = pill(ui, crate::tr!("transfer-sign-in-spotify"), None, false).clicked();
+            ui.add_space(8.0);
+            retry_account = pill(ui, crate::tr!("ui-try-again"), None, true).clicked();
         } else {
             sign_in = pill(ui, crate::tr!("transfer-sign-in-spotify"), None, true).clicked();
         }
     });
     if busy {
         dim(ui, crate::tr!("settings-sign-in-finish"));
+    }
+    if retry_account {
+        xfer.load_account(&app.backend);
     }
     if sign_out {
         xfer.set_cookie(None, &app.backend);
@@ -1700,22 +1755,32 @@ fn failed(app: &mut App, ui: &mut Ui, e: &str) {
     breadcrumb(app, ui);
     page_title(ui, crate::tr!("transfer-stopped"));
     ui.add_space(10.0);
-    // Only this transfer's own progress (one that failed before saving any has none).
     let source = xfer.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|j| j.source.clone());
     let resumable = xfer.resumable.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|r| Some(&r.source) == source.as_ref());
+    let can_retry = source.is_some() || resumable.is_some();
     let (mut retry, mut close) = (false, false);
     settings_card(ui, |ui| {
-        setting_row(ui, crate::tr!("transfer-error"), Some(e), |ui| {
-            close = pill(ui, crate::tr!("transfer-start-over"), None, false).clicked();
-            if resumable.is_some() {
-                ui.add_space(8.0);
+        ui.add_space(8.0);
+        ui.label(RichText::new(crate::tr!("transfer-error")).font(theme::semibold(14.5)).color(theme::text()));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(e).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if can_retry {
                 retry = pill(ui, crate::tr!("ui-try-again"), None, true).clicked();
+                ui.add_space(8.0);
             }
+            close = pill(ui, crate::tr!("transfer-start-over"), None, false).clicked();
         });
+        ui.add_space(8.0);
     });
-    if retry && let Some(r) = resumable {
-        xfer.dismiss();
-        xfer.start(&app.backend, r.source, r.dest, true);
+    if retry {
+        if !xfer.retry_failed(&app.backend)
+            && let Some(r) = resumable
+        {
+            xfer.dismiss();
+            xfer.start(&app.backend, r.source, r.dest, true);
+        }
     } else if close {
         xfer.dismiss();
     }
@@ -1996,7 +2061,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     if let Some(t) = app.xfer.done_at.filter(|_| phase == Some(Phase::Done)) {
         // Redraw once more when the card is due to leave.
         if now - t < DONE_LINGER {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(DONE_LINGER - (now - t) + 0.05));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((DONE_LINGER - (now - t) + 0.05).max(0.0)));
         }
     }
     if phase == app.xfer.seen {
@@ -2032,7 +2097,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
         Some(Phase::Failed(_)) => {
             if let Some(next_name) = app.transfer.advance_batch(&app.backend) {
                 advanced = true;
-                app.toast(format!("Skipped {name} (failed) — starting {next_name}"));
+                let label = if name.is_empty() { "playlist" } else { name.as_str() }; app.toast(format!("Skipped {label} (failed) — starting {next_name}"));
             } else if !on_page {
                 app.toast(crate::tr!("transfer-failed-notice"));
             }

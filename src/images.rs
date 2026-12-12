@@ -20,9 +20,9 @@ const DISK_MAX_FILE: usize = 256 * 1024;
 /// The disk cache is trimmed to this, oldest first, at launch.
 const DISK_BUDGET: u64 = 64 * 1024 * 1024;
 /// A page full of covers doesn't ask for them all at once.
-const MAX_DOWNLOADS: usize = 8;
+const MAX_DOWNLOADS: usize = 4;
 /// Downloaded pictures not made into textures yet, kept in memory.
-const BYTES_BUDGET: usize = 2 * 1024 * 1024;
+const BYTES_BUDGET: usize = 256 * 1024;
 
 enum Entry {
     Pending,
@@ -208,7 +208,9 @@ impl BytesLoader for HttpImages {
     }
 
     fn forget_all(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.clear();
+        c.shrink_to_fit();
     }
 
     fn byte_size(&self) -> usize {
@@ -229,12 +231,57 @@ impl BytesLoader for HttpImages {
 }
 
 /// GPU memory the thumbnails may keep before the least recently drawn are dropped.
-const TEXTURE_BUDGET: usize = 6 * 1024 * 1024;
-/// A big picture (now playing's cover, a banner: 3.5 MB at 960 px) not drawn for this
-/// long is dropped even under the budget: one per song played would otherwise pile up
-/// until it. It comes back from the disk cache when it's next shown.
-const BIG: usize = 1024 * 1024;
-const BIG_UNUSED: Duration = Duration::from_secs(30);
+const TEXTURE_BUDGET: usize = 768 * 1024;
+/// Maximum dimension (px) for uploaded cover/banner textures: downscaling 1200x1200 covers
+/// to 384x384 cuts RGBA memory & GL shadow copies from 5.76 MB to 576 KB (-90%) with sharp visuals.
+const MAX_TEXTURE_DIM: usize = 384;
+/// A big picture not drawn for this long is dropped even under the budget: one per song
+/// played would otherwise pile up until it. It comes back from the disk cache when next shown.
+const BIG: usize = 128 * 1024;
+const BIG_UNUSED: Duration = Duration::from_secs(4);
+
+fn downscale_if_large(image: Arc<egui::ColorImage>, max_dim: usize) -> Arc<egui::ColorImage> {
+    let [w, h] = image.size;
+    let longest = w.max(h);
+    if longest <= max_dim || w == 0 || h == 0 || image.pixels.len() < w * h {
+        return image;
+    }
+    let nw = ((w * max_dim) / longest).max(1);
+    let nh = ((h * max_dim) / longest).max(1);
+    let mut pixels = Vec::with_capacity(nw * nh);
+    for ny in 0..nh {
+        let y0 = (ny * h) / nh;
+        let y1 = (((ny + 1) * h) / nh).max(y0 + 1).min(h);
+        for nx in 0..nw {
+            let x0 = (nx * w) / nw;
+            let x1 = (((nx + 1) * w) / nw).max(x0 + 1).min(w);
+            let (mut r, mut g, mut b, mut a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let row = y * w;
+                for x in x0..x1 {
+                    let c = image.pixels[row + x];
+                    r += u32::from(c.r());
+                    g += u32::from(c.g());
+                    b += u32::from(c.b());
+                    a += u32::from(c.a());
+                    count += 1;
+                }
+            }
+            let c = count.max(1);
+            pixels.push(egui::Color32::from_rgba_premultiplied(
+                (r / c) as u8,
+                (g / c) as u8,
+                (b / c) as u8,
+                (a / c) as u8,
+            ));
+        }
+    }
+    Arc::new(egui::ColorImage {
+        size: [nw, nh],
+        source_size: image.source_size,
+        pixels,
+    })
+}
 
 struct Texture {
     handle: TextureHandle,
@@ -269,7 +316,7 @@ impl TextureLoader for Textures {
     fn load(&self, ctx: &egui::Context, uri: &str, options: TextureOptions, size_hint: SizeHint) -> TextureLoadResult {
         // Also the bundled theme covers and icon previews: egui's own loader would keep
         // each one decoded, as well as its texture, until the app closes.
-        if !is_http(uri) && !uri.starts_with(FILE_COVER) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
+        if !is_http(uri) && !uri.starts_with(FILE_COVER) && !uri.starts_with(PLAYLIST_COVER_PREFIX) && !uri.starts_with("bytes://theme-cover/") && !uri.starts_with("bytes://app-icon/") {
             return Err(LoadError::NotSupported);
         }
         {
@@ -298,6 +345,7 @@ impl TextureLoader for Textures {
             ImagePoll::Pending { size } => Ok(TexturePoll::Pending { size }),
             ImagePoll::Ready { image } => {
                 let size = image.source_size;
+                let image = downscale_if_large(image, MAX_TEXTURE_DIM);
                 let handle = ctx.load_texture(uri, image, options);
                 let texture = SizedTexture::new(handle.id(), size);
                 let loaders = ctx.loaders();
@@ -320,7 +368,9 @@ impl TextureLoader for Textures {
     }
 
     fn forget_all(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.cache.clear();
+        s.cache.shrink_to_fit();
     }
 
     fn end_pass(&self, pass_index: u64) {

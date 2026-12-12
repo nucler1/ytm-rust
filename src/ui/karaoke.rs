@@ -1304,6 +1304,33 @@ pub struct Out {
 }
 
 impl View {
+    /// Release cached glow textures, font-atlas coverage copies, and scratch buffers
+    /// when lyrics aren't visible or the window is hidden.
+    pub fn clear_cache(&mut self) {
+        if self.glow.atlas.is_none()
+            && self.glow.textures.is_empty()
+            && self.glow.lines.is_empty()
+            && self.glow.spare.is_empty()
+            && self.glow.scratch.is_empty()
+            && self.glow.note.is_none()
+            && self.glow.note_tex.is_none()
+        {
+            return;
+        }
+        self.glow.atlas = None;
+        self.glow.textures.clear();
+        self.glow.textures.shrink_to_fit();
+        self.glow.lines.clear();
+        self.glow.lines.shrink_to_fit();
+        self.glow.spare.clear();
+        self.glow.spare.shrink_to_fit();
+        self.glow.scratch.clear();
+        self.glow.scratch.shrink_to_fit();
+        self.glow.note = None;
+        self.glow.note_tex = None;
+        self.glow.note_fill = None;
+    }
+
     pub fn reset(&mut self) {
         *self = Self { glow: std::mem::take(&mut self.glow), ..Default::default() };
     }

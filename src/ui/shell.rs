@@ -2866,7 +2866,7 @@ fn eq_quick_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color
         use super::pages as p;
         widgets::menu_body(ui, 420.0);
         let pad = 12.0;
-        let max_h = (ui.ctx().content_rect().height() - 120.0).clamp(260.0, 560.0);
+        let max_h = (ui.ctx().content_rect().height() - 104.0).clamp(280.0, 620.0);
         ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt("quick-eq-body-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -3028,16 +3028,26 @@ fn eq_quick_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color
                 if let Some((ref cur_id, _)) = cur {
                     ui.add_space(6.0);
                     widgets::menu_divider(ui);
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let mut add_bm = false;
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Bookmarks").font(theme::semibold(12.5)).color(theme::text()));
-                        let bm_te = ui.add(egui::TextEdit::singleline(&mut app.bookmark_label).desired_width(140.0).hint_text("Label…"));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(72.0, 32.0),
+                            egui::Label::new(egui::RichText::new("Bookmarks").font(theme::semibold(12.5)).color(theme::text())),
+                        );
+                        let bm_te = ui.add(
+                            egui::TextEdit::singleline(&mut app.bookmark_label)
+                                .desired_width(196.0)
+                                .min_size(vec2(196.0, 32.0))
+                                .margin(egui::Margin::symmetric(10, 6))
+                                .hint_text("Label…"),
+                        );
                         if bm_te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             add_bm = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::pill(ui, "+ Add at now", None, false).clicked() {
+                            if widgets::chip(ui, "+ Add now", false).clicked() {
                                 add_bm = true;
                             }
                         });
@@ -3078,16 +3088,20 @@ fn eq_quick_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color
                         }
                     }
                     // Track Start / End Trim (Skip Intro / Outro)
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let trim = app.track_trims.by_song.get(cur_id).copied().unwrap_or_default();
-                        ui.label(egui::RichText::new("Trim").font(theme::semibold(12.5)).color(theme::text()));
-                        if widgets::pill(ui, "Set Start", None, trim.start_ms.is_some()).clicked() {
+                        ui.add_sized(
+                            vec2(72.0, 32.0),
+                            egui::Label::new(egui::RichText::new("Trim").font(theme::semibold(12.5)).color(theme::text())),
+                        );
+                        if widgets::chip(ui, "Set Start", trim.start_ms.is_some()).clicked() {
                             let ms = app.audio.status.position().as_millis() as u64;
                             app.track_trims.set_start(cur_id, ms, app.backend.data_dir());
                             app.toast("Saved song start trim");
                         }
-                        if widgets::pill(ui, "Set End", None, trim.end_ms.is_some()).clicked() {
+                        if widgets::chip(ui, "Set End", trim.end_ms.is_some()).clicked() {
                             let ms = app.audio.status.position().as_millis() as u64;
                             if app.track_trims.set_end(cur_id, ms, app.backend.data_dir()) {
                                 app.toast("Saved song end trim");
@@ -3096,41 +3110,69 @@ fn eq_quick_button(app: &mut App, ui: &mut Ui, r: Rect, rest: f32, accent: Color
                             }
                         }
                         if (trim.start_ms.is_some() || trim.end_ms.is_some())
-                            && widgets::pill(ui, "Clear", None, false).clicked()
+                            && widgets::chip(ui, "Clear", false).clicked()
                         {
                             app.track_trims.clear(cur_id, app.backend.data_dir());
                         }
                     });
                     // Per-Artist Default EQ
                     if let Some(primary) = app.playing_track().and_then(|t| t.artists.first()).map(|a| a.name.clone()) {
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_sized(
+                                vec2(72.0, 32.0),
+                                egui::Label::new(egui::RichText::new("Artist EQ").font(theme::semibold(12.5)).color(theme::text())),
+                            );
                             let has_aeq = app.artist_eq.get(&primary).is_some();
-                            if widgets::pill(ui, &format!("Save EQ for {primary}"), None, has_aeq).clicked() {
+                            let short = if primary.chars().count() > 22 {
+                                format!("{}…", primary.chars().take(21).collect::<String>())
+                            } else {
+                                primary.clone()
+                            };
+                            if widgets::chip(ui, &format!("Save for {short}"), has_aeq).clicked() {
                                 app.artist_eq.set(&primary, gains, app.backend.data_dir());
                                 app.toast(format!("Saved default EQ for {primary}"));
                             }
-                            if has_aeq && widgets::pill(ui, "Clear", None, false).clicked() {
+                            if has_aeq && widgets::chip(ui, "Clear", false).clicked() {
                                 app.artist_eq.remove(&primary, app.backend.data_dir());
                             }
                         });
                     }
                     // Personal Mood Tags (#gym, #chill, #coding)
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
+                    let mut add_tag = false;
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Tags").font(theme::semibold(12.5)).color(theme::text()));
-                        let te = ui.add(egui::TextEdit::singleline(&mut app.tag_input).desired_width(140.0).hint_text("#mood…"));
-                        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (enter || widgets::pill(ui, "+ Tag", None, false).clicked()) && !app.tag_input.trim().is_empty() {
-                            let tag = app.tag_input.clone();
-                            if let Some(tr) = app.playing_track().cloned() {
-                                app.song_tags.add_with_track(&tr, &tag, app.backend.data_dir());
-                            } else {
-                                app.song_tags.add(cur_id, &tag, app.backend.data_dir());
-                            }
-                            app.tag_input.clear();
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(72.0, 32.0),
+                            egui::Label::new(egui::RichText::new("Tags").font(theme::semibold(12.5)).color(theme::text())),
+                        );
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut app.tag_input)
+                                .desired_width(196.0)
+                                .min_size(vec2(196.0, 32.0))
+                                .margin(egui::Margin::symmetric(10, 6))
+                                .hint_text("#mood…"),
+                        );
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            add_tag = true;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::chip(ui, "+ Tag", false).clicked() {
+                                add_tag = true;
+                            }
+                        });
                     });
+                    if add_tag && !app.tag_input.trim().is_empty() {
+                        let tag = app.tag_input.clone();
+                        if let Some(tr) = app.playing_track().cloned() {
+                            app.song_tags.add_with_track(&tr, &tag, app.backend.data_dir());
+                        } else {
+                            app.song_tags.add(cur_id, &tag, app.backend.data_dir());
+                        }
+                        app.tag_input.clear();
+                    }
                     if let Some(tags) = app.song_tags.by_song.get(cur_id).cloned() {
                         ui.add_space(4.0);
                         let mut del_t = None;

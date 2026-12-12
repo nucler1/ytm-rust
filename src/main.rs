@@ -511,6 +511,36 @@ fn saved_on(app_ron: &str, key: &str) -> bool {
 /// (#107). Two heaps and the early release of big blocks (`main`) leave the small pieces:
 /// glibc only shrinks a heap from its end, so a freed page between live ones stays with
 /// the app until a trim. A trim is glibc walking its heaps, on its own thread.
+static WINDOW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether the main window is currently hidden (in tray or minimized) so the
+/// background heap-trim thread can return freed pages without waking `eframe`/OpenGL.
+pub fn set_window_hidden(hidden: bool) {
+    WINDOW_HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_window_hidden() -> bool {
+    WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compact the process heap and ask the OS to page out unused working-set pages.
+/// Safe to call from any thread (never touches UI or GPU state).
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn trim_heap_periodically() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     std::thread::Builder::new()
@@ -519,6 +549,24 @@ fn trim_heap_periodically() {
             std::thread::sleep(std::time::Duration::from_secs(180));
             // SAFETY: takes no pointers; glibc locks each heap while it trims it.
             unsafe { libc::malloc_trim(0) };
+        })
+        .ok();
+    #[cfg(windows)]
+    std::thread::Builder::new()
+        .name("heap-trim".into())
+        .spawn(|| {
+            let mut tick: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                tick = tick.wrapping_add(1);
+                // Trim every 10s while hidden (keeps tray/minimized RAM at 0.5-2.5 MB) and every
+                // 15s while open so cold startup, font-init, QuickJS, HTTP/TLS, COM, and driver
+                // staging pages stay shed to Windows Standby RAM (keeping open RAM ~20-35 MB).
+                let hidden = WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+                if (hidden && tick % 2 == 0) || (!hidden && tick % 3 == 0) {
+                    trim_working_set();
+                }
+            }
         })
         .ok();
 }

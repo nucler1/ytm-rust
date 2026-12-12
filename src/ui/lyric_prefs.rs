@@ -185,6 +185,13 @@ pub struct Clock {
 }
 
 impl Clock {
+    /// Drop smoothing state so the next tick snaps immediately (e.g., on track change or Song/Video swap).
+    pub fn reset(&mut self) {
+        self.shown = 0.0;
+        self.wall = 0.0;
+        self.playing = false;
+    }
+
     /// `speed`: how much song goes by each second.
     pub fn tick(&mut self, pos: f64, playing: bool, now: f64, speed: f64) -> f64 {
         if !playing || !self.playing || self.wall == 0.0 {
