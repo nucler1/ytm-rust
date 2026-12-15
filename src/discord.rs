@@ -362,7 +362,7 @@ impl Discord {
     pub fn spawn() -> Option<Self> {
         let id = std::env::var("YTM_DISCORD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| CLIENT_ID.to_owned());
         let (tx, rx) = crossbeam_channel::unbounded();
-        std::thread::Builder::new().name("discord".into()).spawn(move || run(&id, rx)).ok()?;
+        std::thread::Builder::new().name("discord".into()).stack_size(512 * 1024).spawn(move || run(&id, rx)).ok()?;
         Some(Self { tx })
     }
 

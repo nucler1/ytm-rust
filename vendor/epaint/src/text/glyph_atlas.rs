@@ -218,7 +218,9 @@ pub(crate) struct GlyphAtlas {
 
 impl GlyphAtlas {
     pub fn new(options: TextOptions) -> Self {
-        let texture_width = options.max_texture_side.at_most(16 * 1024);
+        // ytm-rs: cap font atlas width at 2048 px (still >= MAX_GLYPH_SIZE = 1024) so modern
+        // 16384-px GPUs don't commit 32-128 MB of CPU + OpenGL shadow memory for the glyph atlas.
+        let texture_width = options.max_texture_side.at_most(2048);
         let initial_height = 32; // Keep initial font atlas small, so it is fast to upload to GPU. This will expand as needed anyways.
         Self {
             atlas: TextureAtlas::new([texture_width, initial_height], options),

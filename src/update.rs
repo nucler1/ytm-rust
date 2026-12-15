@@ -71,6 +71,7 @@ const AFTER_FLAG: &str = "--after=";
 #[cfg_attr(not(windows), allow(dead_code))]
 const HELPER: &str = "update.exe";
 const FAILED: &str = "install-failed.txt";
+const APPLIED: &str = "applied-update.txt";
 
 /// Release notes by version: `None` while fetching or when there are none.
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
@@ -102,6 +103,8 @@ pub struct Updater {
     downloads: Arc<Mutex<Option<Option<u64>>>>,
     /// The nightly channel, rather than stable.
     nightly: Arc<AtomicBool>,
+    /// Fingerprint (`<version>|<sha256_or_size>`) of the downloaded release ready to install.
+    pending_key: Arc<Mutex<Option<String>>>,
 }
 
 /// What a nightly's version has between the base version and its build number.
@@ -135,6 +138,9 @@ pub fn installed() -> bool {
         return bundle_of(&exe).is_some() && portable_dir().is_none();
     }
     if appimage_file().is_some() {
+        return true;
+    }
+    if cfg!(windows) && crate::installer::is_installed() {
         return true;
     }
     let marker = if cfg!(windows) { "unins000.exe" } else { "install.txt" };
@@ -423,10 +429,21 @@ pub fn apply_main() -> bool {
         };
         if let Some(why) = failed {
             let _ = std::fs::write(updates.join(FAILED), why);
+        } else {
+            // Remove the downloaded installer after a successful update so it isn't reused.
+            let _ = std::fs::remove_file(installer);
         }
         // Even after a failure: the installer rolls back, so the old version is still there.
         // After this helper exits, so the next launch can delete it.
-        let exe = ["YouTube Music.exe", "youtube_music.exe", "ytm-rs.exe"].into_iter().map(|n| Path::new(dir).join(n)).find(|p| p.exists()).unwrap_or_else(|| Path::new(dir).join("YouTube Music.exe"));
+        let default_exe = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Programs").join("YouTube Music").join("YouTube Music.exe"));
+        let exe = ["YouTube Music.exe", "youtube_music.exe", "ytm-rs.exe"]
+            .into_iter()
+            .map(|n| Path::new(dir).join(n))
+            .chain(default_exe)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| Path::new(dir).join("YouTube Music.exe"));
         if relaunch == "1" && exe.exists() {
             start_after_exit(&exe);
         }
@@ -512,6 +529,12 @@ impl Updater {
             log::warn!("update: the last update didn't install: {why} (see {})", dir.join("install.log").display());
             let _ = std::fs::remove_file(dir.join(FAILED));
         }
+        if let Ok(applied) = std::fs::read_to_string(dir.join(APPLIED)) {
+            let applied_ver = applied.trim().split('|').next().unwrap_or_default();
+            if !applied_ver.is_empty() && !newer(applied_ver, &current_version()) {
+                let _ = std::fs::remove_file(dir.join(APPLIED));
+            }
+        }
         Self {
             state: Arc::new(Mutex::new(State::Idle)),
             dir,
@@ -519,6 +542,7 @@ impl Updater {
             notes: Default::default(),
             downloads: Default::default(),
             nightly: Arc::new(AtomicBool::new(nightly)),
+            pending_key: Default::default(),
         }
     }
 
@@ -705,6 +729,14 @@ impl Updater {
             return Ok(State::Available { version, url: url.to_owned() });
         }
         let size = asset["size"].as_u64().unwrap_or(0);
+        let release_key = format!("{version}|{}", asset_sha256(asset).unwrap_or_else(|| size.to_string()));
+        if std::fs::read_to_string(self.dir.join(APPLIED))
+            .ok()
+            .is_some_and(|s| s.trim() == release_key)
+        {
+            log::warn!("update: {version} ({release_key}) was already applied or attempted; skipping to prevent an update loop");
+            return Ok(State::UpToDate);
+        }
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
         if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
@@ -744,11 +776,12 @@ impl Updater {
             }
             None => log::warn!("update: release {tag} gives no SHA-256 for {want}, so it isn't checked"),
         }
-        // Old downloads are no longer needed.
+        // Old downloads are no longer needed (keep the loop-guard marker if present).
+        let applied_path = self.dir.join(APPLIED);
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p != path {
+                if p != path && p != applied_path {
                     let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
                 }
             }
@@ -764,6 +797,7 @@ impl Updater {
         } else {
             path
         };
+        *self.pending_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(release_key);
         log::info!("update: {version} ready at {}", ready.display());
         Ok(State::Ready { version, installer: ready })
     }
@@ -775,6 +809,10 @@ impl Updater {
         // An AppImage's binary is in its image, gone once it exits: the image file is
         // what's replaced and started again.
         let exe = appimage_file().unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
+        if let Some(key) = self.pending_key.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = std::fs::create_dir_all(&self.dir);
+            let _ = std::fs::write(self.dir.join(APPLIED), key);
+        }
         if !self.apply(&installer, &exe, relaunch) && relaunch {
             // Nothing changed: start this version again.
             start_after_exit(&exe);

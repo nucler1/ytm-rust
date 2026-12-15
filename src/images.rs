@@ -23,6 +23,8 @@ const DISK_BUDGET: u64 = 64 * 1024 * 1024;
 const MAX_DOWNLOADS: usize = 4;
 /// Downloaded pictures not made into textures yet, kept in memory.
 const BYTES_BUDGET: usize = 256 * 1024;
+/// Maximum size of a single downloaded cover/banner image (separate from the in-memory eviction budget).
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 enum Entry {
     Pending,
@@ -49,7 +51,7 @@ impl HttpImages {
     pub fn new(backend: Backend) -> Self {
         let dir = backend.data_dir().join("thumbs");
         let dir_init = dir.clone();
-        std::thread::Builder::new().name("thumbs-trim".into()).spawn(move || {
+        std::thread::Builder::new().name("thumbs-trim".into()).stack_size(256 * 1024).spawn(move || {
             let _ = std::fs::create_dir_all(&dir_init);
             trim(&dir_init);
         }).ok();
@@ -174,13 +176,13 @@ impl BytesLoader for HttpImages {
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                if resp.content_length().is_some_and(|l| l > BYTES_BUDGET as u64) {
-                    anyhow::bail!("image exceeds {BYTES_BUDGET} byte budget");
+                if resp.content_length().is_some_and(|l| l > MAX_IMAGE_BYTES as u64) {
+                    anyhow::bail!("image exceeds {MAX_IMAGE_BYTES} byte limit");
                 }
                 let mut buf = Vec::new();
                 while let Some(chunk) = resp.chunk().await? {
-                    if buf.len().saturating_add(chunk.len()) > BYTES_BUDGET {
-                        anyhow::bail!("image exceeds {BYTES_BUDGET} byte budget");
+                    if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                        anyhow::bail!("image exceeds {MAX_IMAGE_BYTES} byte limit");
                     }
                     buf.extend_from_slice(&chunk);
                 }
@@ -189,11 +191,12 @@ impl BytesLoader for HttpImages {
             .await;
             let entry = match res {
                 Ok((bytes, mime)) => {
-                    if bytes.len() <= DISK_MAX_FILE {
-                        let bytes_copy = bytes.clone();
-                        let _ = tokio::task::spawn_blocking(move || write_atomic(&file, &bytes_copy)).await;
+                    let shared: Arc<[u8]> = Arc::from(bytes);
+                    if shared.len() <= DISK_MAX_FILE {
+                        let disk_bytes = shared.clone();
+                        let _ = tokio::task::spawn_blocking(move || write_atomic(&file, &disk_bytes)).await;
                     }
-                    Entry::Ready(Arc::from(bytes), mime)
+                    Entry::Ready(shared, mime)
                 }
                 Err(e) => Entry::Failed(e.to_string(), Instant::now()),
             };

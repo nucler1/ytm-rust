@@ -173,8 +173,9 @@ impl TextureAtlas {
     }
 
     fn max_height(&self) -> usize {
-        // the initial width is set to the max size
-        self.image.height().max(self.image.width())
+        // ytm-rs: cap font atlas height at 1024 px (still >= MAX_GLYPH_SIZE = 1024, holding
+        // 2M+ pixels at 2048x1024) to halve worst-case CPU + OpenGL shadow Commit Size.
+        self.image.height().max(self.image.width().min(1024))
     }
 
     /// When this get high, it might be time to clear and start over!

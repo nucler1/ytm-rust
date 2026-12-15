@@ -1151,6 +1151,7 @@ impl Backend {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(4)
+            .thread_stack_size(512 * 1024)
             .thread_keep_alive(std::time::Duration::from_secs(5))
             .thread_name("net")
             .enable_all()

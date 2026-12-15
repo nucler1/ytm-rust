@@ -532,7 +532,7 @@ pub fn follow_system_scheme(wake: impl Fn() + Copy + Send + 'static) {
         }
     };
     let (asked, answer) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("color-scheme".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("color-scheme".into()).stack_size(256 * 1024).spawn(move || {
         let Ok(bus) = dbus::blocking::Connection::new_session() else { return };
         let portal = bus.with_proxy("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", Duration::from_secs(2));
         // Listening before the first read, so a change between the two isn't missed.
@@ -1222,7 +1222,8 @@ static INSTALLED_FONTS: std::sync::OnceLock<Vec<SysFamily>> = std::sync::OnceLoc
 static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SCANNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Start looking for installed fonts, so nothing on the UI thread has to wait for it.
+/// Start looking for installed fonts on demand.
+#[allow(dead_code)]
 pub fn warm_fonts(ctx: &egui::Context) {
     let ctx = ctx.clone();
     let _ = installed_fonts(move || ctx.request_repaint());
@@ -1240,11 +1241,15 @@ pub fn installed_fonts(done: impl FnOnce() + Send + 'static) -> Option<&'static 
         return Some(v);
     }
     if !SCANNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::spawn(move || {
-            let _ = INSTALLED_FONTS.set(scan_fonts());
-            SCANNED.store(true, std::sync::atomic::Ordering::Relaxed);
-            done();
-        });
+        let _ = std::thread::Builder::new()
+            .name("font-scan".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let _ = INSTALLED_FONTS.set(scan_fonts());
+                SCANNED.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::trim_working_set();
+                done();
+            });
     }
     None
 }
@@ -1349,7 +1354,7 @@ fn face_near(family: &SysFamily, target: f32) -> Option<Face> {
 /// in `others`, for the rest. A name can list fallbacks, "Segoe UI Variable, Segoe UI",
 /// tried in order. Until the scan has finished they're all Inter; `fonts_became_ready`
 /// says when to come back.
-fn load_choice(ui_font: &str, others: &[&str]) {
+fn load_choice(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     let wanted = |n: &str| !n.is_empty() && lyric_key(n).is_none() && !n.eq_ignore_ascii_case("inter");
     let ui_name = effective_font(ui_font);
     let mut extras: Vec<String> = Vec::new();
@@ -1364,7 +1369,12 @@ fn load_choice(ui_font: &str, others: &[&str]) {
     if CHOICE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| &c.name) == name.as_ref() && EXTRAS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|c| &c.name).eq(extras.iter()) {
         return;
     }
-    let scan = if name.is_some() || !extras.is_empty() { installed_fonts(|| {}) } else { None };
+    let scan = if name.is_some() || !extras.is_empty() {
+        let ctx = ctx.clone();
+        installed_fonts(move || ctx.request_repaint())
+    } else {
+        None
+    };
     let Some(all) = scan else {
         *CHOICE.write().unwrap_or_else(|e| e.into_inner()) = None;
         EXTRAS.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1511,7 +1521,7 @@ fn font_data(face: Face, y_offset_factor: f32) -> FontData {
 ///
 /// `others`: what else the theme names, beyond what's bundled and `ui_font`.
 pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
-    load_choice(ui_font, others);
+    load_choice(ctx, ui_font, others);
     let ui_key = font_key(ui_font);
     // Only load bundled lyric font families that are actually used by the active theme/lyrics.
     let mut active_bundled: Vec<&'static str> = Vec::new();
@@ -1578,7 +1588,12 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
             for (fallback, f) in inter.iter().chain(&system[fallback_w(w)]) {
                 let Some((asc_f, h_f)) = em_metrics(f.bytes, f.index) else { continue };
                 let shift = asc_p - (asc_f + 0.5 * (h_p - h_f));
-                let id = if fallback == "inter" { format!("{fallback}-{w}@{key}") } else { format!("{fallback}@{key}") };
+                let shift_bucket = (shift * 100.0).round() as i32;
+                let id = if fallback == "inter" {
+                    format!("{fallback}-{w}@{shift_bucket}")
+                } else {
+                    format!("{fallback}@{shift_bucket}")
+                };
                 if !defs.font_data.contains_key(&id) {
                     defs.font_data.insert(id.clone(), Arc::new(font_data(*f, shift)));
                 }

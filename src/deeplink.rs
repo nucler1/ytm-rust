@@ -243,7 +243,7 @@ mod unix {
                 return false;
             }
         };
-        let spawned = std::thread::Builder::new().name("deeplink".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("deeplink".into()).stack_size(256 * 1024).spawn(move || {
             let _lock = lock;
             serve(listener, wake)
         });
@@ -361,7 +361,7 @@ mod win {
             return;
         }
         let pipe = Pipe(handle);
-        let spawned = std::thread::Builder::new().name("deeplink".into()).spawn(move || serve(pipe, wake));
+        let spawned = std::thread::Builder::new().name("deeplink".into()).stack_size(256 * 1024).spawn(move || serve(pipe, wake));
         if let Err(e) = spawned {
             log::warn!("jam link listener: {e}");
         }

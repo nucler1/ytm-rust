@@ -96,6 +96,17 @@ struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 
+/// Release cached YouTube comments and reply threads when hidden to tray,
+/// preserving any unsent comment or reply draft.
+pub fn clear_cache() {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.draft.is_empty() || !st.reply_draft.is_empty() || st.sending {
+        return;
+    }
+    let next_session = st.session.wrapping_add(1);
+    *st = State { session: next_session, ..State::default() };
+}
+
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }

@@ -1033,7 +1033,7 @@ pub fn poll_microphone_in_use(ctx: &eframe::egui::Context, enabled: bool, playin
     }
 
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("wasapi-mic-watch".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("wasapi-mic-watch".into()).stack_size(512 * 1024).spawn(|| {
             use windows::Win32::Foundation::CloseHandle;
             use windows::Win32::Media::Audio::{
                 AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, eCapture,
@@ -1063,6 +1063,8 @@ pub fn poll_microphone_in_use(ctx: &eframe::egui::Context, enabled: bool, playin
                 matches!(
                     name,
                     "youtube-music.exe"
+                        | "youtube_music.exe"
+                        | "youtube music.exe"
                         | "ytm-rs.exe"
                         | "audiodg.exe"
                         | "nvcontainer.exe"

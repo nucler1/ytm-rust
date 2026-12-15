@@ -216,6 +216,7 @@ fn watchdog(rt: &Runtime) {
 fn preprocess(base: &str) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
     rt.set_max_stack_size(64 << 20);
+    rt.set_gc_threshold(4 * 1024 * 1024);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     ctx.with(|ctx| {
@@ -231,6 +232,7 @@ fn load(path: &Path) -> anyhow::Result<(Runtime, Context)> {
     let t = std::time::Instant::now();
     let rt = Runtime::new()?;
     rt.set_max_stack_size(64 << 20);
+    rt.set_gc_threshold(4 * 1024 * 1024);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     let cached = path.with_extension("qbc");
@@ -252,6 +254,7 @@ fn load(path: &Path) -> anyhow::Result<(Runtime, Context)> {
 fn compile(pre: &str) -> anyhow::Result<Vec<u8>> {
     let rt = Runtime::new()?;
     rt.set_max_stack_size(64 << 20);
+    rt.set_gc_threshold(4 * 1024 * 1024);
     watchdog(&rt);
     let ctx = Context::full(&rt)?;
     // QuickJS's parser wants a NUL after the source.

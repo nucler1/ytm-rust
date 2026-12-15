@@ -698,7 +698,7 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, range: Range) -> any
         Range::Param(a, b) | Range::Header(a, b) => Some(b - a + 1),
         Range::Whole => None,
     };
-    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0).min(16 * 1024 * 1024) as usize);
+    let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0).min(BLOCK) as usize);
     while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
         buf.extend_from_slice(&chunk);
     }

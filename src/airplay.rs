@@ -86,7 +86,7 @@ pub fn discover() {
     if !ALLOWED.load(Ordering::Relaxed) || BROWSING.swap(true, Ordering::Relaxed) {
         return;
     }
-    let spawned = std::thread::Builder::new().name("airplay-mdns".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("airplay-mdns".into()).stack_size(512 * 1024).spawn(|| {
         let daemon = match mdns_sd::ServiceDaemon::new() {
             Ok(d) => d,
             Err(e) => {

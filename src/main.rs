@@ -226,7 +226,6 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             theme::install_style(&ctx);
             theme::install_fonts(&ctx, "inter", &[]);
-            theme::warm_fonts(&ctx);
 
             // Background threads wake the UI through this; set once the context exists.
             static CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -523,13 +522,29 @@ pub fn is_window_hidden() -> bool {
     WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Compact the process heap and ask the OS to page out unused working-set pages.
+/// Actively decommit unused Windows heap segments across all process heaps (lowering Commit Size),
+/// compact the default heap, and ask the OS to shed cold working-set pages.
 /// Safe to call from any thread (never touches UI or GPU state).
 pub fn trim_working_set() {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+        use windows::Win32::System::Memory::{
+            GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+        };
         use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // Matches Win32 HEAP_OPTIMIZE_RESOURCES_INFORMATION (Version = 1, Flags = 0).
+        #[repr(C)]
+        struct HeapOptimizeResourcesInfo {
+            version: u32,
+            flags: u32,
+        }
+        let info = HeapOptimizeResourcesInfo { version: 1, flags: 0 };
+        let _ = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&info as *const HeapOptimizeResourcesInfo).cast()),
+            std::mem::size_of::<HeapOptimizeResourcesInfo>(),
+        );
         if let Ok(heap) = GetProcessHeap() {
             let _ = HeapCompact(heap, HEAP_FLAGS(0));
         }
@@ -554,6 +569,7 @@ fn trim_heap_periodically() {
     #[cfg(windows)]
     std::thread::Builder::new()
         .name("heap-trim".into())
+        .stack_size(256 * 1024)
         .spawn(|| {
             let mut tick: u64 = 0;
             loop {

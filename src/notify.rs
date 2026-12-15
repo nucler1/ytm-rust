@@ -27,7 +27,7 @@ pub fn available() -> bool {
 /// the UI up later (it takes a few hundred ms).
 pub fn look_up() {
     #[cfg(windows)]
-    let _ = std::thread::Builder::new().name("notify-lookup".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("notify-lookup".into()).stack_size(512 * 1024).spawn(|| {
         os::start_menu_id();
     });
 }
@@ -54,7 +54,7 @@ impl Notifier {
             return None;
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        std::thread::Builder::new().name("notify".into()).spawn(move || run(rx)).ok()?;
+        std::thread::Builder::new().name("notify".into()).stack_size(512 * 1024).spawn(move || run(rx)).ok()?;
         Some(Self { tx, latest: Arc::new(AtomicU64::new(u64::MAX)) })
     }
 

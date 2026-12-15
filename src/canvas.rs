@@ -401,6 +401,9 @@ pub fn clear_cache() {
     if let Ok(mut last) = LAST.lock() {
         *last = None;
     }
+    if let Ok(mut index) = INDEX.lock() {
+        *index = None;
+    }
 }
 
 #[cfg(test)]

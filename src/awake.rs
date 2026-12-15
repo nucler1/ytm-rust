@@ -51,6 +51,7 @@ impl Awake {
         let (tx, rx) = crossbeam_channel::unbounded();
         std::thread::Builder::new()
             .name("awake".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 // A unit struct only on some systems.
                 #[allow(clippy::default_constructed_unit_structs)]

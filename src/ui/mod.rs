@@ -1187,7 +1187,7 @@ pub(super) fn enqueue_io(task: impl FnOnce() + Send + 'static) {
     static TX: std::sync::OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let _ = std::thread::Builder::new().name("ui-persist".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("ui-persist".into()).stack_size(512 * 1024).spawn(move || {
             for job in rx {
                 let _guard = DISK_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 job();
@@ -2601,14 +2601,30 @@ impl eframe::App for App {
                         ctx.request_repaint_after(Duration::from_secs_f64(left.max(0.0)));
                     } else {
                         ctx.forget_all_images();
+                        ctx.clear_animations();
                         crate::canvas::clear_cache();
+                        if !self.suggestions.0.is_empty() || !self.suggestions.1.is_empty() || !self.suggestions.2.is_empty() {
+                            self.suggestions.0.clear();
+                            self.suggestions.0.shrink_to_fit();
+                            self.suggestions.1.clear();
+                            self.suggestions.1.shrink_to_fit();
+                            self.suggestions.2.clear();
+                            self.suggestions.2.shrink_to_fit();
+                        }
+                        if !self.output_devices.is_empty() {
+                            self.output_devices.clear();
+                            self.output_devices.shrink_to_fit();
+                        }
                         self.lyric_view.clear_cache();
                         self.glow = None;
                         self.track_art = None;
                         self.clip_art = None;
                         self.art_key = None;
-                        self.lyrics = None;
-                        self.lyrics_extras = None;
+                        if !self.addon_floating_lyrics {
+                            self.lyrics = None;
+                            self.lyrics_extras = None;
+                        }
+                        comments::clear_cache();
                         if !self.artist_pics.is_empty() {
                             self.artist_pics.clear();
                             self.artist_pics.shrink_to_fit();
@@ -2630,6 +2646,28 @@ impl eframe::App for App {
                             self.lists.trim_hidden(&[id]);
                         } else {
                             self.lists.trim_hidden(&[]);
+                        }
+                        // Drop off-screen browsed page caches while hidden (never dropping the
+                        // active page or any user settings), so Windows HeapOptimizeResources can decommit them.
+                        if !matches!(self.page, Page::Explore) {
+                            self.explore = None;
+                        }
+                        if !matches!(self.page, Page::Mood(_)) {
+                            self.mood = None;
+                        }
+                        if !matches!(self.page, Page::Artist(_)) {
+                            self.artist = None;
+                        }
+                        if !matches!(self.page, Page::Search(_)) {
+                            self.search = None;
+                            self.scoped.clear();
+                            self.scoped.shrink_to_fit();
+                        }
+                        if !matches!(self.page, Page::Library(LibTab::History)) {
+                            self.history = None;
+                        }
+                        if !matches!(self.page, Page::Library(LibTab::Uploads)) {
+                            self.uploads = None;
                         }
                         self.backend.trim_idle(self.playing());
                         // Force one hidden paint so eframe executes `textures_delta.free` and
@@ -4407,7 +4445,9 @@ fn too_big(size: egui::Vec2, monitor: egui::Vec2) -> bool {
 /// a Flatpak (which only say a new version is out): updates only apply there. It
 /// can't change while running, and the check touches the disk, so it runs once.
 pub(super) fn updatable() -> bool {
-    cfg!(windows) || (crate::update::installed() && !crate::update::flatpak()) || std::env::var_os("YTM_UPDATE_FEED").is_some()
+    (crate::update::installed() && !crate::update::flatpak())
+        || crate::update::portable_dir().is_some()
+        || std::env::var_os("YTM_UPDATE_FEED").is_some()
 }
 
 
